@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="es" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <title>PC Fútbol 2001 · Manager Asíncrono</title>
+    <meta
+      name="description"
+      content="Juego web móvil asíncrono estilo PC Fútbol 2001 con ligas, copas nacionales e internacionales, editor total de club, mercado de pases y sistema de temporadas."
+    />
+    <meta property="og:title" content="PC Fútbol 2001 · Manager Asíncrono" />
+    <meta
+      property="og:description"
+      content="Gestiona tu club, diseña tus equipaciones en SVG, ficha jugadores y compite de forma asíncrona con Supabase."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <!-- Fuentes deportivas clásicas: Barlow Condensed + Plus Jakarta Sans + JetBrains Mono -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=JetBrains+Mono:wght@500;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Tailwind CSS CDN -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = {
+        darkMode: 'class',
+        theme: {
+          extend: {
+            fontFamily: {
+              display: ['"Barlow Condensed"', 'sans-serif'],
+              sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
+              mono: ['"JetBrains Mono"', 'monospace'],
+            },
+            colors: {
+              canvas: '#0b111a',
+              surface: '#141d2b',
+              panel: '#1a2536',
+              pitch: '#10b981',
+            },
+          },
+        },
+      };
+    </script>
+
+    <!-- Supabase JS v2 CDN -->
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+
+    <style>
+      body {
+        background-color: #0b111a;
+        color: #f1f5f9;
+        font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
+        -webkit-tap-highlight-color: transparent;
+      }
+      .tabular-nums {
+        font-variant-numeric: tabular-nums;
+      }
+      .no-scrollbar::-webkit-scrollbar {
+        display: none;
+      }
+      .no-scrollbar {
+        -ms-overflow-style: none;
+        scrollbar-width: none;
+      }
+    </style>
+  </head>
+  <body class="min-h-screen bg-canvas text-slate-100 antialiased selection:bg-emerald-500/30 selection:text-emerald-200">
+    <!-- Barra Superior Compacta (<= 56px) -->
+    <header class="sticky top-0 z-30 h-14 bg-canvas/90 backdrop-blur-md border-b border-white/10">
+      <div class="max-w-7xl mx-auto h-full px-4 flex items-center justify-between gap-4">
+        <div class="flex items-center gap-3 min-w-0">
+          <div id="header-crest" class="w-8 h-8 rounded-lg bg-surface border border-white/10 flex items-center justify-center shrink-0 overflow-hidden"></div>
+          <div class="min-w-0">
+            <h1 id="header-title" class="font-display text-lg font-bold tracking-wide text-white truncate leading-none">
+              PC FÚTBOL 2001
+            </h1>
+            <p id="header-subtitle" class="text-[11px] text-slate-400 truncate mt-0.5 tabular-nums">
+              Sin sala activa
+            </p>
+          </div>
+        </div>
+
+        <!-- Navegación Desktop (oculta en móvil, visible en lg+) -->
+        <nav id="desktop-nav" class="hidden lg:flex items-center gap-1">
+          <button data-tab="resumen" class="nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg text-slate-300 hover:text-white transition-colors whitespace-nowrap">
+            Resumen
+          </button>
+          <button data-tab="competiciones" class="nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg text-slate-300 hover:text-white transition-colors whitespace-nowrap">
+            Competiciones
+          </button>
+          <button data-tab="tactica" class="nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg text-slate-300 hover:text-white transition-colors whitespace-nowrap">
+            Táctica
+          </button>
+          <button data-tab="plantilla" class="nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg text-slate-300 hover:text-white transition-colors whitespace-nowrap">
+            Plantilla
+          </button>
+          <button data-tab="mercado" class="nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg text-slate-300 hover:text-white transition-colors whitespace-nowrap">
+            Mercado
+          </button>
+          <button data-tab="finanzas" class="nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg text-slate-300 hover:text-white transition-colors whitespace-nowrap">
+            Finanzas
+          </button>
+          <button data-tab="club" class="nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg text-slate-300 hover:text-white transition-colors whitespace-nowrap">
+            Editor Club
+          </button>
+        </nav>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <button
+            id="btn-chat-liga"
+            type="button"
+            title="Chat de la Liga"
+            class="hidden relative min-h-[40px] min-w-[40px] px-2.5 rounded-full bg-panel/90 hover:bg-slate-700 border border-emerald-500/35 text-emerald-300 hover:text-white text-xs font-semibold flex items-center justify-center gap-1.5 shadow-lg shadow-black/30 transition-colors"
+          >
+            <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 10h.01M12 10h.01M16 10h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z" />
+            </svg>
+            <span class="hidden sm:inline">Chat</span>
+            <span id="chat-unread-badge" class="hidden absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-amber-500 text-slate-950 font-mono text-[10px] font-bold flex items-center justify-center tabular-nums">0</span>
+          </button>
+          <button
+            id="btn-sync"
+            title="Sincronizar sala"
+            class="min-h-[40px] min-w-[40px] px-2.5 rounded-lg bg-surface hover:bg-panel border border-white/10 text-slate-300 hover:text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+            </svg>
+            <span class="hidden sm:inline">Sincronizar</span>
+          </button>
+          <button
+            id="btn-salas"
+            class="min-h-[40px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold whitespace-nowrap transition-colors"
+          >
+            Salas
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Contenedor Principal -->
+    <main id="app-main" class="max-w-7xl mx-auto px-4 pt-4 pb-24 lg:pb-10">
+      <!-- Estado inicial mientras carga o sin sala -->
+      <div id="view-lobby" class="hidden"></div>
+      <div id="view-resumen" class="hidden"></div>
+      <div id="view-competiciones" class="hidden"></div>
+      <div id="view-tactica" class="hidden"></div>
+      <div id="view-plantilla" class="hidden"></div>
+      <div id="view-mercado" class="hidden"></div>
+      <div id="view-finanzas" class="hidden"></div>
+      <div id="view-club" class="hidden"></div>
+    </main>
+
+    <!-- Barra Inferior Fija Móvil (<= 64px, zona natural del pulgar) -->
+    <nav
+      id="mobile-nav"
+      class="lg:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-canvas/95 backdrop-blur-md border-t border-white/10 grid grid-cols-6 items-center"
+    >
+      <button data-tab="resumen" class="mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6" />
+        </svg>
+        <span class="text-[10px] font-medium">Resumen</span>
+      </button>
+      <button data-tab="competiciones" class="mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4M7.835 4.697a3.42 3.42 0 001.946-.806 3.42 3.42 0 014.438 0 3.42 3.42 0 001.946.806 3.42 3.42 0 013.138 3.138 3.42 3.42 0 00.806 1.946 3.42 3.42 0 010 4.438 3.42 3.42 0 00-.806 1.946 3.42 3.42 0 01-3.138 3.138 3.42 3.42 0 00-1.946.806 3.42 3.42 0 01-4.438 0 3.42 3.42 0 00-1.946-.806 3.42 3.42 0 01-3.138-3.138 3.42 3.42 0 00-.806-1.946 3.42 3.42 0 010-4.438 3.42 3.42 0 00.806-1.946 3.42 3.42 0 013.138-3.138z" />
+        </svg>
+        <span class="text-[10px] font-medium whitespace-nowrap">Copas</span>
+      </button>
+      <button data-tab="tactica" class="mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+        </svg>
+        <span class="text-[10px] font-medium whitespace-nowrap">Táctica</span>
+      </button>
+      <button data-tab="mercado" class="mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+        </svg>
+        <span class="text-[10px] font-medium whitespace-nowrap">Mercado</span>
+      </button>
+      <button data-tab="finanzas" class="mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 8c-1.657 0-3 .895-3 2s1.343 2 3 2 3 .895 3 2-1.343 2-3 2m0-8c1.11 0 2.08.402 2.599 1M12 8V7m0 1v8m0 0v1m0-1c-1.11 0-2.08-.402-2.599-1M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+        </svg>
+        <span class="text-[10px] font-medium whitespace-nowrap">Finanzas</span>
+      </button>
+      <button data-tab="club" class="mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 text-slate-400">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
+        </svg>
+        <span class="text-[10px] font-medium">Club</span>
+      </button>
+    </nav>
+
+    <!-- Chat de la Liga en Tiempo Real (Panel Flotante No Bloqueante) -->
+    <aside
+      id="chat-drawer"
+      aria-label="Chat de la Liga"
+      class="hidden fixed top-16 right-3 left-3 sm:left-auto sm:w-[390px] z-40 rounded-2xl bg-surface/95 backdrop-blur-md border border-white/15 shadow-2xl flex flex-col overflow-hidden"
+    ></aside>
+
+    <!-- Contenedor Modal Reutilizable -->
+    <div id="modal-root" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
+      <div id="modal-card" class="w-full sm:max-w-lg bg-surface border border-white/10 rounded-t-3xl sm:rounded-2xl max-h-[90vh] overflow-y-auto p-5 shadow-2xl"></div>
+    </div>
+
+    <!-- Notificaciones Toast -->
+    <div id="toast-root" class="fixed top-16 right-4 z-50 flex flex-col gap-2 max-w-xs pointer-events-none"></div>
+
+    <script src="./app.js" defer></script>
+  </body>
+</html>
