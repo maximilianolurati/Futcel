@@ -819,7 +819,22 @@ function obtenerManagerToken() {
   return token;
 }
 
-const MANAGER_TOKEN = obtenerManagerToken();
+let MANAGER_TOKEN = obtenerManagerToken();
+
+function establecerManagerTokenActivo(token) {
+  const clean = String(token || '').trim();
+  MANAGER_TOKEN = clean || obtenerManagerToken();
+  return MANAGER_TOKEN;
+}
+
+function obtenerUsuarioAuthId() {
+  return state.auth?.user?.id || null;
+}
+
+function obtenerMisPartidasKey() {
+  const uid = obtenerUsuarioAuthId();
+  return uid ? `${MIS_PARTIDAS_KEY}_${uid}` : MIS_PARTIDAS_KEY;
+}
 
 const state = {
   tab: 'resumen',
@@ -841,6 +856,8 @@ const state = {
   compFiltroSoloMio: false,
   compJornadaFiltro: 'ACTUAL',
   compHallSubtab: 'club',
+  compSeleccionesTab: 'resumen',
+  compMundoLigaCodigo: 'TODOS',
   hallClubId: null,
   preTemporadaSubtab: 'tabla',
   preTemporadaOpcionVistaId: null,
@@ -854,6 +871,7 @@ const state = {
   mercadoSubtab: 'jugadores',
   mercadoFiltroOrigen: 'TODOS',
   mercadoFiltroPais: 'TODOS',
+  mercadoFiltroDivision: 'TODAS',
   mercadoFiltroPos: 'TODOS',
   mercadoFiltroDisponibilidad: 'TODOS',
   mercadoFiltroEdad: 'TODAS',
@@ -864,6 +882,7 @@ const state = {
   mercadoFiltroTecMin: 0,
   mercadoFiltroPresupuestoMax: 'TODOS',
   mercadoOportunidad: 'TODAS',
+  mercadoPagina: 1,
   alertaCarpetaMostradaSalaId: null,
   mercadoBusqueda: '',
   mercadoOrden: 'media_desc',
@@ -881,6 +900,20 @@ const state = {
   vivoSubTab: 'relato',
   relojSalaTimerId: null,
   autoSimEnCurso: false,
+  auth: {
+    inicializado: false,
+    cargando: false,
+    verificando: false,
+    user: null,
+    perfil: null,
+    modo: 'login',
+    error: '',
+    mensaje: '',
+    modoLocalSinNube: false,
+    adminUsuarios: [],
+    adminCargando: false,
+    adminActualizandoId: null,
+  },
 };
 
 // ============================================================================
@@ -1166,8 +1199,12 @@ function normalizarAtributosJugador(j) {
     maxRanuras
   );
   const salarioEsperado = calcularSalarioEsperado(j.media, j.edad, virtudesFinal);
+  const nacionalidadDef =
+    j.nacionalidad ||
+    (clubOwner?.pais && clubOwner.pais !== 'Internacional' ? clubOwner.pais : j._pais || 'Argentina');
   return {
     ...j,
+    nacionalidad: nacionalidadDef,
     dorsal: dorsalFinal,
     valor: valorBase,
     velocidad: vel,
@@ -1891,9 +1928,10 @@ function evaluarReputacionClausula(miClub, jug, { clubOrigen = null, catClub = n
   return { aceptado: true, motivo: '', repClub: repMiClub, repRequerida: 0 };
 }
 
-function generarPromesasJuveniles(nivelOjeadores = 1, cantidad = 3, bonusPot = 0) {
+function generarPromesasJuveniles(nivelOjeadores = 1, cantidad = 3, bonusPot = 0, paisClub = 'Argentina') {
   const cfg = OJEADORES_NIVELES[clampNum(nivelOjeadores, 1, 5)] || OJEADORES_NIVELES[1];
   const posiciones = ['POR', 'DEF', 'MED', 'DEL'];
+  const nacsSud = ['Argentina', 'Argentina', 'Argentina', 'Uruguay', 'Paraguay', 'Colombia', 'Brasil'];
   const lista = [];
   for (let i = 0; i < cantidad; i++) {
     const pos = posiciones[(i + Math.floor(Math.random() * 4)) % 4];
@@ -1907,9 +1945,14 @@ function generarPromesasJuveniles(nivelOjeadores = 1, cantidad = 3, bonusPot = 0
     }`;
     const sec = generarAtributosSecundarios({ nombre, posicion: pos, media, dorsal: 30 + i });
     const costoFichaje = Math.max(85000, Math.round((media * 3600 + (potencial - 75) * 8500) / 5000) * 5000);
+    const nacionalidad =
+      paisClub === 'Argentina'
+        ? nacsSud[Math.floor(Math.random() * nacsSud.length)]
+        : paisClub || 'Argentina';
     lista.push({
       id: uuid(),
       nombre,
+      nacionalidad,
       posicion: pos,
       edad,
       media,
@@ -2225,7 +2268,8 @@ async function hidratarLocalDB() {
 
 function leerMisPartidasLocal() {
   try {
-    const raw = localStorage.getItem(MIS_PARTIDAS_KEY);
+    const key = obtenerMisPartidasKey();
+    const raw = localStorage.getItem(key);
     if (!raw) return [];
     const arr = JSON.parse(raw);
     return Array.isArray(arr) ? arr.filter((x) => x && x.sala_id) : [];
@@ -2236,7 +2280,7 @@ function leerMisPartidasLocal() {
 
 function guardarMisPartidasLocal(lista) {
   const limpia = (Array.isArray(lista) ? lista : []).filter((x) => x && x.sala_id).slice(0, 25);
-  safeLocalStorageSet(MIS_PARTIDAS_KEY, JSON.stringify(limpia));
+  safeLocalStorageSet(obtenerMisPartidasKey(), JSON.stringify(limpia));
 }
 
 function registrarPartidaGuardada(sala, club = null) {
@@ -2354,10 +2398,24 @@ function esErrorTablaInexistente(error) {
   return error?.code === '42P01' || error?.code === 'PGRST205' || msg.includes('ofertas_mercado');
 }
 
+const TABLAS_SALA_SCOPED = new Set([
+  'competiciones',
+  'clubes',
+  'jugadores',
+  'partidos',
+  'historial_temporadas',
+  'movimientos_financieros',
+  'entrenadores',
+  'ofertas_mercado',
+  'ofertas_fichajes',
+  'chat_liga',
+]);
+const SALAS_LISTA_SELECT = 'id,codigo,nombre,temporada_actual,jornada_actual,fase_estado,created_at,creador_token:config_competiciones->>creador_token';
+
 const db = {
   async listarSalas() {
     if (USAR_SUPABASE) {
-      const { data, error } = await sbClient.from('salas').select('*').order('created_at', { ascending: false }).limit(15);
+      const { data, error } = await sbClient.from('salas').select(SALAS_LISTA_SELECT).order('created_at', { ascending: false }).limit(15);
       if (error) throw error;
       return data || [];
     }
@@ -2559,15 +2617,21 @@ const db = {
     return rows;
   },
 
-  async actualizarPorId(tabla, id, cambios) {
+  async actualizarPorId(tabla, id, cambios, salaIdScope = null) {
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     if (USAR_SUPABASE) {
       const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambios) : cambios;
-      let { data, error } = await sbClient.from(tablaReal).update(cambiosIni).eq('id', id).select().single();
+      const scopeId = TABLAS_SALA_SCOPED.has(tablaReal) ? (salaIdScope || cambios?.sala_id || state.sala?.id || null) : null;
+      const buildQ = (payload) => {
+        let q = sbClient.from(tablaReal).update(payload).eq('id', id);
+        if (scopeId) q = q.eq('sala_id', scopeId);
+        return q.select().single();
+      };
+      let { data, error } = await buildQ(cambiosIni);
       if (error && (error.code === 'PGRST204' || error.code === '42703' || error.code === '23514')) {
         const cambiosCompat = sanitizarCompatibilidadSupabase(tablaReal, cambiosIni);
         if (Object.keys(cambiosCompat).length === 0) return null;
-        const retry = await sbClient.from(tablaReal).update(cambiosCompat).eq('id', id).select().single();
+        const retry = await buildQ(cambiosCompat);
         data = retry.data;
         error = retry.error;
       }
@@ -2587,7 +2651,7 @@ const db = {
     return null;
   },
 
-  async actualizarLote(tabla, listaActualizaciones) {
+  async actualizarLote(tabla, listaActualizaciones, salaIdScope = null) {
     if (!listaActualizaciones || listaActualizaciones.length === 0) return;
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     if (USAR_SUPABASE) {
@@ -2595,13 +2659,21 @@ const db = {
       for (let i = 0; i < listaActualizaciones.length; i += lote) {
         const slice = listaActualizaciones.slice(i, i + lote);
         await Promise.all(
-          slice.map(async ({ id, ...cambios }) => {
+          slice.map(async ({ id, _salaScope, ...cambios }) => {
             const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambios) : cambios;
-            let { error } = await sbClient.from(tablaReal).update(cambiosIni).eq('id', id);
+            const scopeId = TABLAS_SALA_SCOPED.has(tablaReal)
+              ? (salaIdScope || _salaScope || cambios.sala_id || state.sala?.id || null)
+              : null;
+            const buildQ = (payload) => {
+              let q = sbClient.from(tablaReal).update(payload).eq('id', id);
+              if (scopeId) q = q.eq('sala_id', scopeId);
+              return q;
+            };
+            let { error } = await buildQ(cambiosIni);
             if (error && (error.code === 'PGRST204' || error.code === '42703' || error.code === '23514')) {
               const cambiosCompat = sanitizarCompatibilidadSupabase(tablaReal, cambiosIni);
               if (Object.keys(cambiosCompat).length === 0) return;
-              const retry = await sbClient.from(tablaReal).update(cambiosCompat).eq('id', id);
+              const retry = await buildQ(cambiosCompat);
               error = retry.error;
             }
             if (error) throw error;
@@ -2614,7 +2686,9 @@ const db = {
     const store = leerLocalDB();
     const keyLocal = tabla === 'ofertas_fichajes' ? 'ofertas_mercado' : tabla;
     if (!store[keyLocal]) store[keyLocal] = [];
-    const mapa = new Map(listaActualizaciones.map((u) => [u.id, u]));
+    const mapa = new Map(
+      listaActualizaciones.map(({ _salaScope, ...rest }) => [rest.id, rest])
+    );
     store[keyLocal] = store[keyLocal].map((item) => (mapa.has(item.id) ? { ...item, ...mapa.get(item.id) } : item));
     await guardarLocalDB(store);
   },
@@ -2680,6 +2754,7 @@ const db = {
     try {
       localStorage.removeItem(LOCAL_KEY);
       localStorage.removeItem(MIS_PARTIDAS_KEY);
+      localStorage.removeItem(obtenerMisPartidasKey());
       localStorage.removeItem('pcf2001_sala_id');
       localStorage.removeItem('pcf2001_mi_club_id');
     } catch {
@@ -2691,28 +2766,66 @@ const db = {
   async cargarMisPartidasSincronizadas() {
     const locales = leerMisPartidasLocal();
     const ocultasSet = new Set(leerSalasOcultasLocal());
+    const authUid = obtenerUsuarioAuthId();
     let salas = [];
     let misClubesRemotos = [];
 
     if (USAR_SUPABASE) {
-      const [{ data: sData, error: eS }, { data: cData, error: eC }] = await Promise.all([
-        sbClient.from('salas').select('*').order('created_at', { ascending: false }).limit(25),
-        sbClient
-          .from('clubes')
-          .select('id,sala_id,nombre,manager_token,manager_nombre,presupuesto,liga_id,es_humano')
-          .eq('manager_token', MANAGER_TOKEN),
+      const consultaClubesPorToken = sbClient
+        .from('clubes')
+        .select('id,sala_id,nombre,manager_token,manager_nombre,presupuesto,liga_id,es_humano')
+        .eq('manager_token', MANAGER_TOKEN);
+      const consultaSalasCreadas = sbClient
+        .from('salas')
+        .select(SALAS_LISTA_SELECT)
+        .eq('config_competiciones->>creador_token', MANAGER_TOKEN)
+        .order('created_at', { ascending: false })
+        .limit(20);
+
+      const [{ data: sData, error: eS }, { data: cData, error: eC }, { data: sCreadas }] = await Promise.all([
+        sbClient.from('salas').select(SALAS_LISTA_SELECT).order('created_at', { ascending: false }).limit(20),
+        consultaClubesPorToken,
+        consultaSalasCreadas,
       ]);
       if (eS) throw eS;
-      salas = sData || [];
-      if (!eC && Array.isArray(cData)) misClubesRemotos = cData;
 
-      // Si alguna partida guardada localmente no está en el top 25 pero sí existe en Supabase, verificarla
+      const mapaSalas = new Map();
+      for (const s of [...(sData || []), ...(sCreadas || [])]) {
+        if (s && s.id) mapaSalas.set(s.id, s);
+      }
+      salas = [...mapaSalas.values()].sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+
+      const mapaClubes = new Map();
+      if (!eC && Array.isArray(cData)) {
+        for (const c of cData) {
+          if (c && c.id) mapaClubes.set(c.id, c);
+        }
+      }
+
+      if (authUid) {
+        try {
+          const { data: cUid, error: eUid } = await sbClient
+            .from('clubes')
+            .select('id,sala_id,nombre,manager_token,user_id,manager_nombre,presupuesto,liga_id,es_humano')
+            .eq('user_id', authUid);
+          if (!eUid && Array.isArray(cUid)) {
+            for (const c of cUid) {
+              if (c && c.id) mapaClubes.set(c.id, c);
+            }
+          }
+        } catch {
+          // columna user_id opcional si el esquema remoto aún no se actualizó
+        }
+      }
+      misClubesRemotos = [...mapaClubes.values()];
+
+      // Si alguna partida guardada o club remoto no está en las salas cargadas, verificarlo en Supabase sin bajar JSON pesados
       const idsSalasSet = new Set(salas.map((s) => s.id));
       const faltantes = [...new Set([...locales.map((l) => l.sala_id), ...misClubesRemotos.map((c) => c.sala_id)])].filter(
         (id) => id && !idsSalasSet.has(id)
       );
       if (faltantes.length > 0) {
-        const { data: extraSalas } = await sbClient.from('salas').select('*').in('id', faltantes);
+        const { data: extraSalas } = await sbClient.from('salas').select(SALAS_LISTA_SELECT).in('id', faltantes);
         if (Array.isArray(extraSalas)) {
           salas = [...salas, ...extraSalas];
         }
@@ -2721,7 +2834,9 @@ const db = {
       await hidratarLocalDB();
       const store = leerLocalDB();
       salas = (store.salas || []).slice().sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
-      misClubesRemotos = (store.clubes || []).filter((c) => c.manager_token === MANAGER_TOKEN);
+      misClubesRemotos = (store.clubes || []).filter(
+        (c) => c.manager_token === MANAGER_TOKEN || (authUid && c.user_id === authUid)
+      );
     }
 
     const salaPorId = new Map(salas.map((s) => [s.id, s]));
@@ -2732,9 +2847,10 @@ const db = {
     const localPorSala = new Map(locales.map((l) => [l.sala_id, l]));
 
     const sincronizadas = [];
+    const obtenerCreadorToken = (s) => s?.creador_token ?? s?.config_competiciones?.creador_token;
     const candidatosIds = new Set([
       ...misClubesRemotos.map((c) => c.sala_id),
-      ...salas.filter((s) => s.config_competiciones?.creador_token === MANAGER_TOKEN).map((s) => s.id),
+      ...salas.filter((s) => obtenerCreadorToken(s) === MANAGER_TOKEN).map((s) => s.id),
       ...locales.map((l) => l.sala_id),
     ]);
 
@@ -2744,7 +2860,7 @@ const db = {
       if (!sala) continue;
       const miClub = clubPorSala.get(sid);
       const loc = localPorSala.get(sid);
-      const esCreador = Boolean(sala.config_competiciones?.creador_token === MANAGER_TOKEN || loc?.es_creador);
+      const esCreador = Boolean(obtenerCreadorToken(sala) === MANAGER_TOKEN || loc?.es_creador);
       if (!miClub && !esCreador) continue;
       sincronizadas.push({
         sala_id: sala.id,
@@ -2775,6 +2891,7 @@ const db = {
 function sanitizarCompatibilidadSupabase(tabla, registro) {
   const copia = { ...registro };
   if (tabla === 'jugadores') {
+    delete copia.nacionalidad;
     delete copia.velocidad;
     delete copia.altura;
     delete copia.tecnica;
@@ -2793,6 +2910,8 @@ function sanitizarCompatibilidadSupabase(tabla, registro) {
     delete copia.cuota_minutos;
     delete copia.afecto_hinchada;
   } else if (tabla === 'clubes') {
+    delete copia.ciudad;
+    delete copia.user_id;
     delete copia.moral_hinchada;
     delete copia.dt_nombre;
     delete copia.dt_estrellas;
@@ -2841,7 +2960,7 @@ const APELLIDOS_ESTANDAR = [
   'Romero', 'Sosa', 'Ruiz', 'Díaz', 'Suárez', 'Castro', 'Giménez', 'Benítez',
 ];
 
-function generarPlantillaEstandar18(salaId, clubId) {
+function generarPlantillaEstandar18(salaId, clubId, paisClub = 'Argentina') {
   // Plantilla equilibrada estándar de 26 jugadores: 3 POR, 8 DEF, 8 MED, 7 DEL
   const molde = [
     { pos: 'POR', media: 68, edad: 26, pot: 75, tit: true, dorsal: 1 },
@@ -2873,6 +2992,7 @@ function generarPlantillaEstandar18(salaId, clubId) {
   ];
 
   const usados = new Set();
+  const nacsPool = paisClub === 'Argentina' ? ['Argentina', 'Argentina', 'Argentina', 'Argentina', 'Uruguay', 'Paraguay', 'Colombia'] : [paisClub || 'Argentina'];
   return molde.map((s, idx) => {
     let nombre = '';
     do {
@@ -2897,6 +3017,7 @@ function generarPlantillaEstandar18(salaId, clubId) {
       sala_id: salaId,
       club_id: clubId,
       nombre,
+      nacionalidad: nacsPool[idx % nacsPool.length],
       posicion: s.pos,
       edad: s.edad,
       media: s.media,
@@ -4854,6 +4975,7 @@ async function ejecutarPrestamoEntreClubes({
       sala_id: state.sala.id,
       club_id: receptor.id,
       nombre: jugNombreFinal,
+      nacionalidad: catJug.nacionalidad || catClub.pais || 'Argentina',
       posicion: catJug.posicion,
       edad: catJug.edad,
       media: catJug.media,
@@ -7302,6 +7424,7 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         sala_id: salaId,
         club_id: buyer.id,
         nombre: nombreFinal,
+        nacionalidad: catJ.nacionalidad || catJ._pais || tr.pais || 'Argentina',
         posicion: catJ.posicion,
         edad: catJ.edad,
         media: catJ.media,
@@ -7913,6 +8036,7 @@ async function pedirCesionGratuitaFilial() {
     sala_id: state.sala.id,
     club_id: club.id,
     nombre: `${nom} (Ced.)`,
+    nacionalidad: esExterior ? (paisFilial || 'Argentina') : 'Argentina',
     posicion: pos,
     edad,
     media,
@@ -8147,6 +8271,7 @@ async function unirseEnCursoComoPresidente(salaId, nombrePresidente = 'President
   await db.actualizarPorId('clubes', peorCpu.id, {
     es_humano: true,
     manager_token: MANAGER_TOKEN,
+    user_id: obtenerUsuarioAuthId(),
     manager_nombre: presNombre,
     dt_estrellas: dtEstrellas,
     entrenador: dtAct,
@@ -8207,7 +8332,7 @@ function estrellasTexto(n) {
   return '★'.repeat(cnt) + '☆'.repeat(5 - cnt);
 }
 
-function construirClubHumano({ salaId, nombreClub, estadio, apodoHinchada, nombreManager, nombreDt, colorPrimario, colorSecundario, asignarToken = true }) {
+function construirClubHumano({ salaId, nombreClub, ciudad = 'Buenos Aires', estadio, apodoHinchada, nombreManager, nombreDt, colorPrimario, colorSecundario, asignarToken = true }) {
   const clubId = uuid();
   const p = colorPrimario || '#10b981';
   const s = colorSecundario || '#ffffff';
@@ -8221,7 +8346,7 @@ function construirClubHumano({ salaId, nombreClub, estadio, apodoHinchada, nombr
     juveniles: {
       nivel_ojeadores: 1,
       ultima_busqueda_gratis_temp: 1,
-      promesas: generarPromesasJuveniles(1, 3),
+      promesas: generarPromesasJuveniles(1, 3, 0, 'Argentina'),
     },
   };
 
@@ -8231,6 +8356,7 @@ function construirClubHumano({ salaId, nombreClub, estadio, apodoHinchada, nombr
     liga_id: null,
     codigo_externo: 'HUM_' + clubId.slice(0, 6).toUpperCase(),
     nombre: nombreClub.trim() || 'Atlético Fundador',
+    ciudad: String(ciudad || '').trim() || 'Buenos Aires',
     estadio: estadio.trim() || 'Estadio Municipal',
     apodo_hinchada: apodoHinchada.trim() || 'La Banda',
     pais: 'Argentina',
@@ -8292,6 +8418,7 @@ function construirClubHumano({ salaId, nombreClub, estadio, apodoHinchada, nombr
     estilo_juego: 'EQUILIBRADO',
     moral_hinchada: 65,
     manager_token: asignarToken ? MANAGER_TOKEN : 'amigo_' + clubId.slice(0, 8),
+    user_id: asignarToken ? obtenerUsuarioAuthId() : null,
     manager_nombre: presNombre,
     listo_siguiente_jornada: false,
     created_at: new Date().toISOString(),
@@ -8301,7 +8428,7 @@ function construirClubHumano({ salaId, nombreClub, estadio, apodoHinchada, nombr
   return { club, plantilla };
 }
 
-async function crearSalaConClubNuevo({ nombreSala, codigoSala, nombreClub, estadio, apodoHinchada, nombreManager, nombreDt, colorPrimario, colorSecundario }) {
+async function crearSalaConClubNuevo({ nombreSala, codigoSala, nombreClub, ciudad = 'Buenos Aires', estadio, apodoHinchada, nombreManager, nombreDt, colorPrimario, colorSecundario }) {
   const pack = await cargarBaseDatosExterna();
   const salaId = uuid();
   const codigo =
@@ -8337,6 +8464,7 @@ async function crearSalaConClubNuevo({ nombreSala, codigoSala, nombreClub, estad
   const { club, plantilla } = construirClubHumano({
     salaId,
     nombreClub,
+    ciudad,
     estadio,
     apodoHinchada,
     nombreManager,
@@ -8359,7 +8487,7 @@ async function crearSalaConClubNuevo({ nombreSala, codigoSala, nombreClub, estad
   toast(`Sala ${codigo} creada. Inscribe amigos o inicia la liga.`);
 }
 
-async function inscribirClubEnSalaLobby({ nombreClub, estadio, apodoHinchada, nombreManager, nombreDt, colorPrimario, colorSecundario, asignarToken = true }) {
+async function inscribirClubEnSalaLobby({ nombreClub, ciudad = 'Buenos Aires', estadio, apodoHinchada, nombreManager, nombreDt, colorPrimario, colorSecundario, asignarToken = true }) {
   if (!state.sala || state.sala.fase_estado !== 'LOBBY') {
     toast('La sala ya inició la liga.', 'error');
     return;
@@ -8368,6 +8496,7 @@ async function inscribirClubEnSalaLobby({ nombreClub, estadio, apodoHinchada, no
   const { club, plantilla } = construirClubHumano({
     salaId: state.sala.id,
     nombreClub,
+    ciudad,
     estadio,
     apodoHinchada,
     nombreManager,
@@ -8479,6 +8608,7 @@ async function iniciarLigaDesdeLobby() {
       liga_id: ligaId,
       codigo_externo: rawClub.codigo,
       nombre: rawClub.nombre,
+      ciudad: rawClub.ciudad || '',
       estadio: rawClub.estadio,
       apodo_hinchada: rawClub.apodo_hinchada,
       pais: rawClub.pais,
@@ -8548,6 +8678,7 @@ async function iniciarLigaDesdeLobby() {
         sala_id: salaId,
         club_id: clubId,
         nombre: p.nombre,
+        nacionalidad: p.nacionalidad || rawClub.pais || 'Argentina',
         posicion: p.posicion,
         edad: p.edad,
         media: p.media,
@@ -8600,6 +8731,7 @@ async function iniciarLigaDesdeLobby() {
       liga_id: null,
       codigo_externo: catClub.codigo,
       nombre: catClub.nombre,
+      ciudad: catClub.ciudad || '',
       estadio: catClub.estadio,
       apodo_hinchada: catClub.apodo_hinchada || catClub.nombre,
       pais: catClub.pais,
@@ -8642,6 +8774,7 @@ async function iniciarLigaDesdeLobby() {
       sala_id: salaId,
       club_id: null,
       nombre: mkt.nombre,
+      nacionalidad: mkt.nacionalidad || 'Argentina',
       posicion: mkt.posicion,
       edad: mkt.edad,
       media: mkt.media,
@@ -8684,6 +8817,7 @@ async function iniciarLigaDesdeLobby() {
       sala_id: salaId,
       club_id: null,
       nombre: nom,
+      nacionalidad: 'Argentina',
       posicion: m.pos,
       edad: m.edad,
       media: m.media,
@@ -8805,6 +8939,11 @@ async function iniciarLigaDesdeLobby() {
   });
 
   const entrenadoresIniciales = generarMercadoEntrenadores(salaId);
+  const cfgInicial = state.sala?.config_competiciones && typeof state.sala.config_competiciones === 'object'
+    ? { ...state.sala.config_competiciones }
+    : {};
+  cfgInicial.selecciones_estado = inicializarEstadoSelecciones(1);
+  cfgInicial.ligas_mundo_estado = generarTablasLigasMundo(1, catalogo?.clubes || []);
 
   await db.insertar('competiciones', competiciones);
   await db.actualizarLote('clubes', actualizacionesHumanos);
@@ -8817,6 +8956,7 @@ async function iniciarLigaDesdeLobby() {
     fase_estado: 'EN_CURSO',
     temporada_actual: 1,
     jornada_actual: 1,
+    config_competiciones: cfgInicial,
   });
 
   await abrirSala(salaId);
@@ -8824,6 +8964,10 @@ async function iniciarLigaDesdeLobby() {
 }
 
 async function abrirSala(salaId) {
+  if (!puedeEntrarAlJuego()) {
+    renderizarTodo();
+    return;
+  }
   quitarSalaOcultaLocal(salaId);
   const [mundo, catalogo] = await Promise.all([db.cargarMundoCompleto(salaId), cargarCatalogoMundial()]);
   if (!mundo || !mundo.sala) {
@@ -8856,7 +9000,10 @@ async function abrirSala(salaId) {
     if (drawer) drawer.classList.add('hidden');
   }
 
-  const clubPorToken = state.clubes.find((c) => c.manager_token === MANAGER_TOKEN);
+  const authUid = obtenerUsuarioAuthId();
+  const clubPorToken = state.clubes.find(
+    (c) => c.manager_token === MANAGER_TOKEN || (authUid && c.user_id === authUid)
+  );
   if (clubPorToken) {
     state.miClubId = clubPorToken.id;
     safeLocalStorageSet('pcf2001_mi_club_id', clubPorToken.id);
@@ -8890,22 +9037,37 @@ async function abrirSala(salaId) {
   }
 }
 
+let realtimeDebounceTimer = null;
 function suscribirRealtimeSala(salaId) {
   if (!USAR_SUPABASE || !sbClient) return;
   if (state.realtimeChannel) sbClient.removeChannel(state.realtimeChannel);
+  const recargarSalaActiva = () => {
+    if (state.sala?.id !== salaId) return;
+    if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
+    realtimeDebounceTimer = setTimeout(() => {
+      if (state.sala?.id === salaId && !state.autoSimEnCurso) {
+        abrirSala(salaId);
+      }
+    }, 180);
+  };
   state.realtimeChannel = sbClient
     .channel(`sala_${salaId}`)
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'salas', filter: `id=eq.${salaId}` }, () => abrirSala(salaId))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'partidos', filter: `sala_id=eq.${salaId}` }, () => abrirSala(salaId))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'clubes', filter: `sala_id=eq.${salaId}` }, () => abrirSala(salaId))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'jugadores', filter: `sala_id=eq.${salaId}` }, () => abrirSala(salaId))
-    .on('postgres_changes', { event: '*', schema: 'public', table: 'movimientos_financieros', filter: `sala_id=eq.${salaId}` }, () => abrirSala(salaId))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'entrenadores', filter: `sala_id=eq.${salaId}` }, () => abrirSala(salaId))
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'ofertas_mercado', filter: `sala_id=eq.${salaId}` }, () => abrirSala(salaId))
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_liga', filter: `sala_id=eq.${salaId}` }, (payload) => {
-        recibirMensajeChatRealtime(payload?.new);
-      })
-      .subscribe();
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'salas', filter: `id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'competiciones', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'partidos', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'clubes', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'jugadores', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'movimientos_financieros', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'entrenadores', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'ofertas_mercado', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
+    .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_liga', filter: `sala_id=eq.${salaId}` }, (payload) => {
+      if (state.sala?.id === salaId) recibirMensajeChatRealtime(payload?.new);
+    })
+    .subscribe();
+}
+
+function puedeEliminarSala() {
+  return USAR_SUPABASE ? esAdminAutenticado() : true;
 }
 
 async function salirDeSala(salaId) {
@@ -8941,12 +9103,18 @@ async function salirDeSala(salaId) {
 
   if (miClubEnSala) {
     const presNombre = miClubEnSala.manager_nombre || 'Presidente';
-    await db.actualizarPorId('clubes', miClubEnSala.id, {
-      es_humano: false,
-      manager_token: null,
-      manager_nombre: null,
-      listo_siguiente_jornada: false,
-    });
+    await db.actualizarPorId(
+      'clubes',
+      miClubEnSala.id,
+      {
+        es_humano: false,
+        manager_token: null,
+        user_id: null,
+        manager_nombre: null,
+        listo_siguiente_jornada: false,
+      },
+      salaId
+    );
     await publicarNoticiaChat(
       salaId,
       { id: miClubEnSala.id, nombre: miClubEnSala.nombre },
@@ -8973,9 +9141,13 @@ async function salirDeSala(salaId) {
 
 async function eliminarLigaGuardada(salaId) {
   if (!salaId) return;
+  if (USAR_SUPABASE && !esAdminAutenticado()) {
+    toast('Solo un administrador aprobado (es_admin = true) puede eliminar salas.', 'error');
+    return;
+  }
   const partida = (state.misPartidas || []).find((p) => p.sala_id === salaId);
   const ok = await abrirModalConfirmacion({
-    titulo: 'Eliminar Liga Definitivamente',
+    titulo: 'Eliminar Liga Definitivamente (Admin)',
     mensaje: `Esta acción borrará por completo la liga "${partida?.nombre_sala || 'seleccionada'}", sus clubes, partidos, historial y fichajes en la base de datos. No se puede deshacer.`,
     textoConfirmar: 'Eliminar Definitivamente',
     peligroso: true,
@@ -9005,11 +9177,11 @@ async function limpiarSalaReciente(salaId, nombreSala = '') {
   if (!salaId) return;
   const esLocalOnly = !USAR_SUPABASE;
   const ok = await abrirModalConfirmacion({
-    titulo: esLocalOnly ? 'Eliminar Sala Local' : 'Limpiar Sala de la Lista',
+    titulo: esLocalOnly ? 'Eliminar Sala Local' : 'Ocultar Sala de tu Lista',
     mensaje: esLocalOnly
       ? `Se borrará por completo la sala "${nombreSala || 'seleccionada'}" del almacenamiento local para liberar espacio.`
-      : `Se quitará "${nombreSala || 'esta sala'}" de tu lista reciente y, si dirigías un club allí, volverá a control de la CPU.`,
-    textoConfirmar: esLocalOnly ? 'Eliminar Sala' : 'Limpiar Sala',
+      : `Se quitará "${nombreSala || 'esta sala'}" de tu lista personal (la sala seguirá activa en el servidor) y, si dirigías un club allí, volverá a control de la CPU.`,
+    textoConfirmar: esLocalOnly ? 'Eliminar Sala' : 'Quitar de mi Lista',
     peligroso: esLocalOnly,
   });
   if (!ok) return;
@@ -9025,12 +9197,18 @@ async function limpiarSalaReciente(salaId, nombreSala = '') {
         .eq('manager_token', MANAGER_TOKEN)
         .maybeSingle();
       if (miClub) {
-        await db.actualizarPorId('clubes', miClub.id, {
-          es_humano: false,
-          manager_token: null,
-          manager_nombre: null,
-          listo_siguiente_jornada: false,
-        });
+        await db.actualizarPorId(
+          'clubes',
+          miClub.id,
+          {
+            es_humano: false,
+            manager_token: null,
+            user_id: null,
+            manager_nombre: null,
+            listo_siguiente_jornada: false,
+          },
+          salaId
+        );
       }
       quitarPartidaGuardadaLocal(salaId);
       agregarSalasOcultasLocal(salaId);
@@ -9041,7 +9219,7 @@ async function limpiarSalaReciente(salaId, nombreSala = '') {
       localStorage.removeItem('pcf2001_sala_id');
       localStorage.removeItem('pcf2001_mi_club_id');
     }
-    toast('Sala limpiada.');
+    toast('Sala quitada de tu lista.');
     renderizarTodo();
   } catch (err) {
     toast(err?.message || 'No se pudo limpiar la sala.', 'error');
@@ -9051,12 +9229,12 @@ async function limpiarSalaReciente(salaId, nombreSala = '') {
 async function limpiarTodasLasSalasPrevias(salasVisibles = []) {
   const esLocalOnly = !USAR_SUPABASE;
   const ok = await abrirModalConfirmacion({
-    titulo: 'Limpiar Todas las Salas Previas',
+    titulo: esLocalOnly ? 'Limpiar Todas las Salas Previas' : 'Salir y Ocultar Todas tus Salas',
     mensaje: esLocalOnly
       ? 'Se eliminarán todas las salas y partidas guardadas localmente, liberando por completo el almacenamiento del navegador.'
-      : 'Se limpiarán todas las salas previamente abiertas de tu historial y Salas Recientes (si dirigías clubes allí, volverán a control de la CPU).',
-    textoConfirmar: 'Limpiar Todo',
-    peligroso: true,
+      : 'Se quitarán las salas de tu lista personal en este usuario (las ligas seguirán activas para los demás) y tus clubes volverán a control de la CPU.',
+    textoConfirmar: esLocalOnly ? 'Limpiar Todo' : 'Ocultar y Ceder',
+    peligroso: esLocalOnly,
   });
   if (!ok) return;
 
@@ -9070,15 +9248,17 @@ async function limpiarTodasLasSalasPrevias(salasVisibles = []) {
       ].filter(Boolean);
       const { data: misClubes } = await sbClient
         .from('clubes')
-        .select('id')
+        .select('id,sala_id')
         .eq('manager_token', MANAGER_TOKEN);
       if (Array.isArray(misClubes) && misClubes.length > 0) {
         await db.actualizarLote(
           'clubes',
           misClubes.map((c) => ({
             id: c.id,
+            _salaScope: c.sala_id,
             es_humano: false,
             manager_token: null,
+            user_id: null,
             manager_nombre: null,
             listo_siguiente_jornada: false,
           }))
@@ -9089,7 +9269,7 @@ async function limpiarTodasLasSalasPrevias(salasVisibles = []) {
     await db.limpiarTodasLasSalasLocales();
     state.sala = null;
     state.miClubId = null;
-    toast('Se limpiaron todas las salas previamente abiertas.');
+    toast('Lista de salas limpiada.');
     renderizarTodo();
   } catch (err) {
     toast(err?.message || 'No se pudieron limpiar las salas.', 'error');
@@ -9319,6 +9499,7 @@ async function reclamarClub(clubId, nombreManager) {
       id: miClubActual.id,
       es_humano: false,
       manager_token: null,
+      user_id: null,
       manager_nombre: null,
       listo_siguiente_jornada: false,
     });
@@ -9327,6 +9508,7 @@ async function reclamarClub(clubId, nombreManager) {
     id: clubId,
     es_humano: true,
     manager_token: MANAGER_TOKEN,
+    user_id: obtenerUsuarioAuthId(),
     manager_nombre: presNombre,
   });
 
@@ -9986,10 +10168,517 @@ async function generarOfertasEspontaneasMercado(salaId, siguienteJornada, clubes
   }
 }
 
+const SELECCIONES_CATALOGO = [
+  // CONMEBOL (10)
+  { codigo: 'ARG', nombre: 'Argentina', conf: 'CONMEBOL', rating: 82, primario: '#38bdf8', secundario: '#ffffff' },
+  { codigo: 'BRA', nombre: 'Brasil', conf: 'CONMEBOL', rating: 81, primario: '#facc15', secundario: '#16a34a' },
+  { codigo: 'URU', nombre: 'Uruguay', conf: 'CONMEBOL', rating: 78, primario: '#0284c7', secundario: '#111827' },
+  { codigo: 'COL', nombre: 'Colombia', conf: 'CONMEBOL', rating: 77, primario: '#eab308', secundario: '#1d4ed8' },
+  { codigo: 'ECU', nombre: 'Ecuador', conf: 'CONMEBOL', rating: 75, primario: '#facc15', secundario: '#1e3a8a' },
+  { codigo: 'PAR', nombre: 'Paraguay', conf: 'CONMEBOL', rating: 73, primario: '#dc2626', secundario: '#ffffff' },
+  { codigo: 'CHI', nombre: 'Chile', conf: 'CONMEBOL', rating: 72, primario: '#ef4444', secundario: '#1d4ed8' },
+  { codigo: 'PER', nombre: 'Perú', conf: 'CONMEBOL', rating: 71, primario: '#ffffff', secundario: '#dc2626' },
+  { codigo: 'VEN', nombre: 'Venezuela', conf: 'CONMEBOL', rating: 71, primario: '#7f1d1d', secundario: '#f8fafc' },
+  { codigo: 'BOL', nombre: 'Bolivia', conf: 'CONMEBOL', rating: 67, primario: '#15803d', secundario: '#ffffff' },
+  // UEFA (16)
+  { codigo: 'ESP', nombre: 'España', conf: 'UEFA', rating: 82, primario: '#dc2626', secundario: '#facc15' },
+  { codigo: 'FRA', nombre: 'Francia', conf: 'UEFA', rating: 82, primario: '#1d4ed8', secundario: '#ffffff' },
+  { codigo: 'ENG', nombre: 'Inglaterra', conf: 'UEFA', rating: 81, primario: '#f8fafc', secundario: '#1e3a8a' },
+  { codigo: 'GER', nombre: 'Alemania', conf: 'UEFA', rating: 80, primario: '#ffffff', secundario: '#111827' },
+  { codigo: 'POR', nombre: 'Portugal', conf: 'UEFA', rating: 80, primario: '#b91c1c', secundario: '#15803d' },
+  { codigo: 'ITA', nombre: 'Italia', conf: 'UEFA', rating: 79, primario: '#2563eb', secundario: '#ffffff' },
+  { codigo: 'NED', nombre: 'Países Bajos', conf: 'UEFA', rating: 79, primario: '#f97316', secundario: '#ffffff' },
+  { codigo: 'BEL', nombre: 'Bélgica', conf: 'UEFA', rating: 77, primario: '#dc2626', secundario: '#facc15' },
+  { codigo: 'CRO', nombre: 'Croacia', conf: 'UEFA', rating: 76, primario: '#ef4444', secundario: '#ffffff' },
+  { codigo: 'TUR', nombre: 'Turquía', conf: 'UEFA', rating: 75, primario: '#dc2626', secundario: '#ffffff' },
+  { codigo: 'SUI', nombre: 'Suiza', conf: 'UEFA', rating: 74, primario: '#ef4444', secundario: '#ffffff' },
+  { codigo: 'DEN', nombre: 'Dinamarca', conf: 'UEFA', rating: 74, primario: '#dc2626', secundario: '#ffffff' },
+  { codigo: 'NOR', nombre: 'Noruega', conf: 'UEFA', rating: 74, primario: '#b91c1c', secundario: '#1e3a8a' },
+  { codigo: 'AUT', nombre: 'Austria', conf: 'UEFA', rating: 73, primario: '#dc2626', secundario: '#ffffff' },
+  { codigo: 'POL', nombre: 'Polonia', conf: 'UEFA', rating: 73, primario: '#ffffff', secundario: '#dc2626' },
+  { codigo: 'SRB', nombre: 'Serbia', conf: 'UEFA', rating: 72, primario: '#b91c1c', secundario: '#ffffff' },
+  // CONCACAF / AFC / CAF (10)
+  { codigo: 'MAR', nombre: 'Marruecos', conf: 'RESTO', rating: 77, primario: '#b91c1c', secundario: '#15803d' },
+  { codigo: 'JPN', nombre: 'Japón', conf: 'RESTO', rating: 76, primario: '#1d4ed8', secundario: '#ffffff' },
+  { codigo: 'SEN', nombre: 'Senegal', conf: 'RESTO', rating: 75, primario: '#16a34a', secundario: '#facc15' },
+  { codigo: 'MEX', nombre: 'México', conf: 'RESTO', rating: 75, primario: '#15803d', secundario: '#dc2626' },
+  { codigo: 'USA', nombre: 'Estados Unidos', conf: 'RESTO', rating: 75, primario: '#f8fafc', secundario: '#1d4ed8' },
+  { codigo: 'KOR', nombre: 'Corea del Sur', conf: 'RESTO', rating: 74, primario: '#dc2626', secundario: '#111827' },
+  { codigo: 'KSA', nombre: 'Arabia Saudita', conf: 'RESTO', rating: 72, primario: '#15803d', secundario: '#ffffff' },
+  { codigo: 'CAN', nombre: 'Canadá', conf: 'RESTO', rating: 72, primario: '#dc2626', secundario: '#ffffff' },
+  { codigo: 'CRC', nombre: 'Costa Rica', conf: 'RESTO', rating: 70, primario: '#dc2626', secundario: '#1d4ed8' },
+  { codigo: 'PAN', nombre: 'Panamá', conf: 'RESTO', rating: 70, primario: '#ef4444', secundario: '#1e3a8a' },
+];
+
+function seleccionPorCodigo(cod) {
+  return SELECCIONES_CATALOGO.find((s) => s.codigo === cod) || null;
+}
+
+function seleccionPorNombre(nom) {
+  const n = String(nom || '').trim().toLowerCase();
+  return SELECCIONES_CATALOGO.find((s) => s.nombre.toLowerCase() === n) || null;
+}
+
+function calcularPuntajeConvocatoria(jug, stats = {}) {
+  const avgNota = Number(stats.avgNota || 0);
+  const formaNorm = clampNum(Number(jug.forma || 3), 1, 5);
+  const animoNorm = clampNum(Number(jug.animo || 3), 1, 5);
+  const goles = Number(stats.goles || 0);
+  const asis = Number(stats.asistencias || 0);
+  const golesRec = Number(stats.golesUltimos3 || 0);
+  const notaEscala = avgNota > 0 ? clampNum((avgNota - 4.0) * 18 + 46, 46, 99) : 58 + formaNorm * 5;
+  const rachaBonus = Math.min(14, goles * 1.4 + asis * 1.0 + golesRec * 2.5);
+  const actualidad = clampNum(notaEscala * 0.72 + (formaNorm * 14 + animoNorm * 4) * 0.28 + rachaBonus, 42, 100);
+  const baseMedia = clampNum(Number(jug.media || 68), 45, 99);
+  const puntaje = Math.round((actualidad * 0.7 + baseMedia * 0.3) * 10) / 10;
+  return { puntaje, actualidad: Math.round(actualidad * 10) / 10, baseMedia };
+}
+
+function construirTablaEliminatoriaVacia(codigos) {
+  return codigos.map((cod) => {
+    const sel = seleccionPorCodigo(cod);
+    return {
+      codigo: cod,
+      nombre: sel?.nombre || cod,
+      conf: sel?.conf || 'RESTO',
+      pj: 0,
+      pg: 0,
+      pe: 0,
+      pp: 0,
+      gf: 0,
+      gc: 0,
+      pts: 0,
+    };
+  });
+}
+
+function ordenarTablaSelecciones(filas) {
+  return (filas || []).slice().sort((a, b) => {
+    if (b.pts !== a.pts) return b.pts - a.pts;
+    const difB = (b.gf || 0) - (b.gc || 0);
+    const difA = (a.gf || 0) - (a.gc || 0);
+    if (difB !== difA) return difB - difA;
+    if ((b.gf || 0) !== (a.gf || 0)) return (b.gf || 0) - (a.gf || 0);
+    return String(a.nombre || '').localeCompare(String(b.nombre || ''));
+  });
+}
+
+function inicializarEstadoSelecciones(temporada = 1) {
+  const cicloInicio = Math.floor((Math.max(1, temporada) - 1) / 4) * 4 + 1;
+  return {
+    ciclo_inicio: cicloInicio,
+    ciclo_fin: cicloInicio + 3,
+    eliminatorias: {
+      CONMEBOL: construirTablaEliminatoriaVacia(SELECCIONES_CATALOGO.filter((s) => s.conf === 'CONMEBOL').map((s) => s.codigo)),
+      UEFA: construirTablaEliminatoriaVacia(SELECCIONES_CATALOGO.filter((s) => s.conf === 'UEFA').map((s) => s.codigo)),
+      RESTO: construirTablaEliminatoriaVacia(SELECCIONES_CATALOGO.filter((s) => s.conf === 'RESTO').map((s) => s.codigo)),
+      ultimos_resultados: [],
+      ventanas_jugadas: 0,
+    },
+    torneos: [],
+    estadisticas_jugadores: {},
+    ultimas_convocatorias: [],
+  };
+}
+
+function obtenerEstadoSeleccionesSala(sala = state.sala) {
+  const raw = sala?.config_competiciones?.selecciones_estado;
+  if (raw && typeof raw === 'object' && raw.eliminatorias) return raw;
+  return inicializarEstadoSelecciones(sala?.temporada_actual || 1);
+}
+
+function recopilarPlantelesSelecciones(jugadoresSala = [], catalogoClubes = [], { sub20 = false } = {}) {
+  const poolPorSel = new Map();
+  for (const s of SELECCIONES_CATALOGO) poolPorSel.set(s.codigo, []);
+
+  const usarPartidos = Array.isArray(state.partidos) && state.partidos.length > 0;
+  for (const j of jugadoresSala || []) {
+    if (!j || j.retirado) continue;
+    if (sub20 && Number(j.edad || 24) > 20) continue;
+    const sel = seleccionPorNombre(j.nacionalidad || 'Argentina');
+    if (!sel) continue;
+    const st = usarPartidos ? obtenerEstadisticasJugadorTemporada(j.id, j.nombre, j.club_id) : { pj: 0, goles: 0, asistencias: 0, avgNota: 0, golesUltimos3: 0 };
+    const sc = calcularPuntajeConvocatoria(j, st);
+    poolPorSel.get(sel.codigo).push({
+      id: j.id,
+      nombre: j.nombre,
+      edad: Number(j.edad || 24),
+      posicion: j.posicion || 'MED',
+      media: Number(j.media || 70),
+      actualidad: sc.actualidad,
+      puntaje: sc.puntaje,
+      club_id: j.club_id || null,
+      es_liga: true,
+    });
+  }
+
+  for (const cc of catalogoClubes || []) {
+    for (const pj of cc.jugadores || []) {
+      if (sub20 && Number(pj.edad || 24) > 20) continue;
+      const sel = seleccionPorNombre(pj.nacionalidad || cc.pais);
+      if (!sel) continue;
+      const sc = calcularPuntajeConvocatoria({ ...pj, forma: 3 + ((pj.media || 70) % 2), animo: 4 }, { avgNota: 6.7 + ((pj.media || 70) - 70) * 0.04 });
+      poolPorSel.get(sel.codigo).push({
+        id: pj.id,
+        nombre: pj.nombre,
+        edad: Number(pj.edad || 24),
+        posicion: pj.posicion || 'MED',
+        media: Number(pj.media || 72),
+        actualidad: sc.actualidad,
+        puntaje: sc.puntaje,
+        club_nombre: cc.nombre,
+        es_liga: false,
+      });
+    }
+  }
+
+  for (const [cod, arr] of poolPorSel.entries()) {
+    arr.sort((a, b) => b.puntaje - a.puntaje);
+    poolPorSel.set(cod, arr.slice(0, 18));
+  }
+  return poolPorSel;
+}
+
+function ratingSeleccionEfectivo(cod, poolPorSel, sub20 = false) {
+  const sel = seleccionPorCodigo(cod);
+  const base = sel?.rating || 72;
+  const arr = poolPorSel?.get(cod) || [];
+  if (arr.length === 0) return sub20 ? Math.max(62, base - 6) : base;
+  const top = arr.slice(0, 11);
+  const prom = top.reduce((acc, x) => acc + x.puntaje, 0) / top.length;
+  return Math.round((base * 0.45 + prom * 0.55) * 10) / 10;
+}
+
+function simularPartidoSeleccion(codL, codV, poolPorSel, { knockout = false, sub20 = false, estadisticasMap = null, torneoNombre = '' } = {}) {
+  const rL = ratingSeleccionEfectivo(codL, poolPorSel, sub20) + (knockout ? 0 : 1.4);
+  const rV = ratingSeleccionEfectivo(codV, poolPorSel, sub20);
+  const diff = clampNum((rL - rV) * 0.055, -1.1, 1.1);
+  const lamL = clampNum((sub20 ? 1.35 : 1.25) + diff, 0.35, 3.1);
+  const lamV = clampNum((sub20 ? 1.3 : 1.15) - diff * 0.9, 0.35, 2.9);
+
+  let gL = poisson(lamL);
+  let gV = poisson(lamV);
+  let penales = null;
+  if (knockout && gL === gV) {
+    const pL = Math.random() + (rL >= rV ? 0.04 : 0);
+    const pV = Math.random();
+    const basePen = 3 + Math.floor(Math.random() * 3);
+    if (pL >= pV) penales = `${basePen + 1}-${basePen}`;
+    else penales = `${basePen}-${basePen + 1}`;
+  }
+
+  const registrarGoles = (cod, cant) => {
+    if (!estadisticasMap || cant <= 0) return;
+    const plantel = (poolPorSel?.get(cod) || []).filter((x) => x.posicion !== 'POR');
+    const atacantes = plantel.filter((x) => x.posicion === 'DEL' || x.posicion === 'MED');
+    const cand = atacantes.length > 0 ? atacantes : plantel;
+    if (cand.length === 0) return;
+    for (let i = 0; i < cant; i++) {
+      const idx = Math.min(cand.length - 1, Math.floor(Math.pow(Math.random(), 1.65) * cand.length));
+      const g = cand[idx];
+      const key = `${g.nombre}::${cod}`;
+      const prev = estadisticasMap[key] || { nombre: g.nombre, seleccion: cod, club_id: g.club_id || null, goles: 0, mvp: 0, partidos: 0, ultimo_torneo: torneoNombre };
+      prev.goles += 1;
+      prev.ultimo_torneo = torneoNombre;
+      estadisticasMap[key] = prev;
+    }
+  };
+  registrarGoles(codL, gL);
+  registrarGoles(codV, gV);
+
+  if (estadisticasMap) {
+    for (const c of [codL, codV]) {
+      const fig = (poolPorSel?.get(c) || [])[0];
+      if (!fig) continue;
+      const key = `${fig.nombre}::${c}`;
+      const prev = estadisticasMap[key] || { nombre: fig.nombre, seleccion: c, club_id: fig.club_id || null, goles: 0, mvp: 0, partidos: 0, ultimo_torneo: torneoNombre };
+      prev.partidos += 1;
+      if ((c === codL && gL > gV) || (c === codV && gV > gL)) prev.mvp += 1;
+      estadisticasMap[key] = prev;
+    }
+  }
+
+  let ganador = null;
+  if (gL > gV) ganador = codL;
+  else if (gV > gL) ganador = codV;
+  else if (penales) {
+    const [p1, p2] = penales.split('-').map(Number);
+    ganador = p1 >= p2 ? codL : codV;
+  }
+
+  return {
+    local: codL,
+    visitante: codV,
+    goles_local: gL,
+    goles_visitante: gV,
+    penales,
+    ganador,
+  };
+}
+
+function aplicarResultadoEliminatoria(tabla, res) {
+  const fL = tabla.find((x) => x.codigo === res.local);
+  const fV = tabla.find((x) => x.codigo === res.visitante);
+  if (!fL || !fV) return;
+  fL.pj += 1;
+  fV.pj += 1;
+  fL.gf += res.goles_local;
+  fL.gc += res.goles_visitante;
+  fV.gf += res.goles_visitante;
+  fV.gc += res.goles_local;
+  if (res.goles_local > res.goles_visitante) {
+    fL.pg += 1;
+    fL.pts += 3;
+    fV.pp += 1;
+  } else if (res.goles_visitante > res.goles_local) {
+    fV.pg += 1;
+    fV.pts += 3;
+    fL.pp += 1;
+  } else {
+    fL.pe += 1;
+    fV.pe += 1;
+    fL.pts += 1;
+    fV.pts += 1;
+  }
+}
+
+function simularVentanaEliminatorias(selEstado, poolPorSel, temporada, jornada) {
+  if (!selEstado || !selEstado.eliminatorias) return selEstado;
+  const est = selEstado;
+  const recientes = [];
+  const estadMap = est.estadisticas_jugadores || {};
+
+  for (const confKey of ['CONMEBOL', 'UEFA', 'RESTO']) {
+    const tabla = est.eliminatorias[confKey] || [];
+    if (tabla.length < 2) continue;
+    const mezclada = tabla
+      .slice()
+      .sort((a, b) => ((a.pj - b.pj) || (Math.random() - 0.5)));
+    const cruces = Math.min(Math.floor(mezclada.length / 2), 6);
+    for (let i = 0; i < cruces * 2; i += 2) {
+      const eL = mezclada[i];
+      const eV = mezclada[i + 1];
+      if (!eL || !eV) continue;
+      const res = simularPartidoSeleccion(eL.codigo, eV.codigo, poolPorSel, {
+        knockout: false,
+        sub20: false,
+        estadisticasMap: estadMap,
+        torneoNombre: `Eliminatorias T${temporada}`,
+      });
+      aplicarResultadoEliminatoria(tabla, res);
+      if (confKey === 'CONMEBOL' || res.local === 'ESP' || res.local === 'FRA' || res.local === 'ENG') {
+        recientes.push({ ...res, conf: confKey, jornada });
+      }
+    }
+    est.eliminatorias[confKey] = ordenarTablaSelecciones(tabla);
+  }
+
+  est.eliminatorias.ventanas_jugadas = Number(est.eliminatorias.ventanas_jugadas || 0) + 1;
+  est.eliminatorias.ultimos_resultados = recientes.slice(0, 12);
+  est.estadisticas_jugadores = compactarEstadisticasSelecciones(estadMap);
+  return est;
+}
+
+function compactarEstadisticasSelecciones(estadMap) {
+  const arr = Object.entries(estadMap || {})
+    .sort((a, b) => (b[1].goles * 3 + b[1].mvp) - (a[1].goles * 3 + a[1].mvp))
+    .slice(0, 45);
+  return Object.fromEntries(arr);
+}
+
+function simularTorneoCortoSelecciones({ codigo, nombre, categoria, participantesCod, temporada, poolPorSel, estadisticasMap }) {
+  const codigos = (participantesCod || []).slice(0, 16);
+  if (codigos.length < 4) return null;
+  const sub20 = categoria === 'SUB20';
+  const numGrupos = codigos.length >= 16 ? 4 : codigos.length >= 12 ? 3 : 2;
+  const letras = ['A', 'B', 'C', 'D'];
+  const ordenados = codigos
+    .slice()
+    .sort((a, b) => ratingSeleccionEfectivo(b, poolPorSel, sub20) - ratingSeleccionEfectivo(a, poolPorSel, sub20));
+
+  const gruposMap = {};
+  for (let i = 0; i < numGrupos; i++) gruposMap[letras[i]] = [];
+  ordenados.forEach((cod, idx) => {
+    const gIdx = idx % numGrupos;
+    gruposMap[letras[gIdx]].push(cod);
+  });
+
+  const gruposTablas = {};
+  const clasificados = [];
+  for (const [letra, lista] of Object.entries(gruposMap)) {
+    const tabla = construirTablaEliminatoriaVacia(lista);
+    for (let i = 0; i < lista.length; i++) {
+      for (let j = i + 1; j < lista.length; j++) {
+        const res = simularPartidoSeleccion(lista[i], lista[j], poolPorSel, {
+          knockout: false,
+          sub20,
+          estadisticasMap,
+          torneoNombre: `${nombre} T${temporada}`,
+        });
+        aplicarResultadoEliminatoria(tabla, res);
+      }
+    }
+    const ord = ordenarTablaSelecciones(tabla);
+    gruposTablas[letra] = ord;
+    if (ord[0]) clasificados.push(ord[0].codigo);
+    if (ord[1]) clasificados.push(ord[1].codigo);
+  }
+
+  // Asegurar potencia de 2 (8 para cuartos, o 4 para semis)
+  let ronda = clasificados.slice(0, clasificados.length >= 8 ? 8 : 4);
+  const rondasLog = [];
+  let campeon = null;
+  let subcampeon = null;
+
+  while (ronda.length >= 2) {
+    const nombreRonda = ronda.length === 8 ? 'Cuartos' : ronda.length === 4 ? 'Semifinal' : 'Final';
+    const partidosRonda = [];
+    const ganadores = [];
+    for (let i = 0; i < ronda.length; i += 2) {
+      const a = ronda[i];
+      const b = ronda[i + 1];
+      if (!a || !b) {
+        if (a) ganadores.push(a);
+        continue;
+      }
+      const res = simularPartidoSeleccion(a, b, poolPorSel, {
+        knockout: true,
+        sub20,
+        estadisticasMap,
+        torneoNombre: `${nombre} T${temporada}`,
+      });
+      partidosRonda.push(res);
+      ganadores.push(res.ganador);
+      if (ronda.length === 2) {
+        campeon = res.ganador;
+        subcampeon = res.ganador === a ? b : a;
+      }
+    }
+    rondasLog.push({ fase: nombreRonda, partidos: partidosRonda });
+    ronda = ganadores;
+  }
+
+  const goleadoresTorneo = Object.values(estadisticasMap || {})
+    .filter((s) => s.ultimo_torneo === `${nombre} T${temporada}` && s.goles > 0)
+    .sort((a, b) => b.goles - a.goles || b.mvp - a.mvp)
+    .slice(0, 5);
+
+  const selCamp = seleccionPorCodigo(campeon);
+  const selSub = seleccionPorCodigo(subcampeon);
+  return {
+    id: `${codigo}_T${temporada}`,
+    codigo,
+    nombre,
+    categoria,
+    temporada,
+    campeon_codigo: campeon,
+    campeon_nombre: selCamp?.nombre || campeon,
+    subcampeon_codigo: subcampeon,
+    subcampeon_nombre: selSub?.nombre || subcampeon,
+    grupos: gruposTablas,
+    eliminatorias: rondasLog,
+    goleadores: goleadoresTorneo,
+  };
+}
+
+function simularTorneosDelCicloEnSegundoPlano(selEstado, temporada, jugadoresSala = [], catalogoClubes = []) {
+  const est = selEstado && selEstado.eliminatorias ? selEstado : inicializarEstadoSelecciones(temporada);
+  const yaHecho = (cod) => (est.torneos || []).some((t) => t.codigo === cod && t.temporada === temporada);
+  const estadMap = est.estadisticas_jugadores || {};
+  const nuevosTorneos = [];
+
+  // Mundial Sub-20 en temporadas impares (T1, T3, T5...)
+  if (temporada % 2 === 1 && !yaHecho('MUNDIAL_SUB20')) {
+    const poolU20 = recopilarPlantelesSelecciones(jugadoresSala, catalogoClubes, { sub20: true });
+    const topU20 = SELECCIONES_CATALOGO.slice()
+      .sort((a, b) => ratingSeleccionEfectivo(b.codigo, poolU20, true) - ratingSeleccionEfectivo(a.codigo, poolU20, true))
+      .slice(0, 16)
+      .map((s) => s.codigo);
+    const tU20 = simularTorneoCortoSelecciones({
+      codigo: 'MUNDIAL_SUB20',
+      nombre: 'Mundial Sub-20',
+      categoria: 'SUB20',
+      participantesCod: topU20,
+      temporada,
+      poolPorSel: poolU20,
+      estadisticasMap: estadMap,
+    });
+    if (tU20) nuevosTorneos.push(tU20);
+  }
+
+  // Copa América & Eurocopa cada 4 años (T2, T6, T10...)
+  if (temporada % 4 === 2) {
+    const poolMay = recopilarPlantelesSelecciones(jugadoresSala, catalogoClubes, { sub20: false });
+    if (!yaHecho('COPA_AMERICA')) {
+      const partCA = [
+        ...SELECCIONES_CATALOGO.filter((s) => s.conf === 'CONMEBOL').map((s) => s.codigo),
+        'MEX',
+        'USA',
+      ];
+      const tCA = simularTorneoCortoSelecciones({
+        codigo: 'COPA_AMERICA',
+        nombre: 'Copa América',
+        categoria: 'MAYOR',
+        participantesCod: partCA,
+        temporada,
+        poolPorSel: poolMay,
+        estadisticasMap: estadMap,
+      });
+      if (tCA) nuevosTorneos.push(tCA);
+    }
+    if (!yaHecho('EUROCOPA')) {
+      const partEU = SELECCIONES_CATALOGO.filter((s) => s.conf === 'UEFA').map((s) => s.codigo);
+      const tEU = simularTorneoCortoSelecciones({
+        codigo: 'EUROCOPA',
+        nombre: 'Eurocopa',
+        categoria: 'MAYOR',
+        participantesCod: partEU,
+        temporada,
+        poolPorSel: poolMay,
+        estadisticasMap: estadMap,
+      });
+      if (tEU) nuevosTorneos.push(tEU);
+    }
+  }
+
+  // Mundial Mayor cada 4 temporadas (T4, T8, T12...) usando clasificados de Eliminatorias
+  if (temporada % 4 === 0 && !yaHecho('MUNDIAL_MAYOR')) {
+    const poolMay = recopilarPlantelesSelecciones(jugadoresSala, catalogoClubes, { sub20: false });
+    const conmebolQ = ordenarTablaSelecciones(est.eliminatorias.CONMEBOL).slice(0, 6).map((x) => x.codigo);
+    const uefaQ = ordenarTablaSelecciones(est.eliminatorias.UEFA).slice(0, 7).map((x) => x.codigo);
+    const restoQ = ordenarTablaSelecciones(est.eliminatorias.RESTO).slice(0, 3).map((x) => x.codigo);
+    const partMundial = [...new Set([...conmebolQ, ...uefaQ, ...restoQ])].slice(0, 16);
+    const tWM = simularTorneoCortoSelecciones({
+      codigo: 'MUNDIAL_MAYOR',
+      nombre: 'Copa del Mundo Mayor',
+      categoria: 'MAYOR',
+      participantesCod: partMundial,
+      temporada,
+      poolPorSel: poolMay,
+      estadisticasMap: estadMap,
+    });
+    if (tWM) nuevosTorneos.push(tWM);
+    // Reiniciar Eliminatorias para el próximo ciclo de 4 años
+    est.ciclo_inicio = temporada + 1;
+    est.ciclo_fin = temporada + 4;
+    est.eliminatorias = inicializarEstadoSelecciones(temporada + 1).eliminatorias;
+  }
+
+  if (nuevosTorneos.length > 0) {
+    est.torneos = [...nuevosTorneos, ...(est.torneos || [])].slice(0, 16);
+  }
+  est.estadisticas_jugadores = compactarEstadisticasSelecciones(estadMap);
+  return { seleccionesEstado: est, nuevosTorneos };
+}
+
 async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = []) {
   if (!salaId || siguienteJornada <= 0 || siguienteJornada % 5 !== 0) return;
   const mundo = await db.cargarMundoCompleto(salaId);
   if (!mundo || !mundo.sala) return;
+
+  if (!state.catalogo?.clubes?.length) {
+    await cargarCatalogoMundial();
+  }
 
   const cfg = mundo.sala.config_competiciones && typeof mundo.sala.config_competiciones === 'object'
     ? { ...mundo.sala.config_competiciones }
@@ -10002,32 +10691,51 @@ async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = [
   const updatesJugadores = [];
   const nuevosMovs = [];
   const porClub = {};
+  const convocatoriasResumen = [];
   let totalConvocados = 0;
 
   for (const club of mundo.clubes) {
-    const plantilla = mundo.jugadores
+    if (club.pais !== 'Argentina' && !club.es_humano) continue;
+    const candidatos = mundo.jugadores
       .filter((j) => j.club_id === club.id && !j.retirado && !obtenerLesionJugador(j.id, mundo.sala))
       .map((j) => {
         const stats = obtenerEstadisticasJugadorTemporada(j.id, j.nombre, club.id);
-        const esConvocable = j.media >= 71 || (j.media >= 68 && stats.avgNota >= 7.1);
-        const scoreSel = j.media * 2 + stats.goles * 1.5 + stats.avgNota * 2;
-        return { jug: j, esConvocable, scoreSel };
-      })
-      .filter((x) => x.esConvocable)
-      .sort((a, b) => b.scoreSel - a.scoreSel)
-      .slice(0, 3);
+        const evalSel = calcularPuntajeConvocatoria(j, stats);
+        const esSub20 = Number(j.edad || 24) <= 20;
+        const elegibleMayor = j.media >= 69 || evalSel.puntaje >= 70;
+        const elegibleSub20 = esSub20 && (j.media >= 62 || evalSel.puntaje >= 65);
+        return { jug: j, stats, evalSel, esSub20, elegibleMayor, elegibleSub20 };
+      });
 
-    if (plantilla.length === 0) continue;
+    const elegidosMayor = candidatos
+      .filter((x) => x.elegibleMayor)
+      .sort((a, b) => b.evalSel.puntaje - a.evalSel.puntaje)
+      .slice(0, 3)
+      .map((x) => ({ ...x, categoria: 'MAYOR' }));
+
+    const idsMayor = new Set(elegidosMayor.map((x) => x.jug.id));
+    const elegidosSub20 = candidatos
+      .filter((x) => !idsMayor.has(x.jug.id) && x.elegibleSub20)
+      .sort((a, b) => b.evalSel.puntaje - a.evalSel.puntaje)
+      .slice(0, 2)
+      .map((x) => ({ ...x, categoria: 'SUB20' }));
+
+    const elegidos = [...elegidosMayor, ...elegidosSub20];
+    if (elegidos.length === 0) continue;
 
     let totalClub = 0;
     const listaClub = [];
-    for (const item of plantilla) {
+    for (const item of elegidos) {
       const j = item.jug;
-      const premio = Math.max(120000, Math.round(((j.media - 64) * 30000 + 90000) / 10000) * 10000);
-      const boostPct = j.media >= 80 ? 0.14 : j.media >= 75 ? 0.1 : 0.07;
+      const esSub20 = item.categoria === 'SUB20';
+      const premio = esSub20
+        ? Math.max(85000, Math.round(((j.media - 58) * 18000 + 70000) / 10000) * 10000)
+        : Math.max(130000, Math.round(((j.media - 64) * 32000 + 100000) / 10000) * 10000);
+      const boostPct = esSub20 ? 0.08 : j.media >= 80 ? 0.14 : j.media >= 75 ? 0.1 : 0.07;
       const valorBase = Number(j.valor || calcularValorJugador(j.media, j.edad));
       const valorNuevo = Math.max(valorBase + 100000, Math.round((valorBase * (1 + boostPct)) / 10000) * 10000);
       const clausulaNueva = Math.max(Number(j.clausula_rescision || 0), calcularClausulaDefecto(valorNuevo, j.media));
+      const nac = j.nacionalidad || club.pais || 'Argentina';
 
       totalClub += premio;
       totalConvocados += 1;
@@ -10036,13 +10744,21 @@ async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = [
         valor: valorNuevo,
         clausula_rescision: clausulaNueva,
       });
-      listaClub.push({
+      const rowConv = {
         id: j.id,
         nombre: j.nombre,
+        nacionalidad: nac,
+        club_id: club.id,
+        club_nombre: club.nombre,
+        categoria: item.categoria,
         media: j.media,
+        actualidad: item.evalSel.actualidad,
+        puntaje: item.evalSel.puntaje,
         premio,
         valorNuevo,
-      });
+      };
+      listaClub.push(rowConv);
+      convocatoriasResumen.push(rowConv);
     }
 
     if (totalClub > 0) {
@@ -10053,24 +10769,44 @@ async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = [
           club.id,
           temporada,
           'FECHA_FIFA',
-          `Premio Fecha FIFA J${siguienteJornada}: ${listaClub.length} convocado(s) (${listaClub.map((x) => x.nombre).join(', ')})`,
+          `Premio Fecha FIFA J${siguienteJornada}: ${listaClub.length} citado(s) Mayor/Sub-20 (${listaClub.map((x) => x.nombre).join(', ')})`,
           totalClub
         )
       );
       porClub[club.id] = { jugadores: listaClub, totalPremio: totalClub };
 
       if (club.id === state.miClubId) {
-        notifs.push(`Fecha FIFA: ${listaClub.length} convocado(s) · +${formatoDinero(totalClub)} y suba de valor.`);
+        notifs.push(`Fecha FIFA: ${listaClub.length} convocado(s) · +${formatoDinero(totalClub)} y mayor valor.`);
       }
     }
   }
 
-  if (updatesClubes.length > 0) await db.actualizarLote('clubes', updatesClubes);
-  if (updatesJugadores.length > 0) await db.actualizarLote('jugadores', updatesJugadores);
+  // Simular Eliminatorias y Torneos de Selecciones en segundo plano
+  const catClubes = state.catalogo?.clubes || [];
+  let selEstado = cfg.selecciones_estado && cfg.selecciones_estado.eliminatorias
+    ? JSON.parse(JSON.stringify(cfg.selecciones_estado))
+    : inicializarEstadoSelecciones(temporada);
+
+  const poolMayor = recopilarPlantelesSelecciones(mundo.jugadores, catClubes, { sub20: false });
+  selEstado = simularVentanaEliminatorias(selEstado, poolMayor, temporada, siguienteJornada);
+  selEstado.ultimas_convocatorias = convocatoriasResumen
+    .sort((a, b) => b.puntaje - a.puntaje)
+    .slice(0, 24);
+
+  let nuevosTorneosSel = [];
+  if (siguienteJornada >= 15) {
+    const resTorneo = simularTorneosDelCicloEnSegundoPlano(selEstado, temporada, mundo.jugadores, catClubes);
+    selEstado = resTorneo.seleccionesEstado;
+    nuevosTorneosSel = resTorneo.nuevosTorneos;
+  }
+
+  if (updatesClubes.length > 0) await db.actualizarLote('clubes', updatesClubes, salaId);
+  if (updatesJugadores.length > 0) await db.actualizarLote('jugadores', updatesJugadores, salaId);
   if (nuevosMovs.length > 0) await db.insertar('movimientos_financieros', nuevosMovs);
 
   procesadas.push(clave);
   cfg.fechas_fifa_procesadas = procesadas;
+  cfg.selecciones_estado = selEstado;
   cfg.ultima_fecha_fifa = {
     temporada,
     jornada: siguienteJornada,
@@ -10080,12 +10816,15 @@ async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = [
   await db.actualizarPorId('salas', salaId, { config_competiciones: cfg });
   if (state.sala?.id === salaId) state.sala.config_competiciones = cfg;
 
-  if (totalConvocados > 0) {
+  if (totalConvocados > 0 || nuevosTorneosSel.length > 0) {
+    const torneoTxt = nuevosTorneosSel.length > 0
+      ? ` · 🏆 ${nuevosTorneosSel.map((t) => `${t.nombre}: Campeón ${t.campeon_nombre}`).join(' | ')}`
+      : '';
     await publicarNoticiaChat(
       salaId,
       null,
       'Fecha FIFA Oficial',
-      `Convocatoria internacional (J${siguienteJornada}): ${totalConvocados} futbolistas de la liga fueron citados a sus selecciones, dejando premios FIFA y mayor cotización en sus clubes.`,
+      `🌍 Fecha FIFA J${siguienteJornada}: ${totalConvocados} futbolistas citados (70% actualidad/nota · 30% media) entre Mayor y Sub-20.${torneoTxt}`,
       'SISTEMA'
     );
   }
@@ -11510,6 +12249,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
             sala_id: mundo.sala.id,
             club_id: buyer.id,
             nombre: nombreFinal,
+            nacionalidad: catJug.nacionalidad || catClub.pais || 'Argentina',
             posicion: catJug.posicion,
             edad: catJug.edad,
             media: catJug.media,
@@ -12364,7 +13104,7 @@ async function simularTemporadaCompleta() {
 // ============================================================================
 // SISTEMA DE TEMPORADAS, ASCENSOS/DESCENSOS, ENVEJECIMIENTO Y CANTERANOS
 // ============================================================================
-function generarCanterano(salaId, clubId, posicion, dorsal) {
+function generarCanterano(salaId, clubId, posicion, dorsal, paisClub = 'Argentina') {
   const edad = 16 + Math.floor(Math.random() * 3);
   const media = 59 + Math.floor(Math.random() * 11);
   const potencial = Math.min(94, media + 12 + Math.floor(Math.random() * 14));
@@ -12378,6 +13118,7 @@ function generarCanterano(salaId, clubId, posicion, dorsal) {
     sala_id: salaId,
     club_id: clubId,
     nombre,
+    nacionalidad: paisClub || 'Argentina',
     posicion,
     edad,
     media,
@@ -12559,6 +13300,7 @@ function crearClubExtranjeroLiviano(salaId, catClub) {
     liga_id: null,
     codigo_externo: catClub.codigo,
     nombre: catClub.nombre,
+    ciudad: catClub.ciudad || '',
     estadio: catClub.estadio || `Estadio ${catClub.nombre}`,
     apodo_hinchada: catClub.apodo_hinchada || catClub.nombre,
     pais: catClub.pais,
@@ -12610,21 +13352,84 @@ function elegirCampeonCatalogoPonderado(candidatos, { excluirCodigos = new Set()
   };
 }
 
+const LIGAS_MUNDO_ESPEC = [
+  { codigo: 'PREMIER_LEAGUE', nombre: 'Premier League', liga: 'Premier League', pais: 'Inglaterra', ptsBase: 81 },
+  { codigo: 'LALIGA', nombre: 'LaLiga', liga: 'LaLiga EA Sports', pais: 'España', ptsBase: 82 },
+  { codigo: 'SERIE_A', nombre: 'Serie A', liga: 'Serie A', pais: 'Italia', ptsBase: 80 },
+  { codigo: 'BUNDESLIGA', nombre: 'Bundesliga', liga: 'Bundesliga', pais: 'Alemania', ptsBase: 79 },
+  { codigo: 'LIGUE_1', nombre: 'Ligue 1', liga: 'Ligue 1', pais: 'Francia', ptsBase: 78 },
+  { codigo: 'BRASILEIRAO', nombre: 'Brasileirão', liga: 'Brasileirão Série A', pais: 'Brasil', ptsBase: 75 },
+  { codigo: 'PRIMEIRA_LIGA', nombre: 'Primeira Liga', liga: 'Primeira Liga', pais: 'Portugal', ptsBase: 77 },
+  { codigo: 'EREDIVISIE', nombre: 'Eredivisie', liga: 'Eredivisie', pais: 'Países Bajos', ptsBase: 76 },
+  { codigo: 'BELGIAN_PRO', nombre: 'Belgian Pro League', liga: 'Belgian Pro League', pais: 'Bélgica', ptsBase: 71 },
+  { codigo: 'SUPER_LIG', nombre: 'Süper Lig', liga: 'Süper Lig', pais: 'Turquía', ptsBase: 74 },
+  { codigo: 'SAUDI_PRO', nombre: 'Saudi Pro League', liga: 'Saudi Pro League', pais: 'Arabia Saudita', ptsBase: 74 },
+  { codigo: 'J1_LEAGUE', nombre: 'J1 League', liga: 'J1 League', pais: 'Japón', ptsBase: 69 },
+  { codigo: 'LIGA_MX', nombre: 'Liga MX', liga: 'Liga MX', pais: 'México', ptsBase: 0 },
+  { codigo: 'MLS', nombre: 'MLS', liga: 'Major League Soccer', pais: 'Estados Unidos', ptsBase: 0 },
+  { codigo: 'PARAGUAY_PRIM', nombre: 'Primera División', liga: 'Primera División de Paraguay', pais: 'Paraguay', ptsBase: 68 },
+  { codigo: 'ECUADOR_SERIEA', nombre: 'LigaPro Serie A', liga: 'LigaPro Serie A', pais: 'Ecuador', ptsBase: 69 },
+  { codigo: 'PERU_LIGA1', nombre: 'Liga 1 Perú', liga: 'Liga 1 Perú', pais: 'Perú', ptsBase: 68 },
+  { codigo: 'CHILE_PRIMERA', nombre: 'Liga de Primera', liga: 'Liga de Primera', pais: 'Chile', ptsBase: 66 },
+  { codigo: 'URUGUAY_PRIM', nombre: 'Campeonato Uruguayo', liga: 'Campeonato Uruguayo', pais: 'Uruguay', ptsBase: 68 },
+  { codigo: 'COLOMBIA_PRIM', nombre: 'Categoría Primera A', liga: 'Categoría Primera A', pais: 'Colombia', ptsBase: 69 },
+];
+
+function generarTablasLigasMundo(temporada, clubesCatalogo = []) {
+  const lista = Array.isArray(clubesCatalogo) ? clubesCatalogo : [];
+  if (lista.length === 0) return { temporada, ligas: [] };
+  const ligasOut = [];
+  for (const spec of LIGAS_MUNDO_ESPEC) {
+    const cands = lista.filter((c) => c.pais === spec.pais);
+    if (cands.length === 0) continue;
+    const primera = cands.filter((c) => c.liga === spec.liga);
+    const baseClub = primera.length >= 4 ? primera : cands;
+    const ordenados = baseClub
+      .slice()
+      .sort((a, b) => {
+        const ra = Number(a.reputacion || a.media_general || 74) + (Math.random() * 6 - 3);
+        const rb = Number(b.reputacion || b.media_general || 74) + (Math.random() * 6 - 3);
+        return rb - ra;
+      });
+    const pj = 30;
+    const tabla = ordenados.map((cl, idx) => {
+      const rep = Number(cl.reputacion || cl.media_general || 74);
+      const pts = Math.max(26, Math.round((spec.ptsBase > 0 ? spec.ptsBase : 66) - idx * (5.2 + Math.random() * 1.4) + (rep - 76) * 0.4));
+      const pg = clampNum(Math.floor(pts / 3) - Math.floor(Math.random() * 2), 4, 26);
+      const pe = clampNum(pts - pg * 3, 2, 12);
+      const pp = Math.max(0, pj - pg - pe);
+      const dg = Math.max(-18, Math.round((pg - pp) * 1.8 + (idx === 0 ? 6 : 0)));
+      return {
+        codigo: cl.codigo,
+        nombre: cl.nombre,
+        ciudad: cl.ciudad || '',
+        division: cl.division || 'PRIMERA',
+        pj,
+        pg,
+        pe,
+        pp,
+        dg,
+        pts: pg * 3 + pe,
+      };
+    });
+    tabla.sort((a, b) => b.pts - a.pts || b.dg - a.dg);
+    ligasOut.push({
+      codigo: spec.codigo,
+      nombre: spec.nombre,
+      pais: spec.pais,
+      campeon_nombre: tabla[0]?.nombre || '',
+      subcampeon_nombre: tabla[1]?.nombre || '',
+      tabla,
+    });
+  }
+  return { temporada, ligas: ligasOut };
+}
+
 function simularCampeonesInternacionalesYExtranjeros(temporadaCerrada, clubesCatalogo = []) {
   const lista = Array.isArray(clubesCatalogo) ? clubesCatalogo : [];
   if (lista.length === 0) return [];
 
   const porLiga = (ligaNombre) => lista.filter((c) => c.liga === ligaNombre);
-  const ligasSpec = [
-    { codigo: 'PREMIER_LEAGUE', nombre: 'Premier League', liga: 'Premier League', pais: 'Inglaterra', ptsBase: 81 },
-    { codigo: 'LALIGA', nombre: 'LaLiga', liga: 'LaLiga EA Sports', pais: 'España', ptsBase: 82 },
-    { codigo: 'SERIE_A', nombre: 'Serie A', liga: 'Serie A', pais: 'Italia', ptsBase: 80 },
-    { codigo: 'BUNDESLIGA', nombre: 'Bundesliga', liga: 'Bundesliga', pais: 'Alemania', ptsBase: 79 },
-    { codigo: 'BRASILEIRAO', nombre: 'Brasileirão', liga: 'Brasileirão Série A', pais: 'Brasil', ptsBase: 76 },
-    { codigo: 'LIGA_MX', nombre: 'Liga MX', liga: 'Liga MX', pais: 'México', ptsBase: 0 },
-    { codigo: 'MLS', nombre: 'MLS', liga: 'Major League Soccer', pais: 'Estados Unidos', ptsBase: 0 },
-  ];
-
   const resultadosLigas = [];
   const campeonesLigaEuroSet = new Set();
   const ligasEuro = new Set([
@@ -12635,9 +13440,11 @@ function simularCampeonesInternacionalesYExtranjeros(temporadaCerrada, clubesCat
     'Ligue 1',
     'Primeira Liga',
     'Eredivisie',
+    'Belgian Pro League',
+    'Süper Lig',
   ]);
 
-  for (const spec of ligasSpec) {
+  for (const spec of LIGAS_MUNDO_ESPEC) {
     const cands = porLiga(spec.liga);
     if (cands.length === 0) continue;
     const { campeon, subcampeon } = elegirCampeonCatalogoPonderado(cands, { exponente: 2.9 });
@@ -12669,7 +13476,7 @@ function simularCampeonesInternacionalesYExtranjeros(temporadaCerrada, clubesCat
 
   // UEFA Champions League (top europeos)
   const poolEuroElite = lista
-    .filter((c) => ligasEuro.has(c.liga) && Number(c.reputacion || c.ranking || 75) >= 79)
+    .filter((c) => ligasEuro.has(c.liga) && Number(c.reputacion || c.ranking || 75) >= 78)
     .slice()
     .sort((a, b) => (b.reputacion || b.ranking || 75) - (a.reputacion || a.ranking || 75));
   const uclRes = elegirCampeonCatalogoPonderado(poolEuroElite, { boostCodigos: campeonesLigaEuroSet, exponente: 3.4 });
@@ -13062,7 +13869,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
       if (i === 0 && !tienePortero) pos = 'POR';
       else if (retirosClub[i]) pos = retirosClub[i].posicion;
       const dorsal = 25 + Math.floor(Math.random() * 20);
-      canteranosGenerados.push(generarCanterano(state.sala.id, club.id, pos, dorsal));
+      canteranosGenerados.push(generarCanterano(state.sala.id, club.id, pos, dorsal, club.pais || 'Argentina'));
     }
   }
 
@@ -13723,6 +14530,19 @@ async function avanzarTemporada(confirmadoContratos = false) {
       };
     }
     cfg.salon_fama = sf;
+    // Garantizar que los torneos de selecciones del ciclo de la temporada cerrada queden simulados y actualizados
+    const selAct = cfg.selecciones_estado && cfg.selecciones_estado.eliminatorias
+      ? JSON.parse(JSON.stringify(cfg.selecciones_estado))
+      : inicializarEstadoSelecciones(temporadaCerrada);
+    const { seleccionesEstado: selFinalTemp } = simularTorneosDelCicloEnSegundoPlano(
+      selAct,
+      temporadaCerrada,
+      state.jugadores,
+      state.catalogo?.clubes || []
+    );
+    cfg.selecciones_estado = selFinalTemp;
+    cfg.ligas_mundo_estado = generarTablasLigasMundo(temporadaCerrada, state.catalogo?.clubes || []);
+
     if (campeonesInternacionales.length > 0) {
       const prevHistInt = Array.isArray(cfg.campeones_internacionales_historial)
         ? cfg.campeones_internacionales_historial.filter((x) => x.temporada !== temporadaCerrada)
@@ -13733,6 +14553,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
       ].slice(0, 12);
 
       const resumenTextoMundo = campeonesInternacionales
+        .slice(0, 10)
         .map((x) => `${x.nombre}: ${x.campeon_nombre}`)
         .join(' · ');
       const prevEv = Array.isArray(cfg.ultimos_eventos) ? cfg.ultimos_eventos : [];
@@ -14037,23 +14858,89 @@ function comprimirEscudoCanvas100(archivo) {
   });
 }
 
+let svgCrestSeq = 0;
+
+function obtenerInicialesClub(nombre) {
+  const stop = new Set(['de', 'del', 'la', 'las', 'el', 'los', 'y', 'fc', 'ac', 'sc', 'ca', 'cs', 'club', 'atletico', 'atlético', 'deportivo']);
+  const palabras = String(nombre || 'FC')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  const utiles = palabras.filter((w) => !stop.has(w.toLowerCase()));
+  const base = utiles.length > 0 ? utiles : palabras;
+  if (base.length === 1) return base[0].slice(0, 3).toUpperCase();
+  return base.slice(0, 3).map((w) => w[0]).join('').toUpperCase();
+}
+
+function renderPatronEscudoSVG(diseno, p, s) {
+  if (diseno === 'franjas') {
+    return `
+      <rect x="10" y="2" width="5" height="42" fill="${esc(s)}" />
+      <rect x="19" y="2" width="5" height="42" fill="${esc(s)}" />
+      <rect x="28" y="2" width="5" height="42" fill="${esc(s)}" />
+    `;
+  }
+  if (diseno === 'mitad') {
+    return `<rect x="20" y="2" width="18" height="42" fill="${esc(s)}" />`;
+  }
+  if (diseno === 'banda') {
+    return `<polygon points="2,6 10,2 38,37 30,43" fill="${esc(s)}" />`;
+  }
+  if (diseno === 'horizontal') {
+    return `
+      <rect x="2" y="13" width="36" height="8" fill="${esc(s)}" />
+      <rect x="2" y="27" width="36" height="6" fill="${esc(s)}" />
+    `;
+  }
+  if (diseno === 'franja_central') {
+    return `<rect x="14" y="2" width="12" height="42" fill="${esc(s)}" />`;
+  }
+  if (diseno === 'arcos') {
+    return `
+      <rect x="2" y="16" width="36" height="10" fill="${esc(s)}" />
+      <circle cx="20" cy="21" r="6" fill="${esc(p)}" stroke="${esc(s)}" stroke-width="1.5" />
+    `;
+  }
+  if (diseno === 'v') {
+    return `<polygon points="3,6 20,24 37,6 37,13 20,31 3,13" fill="${esc(s)}" />`;
+  }
+  return `<path d="M5 10 L35 10 L35 13 L5 13 Z" fill="${esc(s)}" opacity="0.28" />`;
+}
+
 function renderEscudoHTML(club, sizeClass = 'w-8 h-8') {
   const safeSrc = escudoSeguro(club?.escudo_base64);
   if (safeSrc) {
-    return `<img src="${safeSrc}" alt="${esc(club.nombre)}" class="${sizeClass} object-contain rounded" />`;
+    return `<img src="${safeSrc}" alt="${esc(club?.nombre || 'Escudo')}" class="${sizeClass} object-contain rounded" />`;
   }
-  const p = club?.colores?.camiseta?.primario || '#10b981';
-  const s = club?.colores?.camiseta?.secundario || '#ffffff';
+  const col = club?.colores;
+  const p = Array.isArray(col) ? col[0] : (col?.camiseta?.primario || col?.primario || '#10b981');
+  const s = Array.isArray(col) ? (col[1] || '#ffffff') : (col?.camiseta?.secundario || col?.secundario || '#ffffff');
+  const diseno = col?.camiseta?.diseno || 'franjas';
+  const siglas = obtenerInicialesClub(club?.nombre || 'FC');
+  const clipId = `clip-esc-${++svgCrestSeq}`;
+
   return `
-    <svg viewBox="0 0 40 46" class="${sizeClass}">
-      <path d="M4 5 L20 2 L36 5 L36 22 C36 33 20 43 20 43 C20 43 4 33 4 22 Z" fill="${esc(p)}" stroke="${esc(s)}" stroke-width="2.5" />
-      <path d="M20 3 L20 42" stroke="${esc(s)}" stroke-width="2" opacity="0.7" />
+    <svg viewBox="0 0 40 46" class="${sizeClass} shrink-0 select-none" aria-label="${esc(club?.nombre || 'Escudo')}">
+      <defs>
+        <clipPath id="${clipId}">
+          <path d="M4 6 L20 2.5 L36 6 L36 22 C36 33.5 20 43 20 43 C20 43 4 33.5 4 22 Z" />
+        </clipPath>
+      </defs>
+      <path d="M4 6 L20 2.5 L36 6 L36 22 C36 33.5 20 43 20 43 C20 43 4 33.5 4 22 Z" fill="${esc(p)}" />
+      <g clip-path="url(#${clipId})">
+        ${renderPatronEscudoSVG(diseno, p, s)}
+        <path d="M4 6 L36 6 L36 11 L4 11 Z" fill="rgba(0,0,0,0.22)" />
+      </g>
+      <path d="M4 6 L20 2.5 L36 6 L36 22 C36 33.5 20 43 20 43 C20 43 4 33.5 4 22 Z" fill="none" stroke="${esc(s)}" stroke-width="2.2" />
+      <path d="M6.5 8 L20 5 L33.5 8 L33.5 21.5 C33.5 31 20 39.5 20 39.5 C20 39.5 6.5 31 6.5 21.5 Z" fill="none" stroke="rgba(15,23,42,0.5)" stroke-width="0.9" />
+      <rect x="8.5" y="16" width="23" height="12" rx="3" fill="rgba(15,23,42,0.78)" stroke="${esc(s)}" stroke-width="0.9" />
+      <text x="20" y="24.6" text-anchor="middle" fill="#ffffff" font-family="ui-sans-serif,system-ui,sans-serif" font-weight="800" font-size="8.2" letter-spacing="0.4">${esc(siglas)}</text>
     </svg>
   `;
 }
 
 function generarSVGEquipacion({ camiseta, pantalon, medias, escudoBase64, esArquero = false, diseno = 'lisa' }) {
-  const uid = esArquero ? 'gk' : 'pl';
+  const uid = `${esArquero ? 'gk' : 'pl'}-${++svgCrestSeq}`;
   const p = camiseta.primario || '#10b981';
   const s = camiseta.secundario || '#ffffff';
   const pantP = pantalon.primario || '#111827';
@@ -14073,6 +14960,20 @@ function generarSVGEquipacion({ camiseta, pantalon, medias, escudoBase64, esArqu
     patronCamiseta = `<rect x="68" y="20" width="40" height="62" fill="${esc(s)}" />`;
   } else if (!esArquero && diseno === 'banda') {
     patronCamiseta = `<polygon points="36,20 50,20 102,75 88,75" fill="${esc(s)}" />`;
+  } else if (!esArquero && diseno === 'horizontal') {
+    patronCamiseta = `
+      <rect x="34" y="34" width="68" height="11" fill="${esc(s)}" />
+      <rect x="34" y="54" width="68" height="11" fill="${esc(s)}" />
+    `;
+  } else if (!esArquero && diseno === 'franja_central') {
+    patronCamiseta = `<rect x="57" y="20" width="22" height="62" fill="${esc(s)}" />`;
+  } else if (!esArquero && diseno === 'arcos') {
+    patronCamiseta = `
+      <rect x="34" y="42" width="68" height="14" fill="${esc(s)}" />
+      <circle cx="68" cy="49" r="9" fill="${esc(p)}" stroke="${esc(s)}" stroke-width="2" />
+    `;
+  } else if (!esArquero && diseno === 'v') {
+    patronCamiseta = `<polygon points="34,26 68,54 102,26 102,38 68,66 34,38" fill="${esc(s)}" />`;
   }
 
   return `
@@ -15767,6 +16668,7 @@ function abrirModalConcretarCompraCatalogo({ catJug, catClub, precio, esVendidoP
         sala_id: state.sala.id,
         club_id: club.id,
         nombre: nuevoNombre,
+        nacionalidad: catJug.nacionalidad || catClub?.pais || 'Argentina',
         posicion: catJug.posicion,
         edad: catJug.edad,
         media: catJug.media,
@@ -16047,6 +16949,7 @@ async function ejecutarPagoClausula(jugadorOrId, { catClub = null, esCatalogo = 
       sala_id: state.sala.id,
       club_id: miClub.id,
       nombre: jug.nombre,
+      nacionalidad: jug.nacionalidad || catClub?.pais || 'Argentina',
       posicion: jug.posicion,
       edad: jug.edad,
       media: jug.media,
@@ -17095,7 +17998,7 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         <div class="min-w-0">
           <p class="text-xs font-semibold text-emerald-400 flex flex-wrap items-center gap-1 tabular-nums">
             <span class="font-mono text-white">#${j.dorsal || 19}</span>
-            <span>· ${esc(j.posicion)} · ${j.edad} años ·</span>
+            <span>· ${esc(j.posicion)} · ${esc(j.nacionalidad || 'Argentina')} · ${j.edad} años ·</span>
             ${
               visorClubDestino
                 ? `<button type="button" id="btn-ficha-ver-club" class="underline decoration-emerald-400/50 underline-offset-2 hover:text-white">${esc(clubDueno.nombre)}</button>`
@@ -18033,6 +18936,7 @@ function abrirModalFicharPromesaJuvenil(promesaId) {
       sala_id: state.sala.id,
       club_id: club.id,
       nombre: nuevoNombre,
+      nacionalidad: promesa.nacionalidad || club.pais || 'Argentina',
       posicion: promesa.posicion,
       edad: promesa.edad,
       media: promesa.media,
@@ -18117,6 +19021,743 @@ async function autoAlinearSegunFormacion() {
 }
 
 // ============================================================================
+// AUTENTICACIÓN SUPABASE, APROBACIÓN MANUAL Y PANEL DE ADMIN
+// ============================================================================
+function puedeEntrarAlJuego() {
+  if (!USAR_SUPABASE) {
+    return Boolean(state.auth?.modoLocalSinNube);
+  }
+  return Boolean(state.auth?.user && state.auth?.perfil?.aprobado === true);
+}
+
+function esAdminAutenticado() {
+  return Boolean(USAR_SUPABASE && state.auth?.user && state.auth?.perfil?.aprobado === true && state.auth?.perfil?.es_admin === true);
+}
+
+function traducirErrorAuth(err) {
+  const msg = String(err?.message || '');
+  const low = msg.toLowerCase();
+  if (low.includes('invalid login credentials')) return 'Email o contraseña incorrectos.';
+  if (low.includes('user already registered')) return 'Ese email ya está registrado. Inicia sesión para ver tu estado.';
+  if (low.includes('password should be at least')) return 'La contraseña debe tener al menos 6 caracteres.';
+  if (low.includes('email not confirmed')) return 'Debes confirmar tu email antes de iniciar sesión.';
+  if (low.includes('rate limit')) return 'Demasiados intentos. Espera un momento e inténtalo de nuevo.';
+  if (low.includes('usuarios_aprobados')) return 'Falta ejecutar la tabla usuarios_aprobados de supabase_schema.sql en Supabase.';
+  return msg || 'Error de autenticación.';
+}
+
+async function cargarPerfilUsuarioAuth(user, crearSiFalta = true) {
+  if (!USAR_SUPABASE || !sbClient || !user?.id) {
+    state.auth.perfil = null;
+    return null;
+  }
+
+  let { data, error } = await sbClient
+    .from('usuarios_aprobados')
+    .select('user_id,email,aprobado,es_admin,creado_en')
+    .eq('user_id', user.id)
+    .maybeSingle();
+
+  if (!data && !error && crearSiFalta) {
+    const { error: eIns } = await sbClient.from('usuarios_aprobados').insert({
+      user_id: user.id,
+      email: user.email || '',
+      aprobado: false,
+      es_admin: false,
+    });
+    if (!eIns || eIns.code === '23505') {
+      const retry = await sbClient
+        .from('usuarios_aprobados')
+        .select('user_id,email,aprobado,es_admin,creado_en')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      data = retry.data;
+      error = retry.error;
+    }
+  }
+
+  if (error) {
+    state.auth.error = traducirErrorAuth(error);
+    state.auth.perfil = {
+      user_id: user.id,
+      email: user.email || '',
+      aprobado: false,
+      es_admin: false,
+    };
+    return state.auth.perfil;
+  }
+
+  state.auth.perfil = data || {
+    user_id: user.id,
+    email: user.email || '',
+    aprobado: false,
+    es_admin: false,
+  };
+
+  if (state.auth.perfil.aprobado === true) {
+    establecerManagerTokenActivo(user.id);
+    try {
+      const prevUid = localStorage.getItem('futcel_last_auth_uid');
+      if (prevUid && prevUid !== user.id) {
+        localStorage.removeItem('pcf2001_sala_id');
+        localStorage.removeItem('pcf2001_mi_club_id');
+      }
+      safeLocalStorageSet('futcel_last_auth_uid', user.id);
+    } catch {
+      // ignorar
+    }
+  }
+  return state.auth.perfil;
+}
+
+let authListenerRegistrado = false;
+async function inicializarAuth() {
+  if (!USAR_SUPABASE || !sbClient) {
+    state.auth.inicializado = true;
+    return;
+  }
+
+  if (!authListenerRegistrado) {
+    authListenerRegistrado = true;
+    sbClient.auth.onAuthStateChange(async (event, session) => {
+      if (event === 'SIGNED_OUT') {
+        if (state.realtimeChannel) {
+          sbClient.removeChannel(state.realtimeChannel);
+          state.realtimeChannel = null;
+        }
+        state.auth.user = null;
+        state.auth.perfil = null;
+        state.sala = null;
+        state.miClubId = null;
+        state.misPartidas = [];
+        establecerManagerTokenActivo(obtenerManagerToken());
+        renderizarTodo();
+      } else if (event === 'TOKEN_REFRESHED' && session?.user) {
+        state.auth.user = session.user;
+      }
+    });
+  }
+
+  try {
+    const { data, error } = await sbClient.auth.getSession();
+    if (!error && data?.session?.user) {
+      state.auth.user = data.session.user;
+      await cargarPerfilUsuarioAuth(data.session.user, true);
+    } else {
+      state.auth.user = null;
+      state.auth.perfil = null;
+    }
+  } catch (err) {
+    state.auth.error = traducirErrorAuth(err);
+  } finally {
+    state.auth.inicializado = true;
+  }
+}
+
+async function iniciarSesionAuth(email, password) {
+  if (!USAR_SUPABASE || !sbClient) {
+    toast('Configura SUPABASE_URL y SUPABASE_ANON_KEY en public/app.js para usar Supabase Auth.', 'error');
+    return;
+  }
+  const emailLimpio = String(email || '').trim().toLowerCase();
+  const pass = String(password || '');
+  if (!emailLimpio || !emailLimpio.includes('@')) {
+    state.auth.error = 'Ingresa un correo electrónico válido.';
+    renderPantallaAuth();
+    return;
+  }
+  if (pass.length < 6) {
+    state.auth.error = 'La contraseña debe tener al menos 6 caracteres.';
+    renderPantallaAuth();
+    return;
+  }
+
+  state.auth.cargando = true;
+  state.auth.error = '';
+  state.auth.mensaje = '';
+  renderPantallaAuth();
+
+  try {
+    const { data, error } = await sbClient.auth.signInWithPassword({ email: emailLimpio, password: pass });
+    if (error) throw error;
+    if (!data?.user) throw new Error('No se pudo obtener la sesión del usuario.');
+
+    state.auth.user = data.user;
+    await cargarPerfilUsuarioAuth(data.user, true);
+
+    if (state.auth.perfil?.aprobado === true) {
+      await db.cargarMisPartidasSincronizadas().catch(() => {});
+      const salaGuardada = localStorage.getItem('pcf2001_sala_id');
+      if (salaGuardada) {
+        try {
+          await abrirSala(salaGuardada);
+          toast('Sesión iniciada y partidas sincronizadas');
+          return;
+        } catch {
+          localStorage.removeItem('pcf2001_sala_id');
+        }
+      }
+      toast('Sesión iniciada');
+    }
+    renderizarTodo();
+  } catch (err) {
+    state.auth.error = traducirErrorAuth(err);
+    renderizarTodo();
+  } finally {
+    state.auth.cargando = false;
+  }
+}
+
+async function registrarCuentaAuth(email, password, confirmarPassword) {
+  if (!USAR_SUPABASE || !sbClient) {
+    toast('Configura SUPABASE_URL y SUPABASE_ANON_KEY en public/app.js para registrar cuentas en la nube.', 'error');
+    return;
+  }
+  const emailLimpio = String(email || '').trim().toLowerCase();
+  const pass = String(password || '');
+  const pass2 = String(confirmarPassword || '');
+  if (!emailLimpio || !emailLimpio.includes('@')) {
+    state.auth.error = 'Ingresa un correo electrónico válido.';
+    renderPantallaAuth();
+    return;
+  }
+  if (pass.length < 6) {
+    state.auth.error = 'La contraseña debe tener al menos 6 caracteres.';
+    renderPantallaAuth();
+    return;
+  }
+  if (pass !== pass2) {
+    state.auth.error = 'Las contraseñas no coinciden.';
+    renderPantallaAuth();
+    return;
+  }
+
+  state.auth.cargando = true;
+  state.auth.error = '';
+  state.auth.mensaje = '';
+  renderPantallaAuth();
+
+  try {
+    const { data, error } = await sbClient.auth.signUp({ email: emailLimpio, password: pass });
+    if (error) throw error;
+
+    if (data?.user && data?.session) {
+      const { error: eIns } = await sbClient.from('usuarios_aprobados').insert({
+        user_id: data.user.id,
+        email: data.user.email || emailLimpio,
+        aprobado: false,
+        es_admin: false,
+      });
+      if (eIns && eIns.code !== '23505') {
+        throw eIns;
+      }
+      state.auth.user = data.user;
+      await cargarPerfilUsuarioAuth(data.user, true);
+      toast('Cuenta creada. En espera de aprobación del administrador.');
+      renderizarTodo();
+      return;
+    }
+
+    state.auth.modo = 'login';
+    state.auth.mensaje = `Cuenta creada para ${emailLimpio}. Si tu proyecto solicita confirmar el correo, revísalo e inicia sesión; quedará en espera de aprobación por el administrador.`;
+    renderizarTodo();
+  } catch (err) {
+    state.auth.error = traducirErrorAuth(err);
+    renderizarTodo();
+  } finally {
+    state.auth.cargando = false;
+  }
+}
+
+async function verificarEstadoAprobacionAuth() {
+  if (!USAR_SUPABASE || !sbClient) return;
+  state.auth.verificando = true;
+  state.auth.error = '';
+  renderPantallaEsperaAprobacion();
+
+  try {
+    const { data, error } = await sbClient.auth.getUser();
+    if (error || !data?.user) {
+      await cerrarSesionAuth();
+      return;
+    }
+    state.auth.user = data.user;
+    await cargarPerfilUsuarioAuth(data.user, true);
+    if (state.auth.perfil?.aprobado === true) {
+      await db.cargarMisPartidasSincronizadas().catch(() => {});
+      toast('¡Cuenta aprobada! Ya puedes acceder a tus salas.');
+      renderizarTodo();
+      return;
+    }
+    toast('Tu cuenta aún está pendiente de aprobación por el administrador.');
+    renderPantallaEsperaAprobacion();
+  } catch (err) {
+    state.auth.error = traducirErrorAuth(err);
+    renderPantallaEsperaAprobacion();
+  } finally {
+    state.auth.verificando = false;
+  }
+}
+
+async function cerrarSesionAuth() {
+  if (USAR_SUPABASE && sbClient && state.realtimeChannel) {
+    sbClient.removeChannel(state.realtimeChannel);
+    state.realtimeChannel = null;
+  }
+  if (state.relojSalaTimerId) {
+    clearInterval(state.relojSalaTimerId);
+    state.relojSalaTimerId = null;
+  }
+  if (state.vivoTimerId) {
+    clearInterval(state.vivoTimerId);
+    state.vivoTimerId = null;
+  }
+  if (USAR_SUPABASE && sbClient) {
+    try {
+      await sbClient.auth.signOut();
+    } catch {
+      // ignorar
+    }
+  }
+  state.auth.user = null;
+  state.auth.perfil = null;
+  state.auth.error = '';
+  state.auth.mensaje = '';
+  state.auth.modoLocalSinNube = false;
+  state.sala = null;
+  state.miClubId = null;
+  state.misPartidas = [];
+  state.clubes = [];
+  state.competiciones = [];
+  state.jugadores = [];
+  state.partidos = [];
+  try {
+    localStorage.removeItem('pcf2001_sala_id');
+    localStorage.removeItem('pcf2001_mi_club_id');
+    localStorage.removeItem('futcel_last_auth_uid');
+  } catch {
+    // ignorar
+  }
+  establecerManagerTokenActivo(obtenerManagerToken());
+  cerrarModal();
+  renderizarTodo();
+}
+
+function renderBarraCuentaHTML() {
+  const email = state.auth?.user?.email;
+  const admin = esAdminAutenticado();
+  if (!USAR_SUPABASE && !email) {
+    return `
+      <div class="px-4 py-2.5 rounded-2xl bg-surface border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <span class="text-slate-300">Sesión local sin nube · Sincronización en Supabase pendiente de claves</span>
+        <button id="btn-volver-auth-local" type="button" class="min-h-[36px] px-3 rounded-lg bg-panel hover:bg-slate-700 border border-white/10 text-slate-200 font-semibold">
+          Pantalla de Acceso
+        </button>
+      </div>
+    `;
+  }
+  if (!email) return '';
+  return `
+    <div class="px-4 py-2.5 rounded-2xl bg-surface border border-white/10 flex flex-wrap items-center justify-between gap-2.5">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+        <div class="min-w-0">
+          <p class="text-xs font-semibold text-white truncate">${esc(email)}</p>
+          <p class="text-[11px] text-slate-400">${admin ? 'Administrador aprobado · Sync multidispositivo activo' : 'Cuenta aprobada · Sync multidispositivo activo'}</p>
+        </div>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        ${
+          admin
+            ? `<button type="button" class="btn-abrir-admin-usuarios min-h-[38px] px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-200 text-xs font-semibold transition-colors">
+                Aprobar Usuarios
+              </button>`
+            : ''
+        }
+        <button type="button" class="btn-cerrar-sesion-cuenta min-h-[38px] px-3 rounded-xl bg-panel hover:bg-rose-950/60 border border-white/10 hover:border-rose-500/35 text-slate-300 hover:text-rose-200 text-xs font-semibold transition-colors">
+          Cerrar sesión
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function enlazarBarraCuentaEventos() {
+  document.querySelectorAll('.btn-abrir-admin-usuarios').forEach((btn) => {
+    btn.onclick = () => abrirModalAdminUsuarios();
+  });
+  document.querySelectorAll('.btn-cerrar-sesion-cuenta').forEach((btn) => {
+    btn.onclick = () => cerrarSesionAuth();
+  });
+  const btnLocalAuth = document.getElementById('btn-volver-auth-local');
+  if (btnLocalAuth) {
+    btnLocalAuth.onclick = () => {
+      state.auth.modoLocalSinNube = false;
+      state.sala = null;
+      renderizarTodo();
+    };
+  }
+}
+
+function renderPantallaAuth() {
+  const root = document.getElementById('view-lobby');
+  if (!root) return;
+  const esSignup = state.auth.modo === 'signup';
+  const cargando = Boolean(state.auth.cargando);
+
+  root.innerHTML = `
+    <div class="min-h-[72vh] flex items-center justify-center py-6">
+      <div class="w-full max-w-md p-6 sm:p-7 rounded-3xl bg-surface border border-white/10 shadow-2xl space-y-5">
+        <div class="text-center space-y-1.5">
+          <div class="w-12 h-12 mx-auto rounded-2xl bg-emerald-500/15 border border-emerald-500/35 flex items-center justify-center">
+            <span class="font-display text-xl font-bold text-emerald-400">FC</span>
+          </div>
+          <h2 class="font-display text-3xl font-bold text-white tracking-wide">FutCel</h2>
+          <p class="text-xs text-slate-400">
+            Accede con tu cuenta para sincronizar tus clubes y partidas entre celular y PC.
+          </p>
+        </div>
+
+        <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-canvas border border-white/10">
+          <button
+            id="tab-auth-login"
+            type="button"
+            class="min-h-[42px] rounded-lg text-xs font-semibold transition-colors ${
+              !esSignup ? 'bg-panel text-emerald-400' : 'text-slate-400 hover:text-white'
+            }"
+          >
+            Iniciar Sesión
+          </button>
+          <button
+            id="tab-auth-signup"
+            type="button"
+            class="min-h-[42px] rounded-lg text-xs font-semibold transition-colors ${
+              esSignup ? 'bg-panel text-emerald-400' : 'text-slate-400 hover:text-white'
+            }"
+          >
+            Crear Cuenta
+          </button>
+        </div>
+
+        ${
+          state.auth.error
+            ? `<div class="p-3 rounded-xl bg-rose-950/50 border border-rose-500/35 text-xs text-rose-200">${esc(state.auth.error)}</div>`
+            : ''
+        }
+        ${
+          state.auth.mensaje
+            ? `<div class="p-3 rounded-xl bg-emerald-950/45 border border-emerald-500/35 text-xs text-emerald-200">${esc(state.auth.mensaje)}</div>`
+            : ''
+        }
+
+        <form id="form-auth-acceso" class="space-y-3.5">
+          <div>
+            <label for="inp-auth-email" class="block text-xs font-medium text-slate-300 mb-1.5">Correo electrónico</label>
+            <input
+              id="inp-auth-email"
+              type="email"
+              required
+              autocomplete="email"
+              placeholder="manager@club.com"
+              class="w-full min-h-[46px] px-3.5 rounded-xl bg-canvas border border-white/15 text-sm text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+          <div>
+            <label for="inp-auth-password" class="block text-xs font-medium text-slate-300 mb-1.5">Contraseña</label>
+            <input
+              id="inp-auth-password"
+              type="password"
+              required
+              minlength="6"
+              autocomplete="${esSignup ? 'new-password' : 'current-password'}"
+              placeholder="Mínimo 6 caracteres"
+              class="w-full min-h-[46px] px-3.5 rounded-xl bg-canvas border border-white/15 text-sm text-white focus:outline-none focus:border-emerald-500"
+            />
+          </div>
+          ${
+            esSignup
+              ? `<div>
+                  <label for="inp-auth-password2" class="block text-xs font-medium text-slate-300 mb-1.5">Confirmar contraseña</label>
+                  <input
+                    id="inp-auth-password2"
+                    type="password"
+                    required
+                    minlength="6"
+                    autocomplete="new-password"
+                    placeholder="Repite tu contraseña"
+                    class="w-full min-h-[46px] px-3.5 rounded-xl bg-canvas border border-white/15 text-sm text-white focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <p class="text-[11px] text-slate-400 leading-relaxed">
+                  Al registrarte, tu cuenta quedará pendiente hasta que un administrador apruebe tu acceso.
+                </p>`
+              : ''
+          }
+
+          <button
+            type="submit"
+            ${cargando ? 'disabled' : ''}
+            class="w-full min-h-[48px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white font-semibold text-sm transition-colors"
+          >
+            ${cargando ? 'Procesando...' : esSignup ? 'Crear Cuenta' : 'Iniciar Sesión'}
+          </button>
+        </form>
+
+        ${
+          !USAR_SUPABASE
+            ? `<div class="pt-4 border-t border-white/10 space-y-2.5">
+                <p class="text-[11px] text-amber-200/90 leading-relaxed">
+                  Supabase no está configurado aún en <code class="font-mono text-amber-300">public/app.js</code>. Configura <code class="font-mono">SUPABASE_URL</code> y <code class="font-mono">SUPABASE_ANON_KEY</code> para habilitar cuentas y sincronización en la nube.
+                </p>
+                <button
+                  id="btn-auth-modo-local"
+                  type="button"
+                  class="w-full min-h-[44px] rounded-xl bg-panel hover:bg-slate-700 border border-white/10 text-xs font-semibold text-slate-200 transition-colors"
+                >
+                  Continuar en Modo Local (Sin Nube)
+                </button>
+              </div>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+
+  document.getElementById('tab-auth-login').onclick = () => {
+    state.auth.modo = 'login';
+    state.auth.error = '';
+    renderPantallaAuth();
+  };
+  document.getElementById('tab-auth-signup').onclick = () => {
+    state.auth.modo = 'signup';
+    state.auth.error = '';
+    state.auth.mensaje = '';
+    renderPantallaAuth();
+  };
+  document.getElementById('form-auth-acceso').onsubmit = async (e) => {
+    e.preventDefault();
+    const email = document.getElementById('inp-auth-email').value;
+    const password = document.getElementById('inp-auth-password').value;
+    if (state.auth.modo === 'signup') {
+      const pass2 = document.getElementById('inp-auth-password2')?.value || '';
+      await registrarCuentaAuth(email, password, pass2);
+    } else {
+      await iniciarSesionAuth(email, password);
+    }
+  };
+  const btnLocal = document.getElementById('btn-auth-modo-local');
+  if (btnLocal) {
+    btnLocal.onclick = async () => {
+      state.auth.modoLocalSinNube = true;
+      const salaGuardada = localStorage.getItem('pcf2001_sala_id');
+      if (salaGuardada) {
+        try {
+          await abrirSala(salaGuardada);
+          return;
+        } catch {
+          localStorage.removeItem('pcf2001_sala_id');
+        }
+      }
+      renderizarTodo();
+    };
+  }
+}
+
+function renderPantallaEsperaAprobacion() {
+  const root = document.getElementById('view-lobby');
+  if (!root) return;
+  const email = state.auth?.user?.email || state.auth?.perfil?.email || '';
+  const verificando = Boolean(state.auth.verificando);
+
+  root.innerHTML = `
+    <div class="min-h-[70vh] flex items-center justify-center py-6">
+      <div class="w-full max-w-md p-6 sm:p-7 rounded-3xl bg-surface border border-amber-500/25 shadow-2xl text-center space-y-5">
+        <div class="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-300">
+          <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="1.8" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 6v6l4 2m6-2a10 10 0 11-20 0 10 10 0 0120 0z" />
+          </svg>
+        </div>
+
+        <div class="space-y-2">
+          <h2 class="font-display text-2xl font-bold text-white leading-snug">
+            Tu cuenta está en espera de aprobación por el administrador
+          </h2>
+          <p class="text-xs text-slate-300">
+            Cuenta conectada: <strong class="text-emerald-300">${esc(email)}</strong>
+          </p>
+          <p class="text-xs text-slate-400">
+            Una vez que el administrador habilite tu usuario, presiona "Volver a comprobar" para ingresar automáticamente.
+          </p>
+        </div>
+
+        ${
+          state.auth.error
+            ? `<div class="p-3 rounded-xl bg-rose-950/50 border border-rose-500/35 text-xs text-rose-200 text-left">${esc(state.auth.error)}</div>`
+            : ''
+        }
+
+        <div class="space-y-2.5 pt-1">
+          <button
+            id="btn-recheck-aprobacion"
+            type="button"
+            ${verificando ? 'disabled' : ''}
+            class="w-full min-h-[48px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-60 text-white text-sm font-semibold transition-colors"
+          >
+            ${verificando ? 'Comprobando...' : 'Volver a comprobar'}
+          </button>
+          <button
+            id="btn-logout-espera"
+            type="button"
+            class="w-full min-h-[46px] rounded-xl bg-panel hover:bg-rose-950/60 border border-white/10 hover:border-rose-500/35 text-slate-200 hover:text-rose-200 text-sm font-semibold transition-colors"
+          >
+            Cerrar sesión
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('btn-recheck-aprobacion').onclick = () => verificarEstadoAprobacionAuth();
+  document.getElementById('btn-logout-espera').onclick = () => cerrarSesionAuth();
+}
+
+async function cargarListaUsuariosAdmin() {
+  if (!esAdminAutenticado() || !sbClient) return [];
+  state.auth.adminCargando = true;
+  const { data, error } = await sbClient
+    .from('usuarios_aprobados')
+    .select('user_id,email,aprobado,es_admin,creado_en')
+    .order('aprobado', { ascending: true })
+    .order('creado_en', { ascending: false });
+  state.auth.adminCargando = false;
+  if (error) throw error;
+  state.auth.adminUsuarios = Array.isArray(data) ? data : [];
+  return state.auth.adminUsuarios;
+}
+
+async function toggleAprobacionUsuarioAdmin(targetUserId, nuevoEstado) {
+  if (!esAdminAutenticado() || !sbClient) return;
+  if (targetUserId === state.auth.user?.id && !nuevoEstado) {
+    toast('No puedes revocar tu propia cuenta de administrador.', 'error');
+    return;
+  }
+  state.auth.adminActualizandoId = targetUserId;
+  renderContenidoModalAdminUsuarios();
+  try {
+    const { data, error } = await sbClient
+      .from('usuarios_aprobados')
+      .update({ aprobado: Boolean(nuevoEstado) })
+      .eq('user_id', targetUserId)
+      .select('user_id,email,aprobado,es_admin,creado_en')
+      .single();
+    if (error) throw error;
+    state.auth.adminUsuarios = (state.auth.adminUsuarios || []).map((u) =>
+      u.user_id === targetUserId ? data : u
+    );
+    toast(nuevoEstado ? `Usuario ${data.email} aprobado.` : `Acceso revocado para ${data.email}.`);
+  } catch (err) {
+    toast(traducirErrorAuth(err), 'error');
+  } finally {
+    state.auth.adminActualizandoId = null;
+    renderContenidoModalAdminUsuarios();
+  }
+}
+
+function renderContenidoModalAdminUsuarios() {
+  const lista = (state.auth.adminUsuarios || []).slice().sort((a, b) => {
+    if (Boolean(a.aprobado) !== Boolean(b.aprobado)) return a.aprobado ? 1 : -1;
+    return (b.creado_en || '').localeCompare(a.creado_en || '');
+  });
+  const pendientes = lista.filter((u) => !u.aprobado).length;
+  const aprobados = lista.filter((u) => u.aprobado).length;
+  const miUid = state.auth.user?.id;
+
+  abrirModal(`
+    <div class="space-y-4">
+      <div class="flex items-start justify-between gap-3">
+        <div>
+          <p class="text-[11px] font-semibold text-amber-300">Panel de Administrador</p>
+          <h3 class="font-display text-2xl font-bold text-white">Aprobar Usuarios</h3>
+          <p class="text-xs text-slate-400 tabular-nums">${pendientes} pendiente(s) · ${aprobados} aprobado(s)</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="btn-admin-refrescar" type="button" class="min-h-[38px] px-3 rounded-xl bg-panel hover:bg-slate-700 border border-white/10 text-xs font-semibold text-slate-200">
+            Actualizar
+          </button>
+          <button id="btn-admin-cerrar" type="button" class="min-h-[38px] min-w-[38px] rounded-xl bg-panel hover:bg-slate-700 border border-white/10 text-slate-300 text-sm font-bold">
+            ✕
+          </button>
+        </div>
+      </div>
+
+      ${
+        state.auth.adminCargando
+          ? `<p class="py-8 text-center text-xs text-slate-400">Cargando usuarios registrados...</p>`
+          : lista.length === 0
+          ? `<p class="py-6 text-center text-xs text-slate-400">No hay usuarios registrados todavía.</p>`
+          : `<div class="space-y-2 max-h-[58vh] overflow-y-auto pr-1">
+              ${lista
+                .map((u) => {
+                  const esYo = u.user_id === miUid;
+                  const ocupado = state.auth.adminActualizandoId === u.user_id;
+                  const fechaTxt = u.creado_en ? new Date(u.creado_en).toLocaleDateString('es-AR') : '';
+                  return `
+                  <div class="p-3.5 rounded-2xl bg-panel/75 border ${u.aprobado ? 'border-white/10' : 'border-amber-500/35'} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div class="min-w-0 space-y-0.5">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <p class="text-sm font-semibold text-white truncate">${esc(u.email)}</p>
+                        ${u.es_admin ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">ADMIN</span>` : ''}
+                      </div>
+                      <p class="text-[11px] ${u.aprobado ? 'text-emerald-400' : 'text-amber-300'} tabular-nums">
+                        ${u.aprobado ? 'Aprobado' : 'En espera de aprobación'}${fechaTxt ? ` · Alta ${esc(fechaTxt)}` : ''}
+                      </p>
+                    </div>
+                    <div class="shrink-0">
+                      ${
+                        esYo
+                          ? `<span class="inline-flex items-center min-h-[40px] px-3 rounded-xl bg-canvas border border-white/10 text-[11px] font-semibold text-slate-400">Tu cuenta</span>`
+                          : u.aprobado
+                          ? `<button type="button" data-admin-uid="${esc(u.user_id)}" data-admin-next="0" ${ocupado ? 'disabled' : ''} class="btn-admin-toggle-aprob w-full sm:w-auto min-h-[42px] px-3.5 rounded-xl bg-rose-950/60 hover:bg-rose-900 border border-rose-500/35 text-xs font-semibold text-rose-200 disabled:opacity-50">
+                              ${ocupado ? '...' : 'Revocar'}
+                            </button>`
+                          : `<button type="button" data-admin-uid="${esc(u.user_id)}" data-admin-next="1" ${ocupado ? 'disabled' : ''} class="btn-admin-toggle-aprob w-full sm:w-auto min-h-[42px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-xs font-bold text-white disabled:opacity-50">
+                              ${ocupado ? '...' : 'Aprobar'}
+                            </button>`
+                      }
+                    </div>
+                  </div>`;
+                })
+                .join('')}
+            </div>`
+      }
+    </div>
+  `);
+
+  document.getElementById('btn-admin-cerrar').onclick = cerrarModal;
+  document.getElementById('btn-admin-refrescar').onclick = () => abrirModalAdminUsuarios();
+  document.querySelectorAll('.btn-admin-toggle-aprob').forEach((btn) => {
+    btn.onclick = () => {
+      const uid = btn.dataset.adminUid;
+      const next = btn.dataset.adminNext === '1';
+      toggleAprobacionUsuarioAdmin(uid, next);
+    };
+  });
+}
+
+async function abrirModalAdminUsuarios() {
+  if (!esAdminAutenticado()) return;
+  state.auth.adminCargando = true;
+  renderContenidoModalAdminUsuarios();
+  try {
+    await cargarListaUsuariosAdmin();
+  } catch (err) {
+    state.auth.adminCargando = false;
+    toast(traducirErrorAuth(err), 'error');
+  }
+  renderContenidoModalAdminUsuarios();
+}
+
+// ============================================================================
 // RENDERIZADO DE INTERFAZ
 // ============================================================================
 function renderizarTodo() {
@@ -18132,6 +19773,16 @@ function renderizarTodo() {
 
   const vistas = ['lobby', 'resumen', 'plantilla', 'mercado', 'club', 'competiciones'];
   vistas.forEach((v) => document.getElementById(`view-${v}`)?.classList.add('hidden'));
+
+  if (!puedeEntrarAlJuego()) {
+    document.getElementById('view-lobby').classList.remove('hidden');
+    if (USAR_SUPABASE && state.auth?.user) {
+      renderPantallaEsperaAprobacion();
+    } else {
+      renderPantallaAuth();
+    }
+    return;
+  }
 
   if (!state.sala || state.sala.fase_estado === 'LOBBY') {
     document.getElementById('view-lobby').classList.remove('hidden');
@@ -18158,9 +19809,31 @@ function actualizarHeaderYNav() {
   const crestEl = document.getElementById('header-crest');
   const titleEl = document.getElementById('header-title');
   const subEl = document.getElementById('header-subtitle');
-  const enJuego = state.sala && state.sala.fase_estado !== 'LOBBY';
+  const accesoPermitido = puedeEntrarAlJuego();
+  const enJuego = accesoPermitido && state.sala && state.sala.fase_estado !== 'LOBBY';
 
-  if (!state.sala) {
+  const desktopNav = document.getElementById('desktop-nav');
+  const mobileNav = document.getElementById('mobile-nav');
+  const btnSalas = document.getElementById('btn-salas');
+  const btnSync = document.getElementById('btn-sync');
+  if (desktopNav) desktopNav.classList.toggle('hidden', !accesoPermitido);
+  if (mobileNav) mobileNav.classList.toggle('hidden', !accesoPermitido);
+  if (btnSalas) btnSalas.classList.toggle('hidden', !accesoPermitido);
+  if (btnSync) btnSync.classList.toggle('hidden', !enJuego);
+
+  if (!accesoPermitido) {
+    crestEl.innerHTML = `<span class="font-display font-bold text-emerald-400 text-sm">FC</span>`;
+    titleEl.textContent = 'FutCel';
+    subEl.textContent = USAR_SUPABASE && state.auth?.user ? 'Cuenta en espera de aprobación' : 'Acceso de Mánager';
+    if (btnPerfil) {
+      btnPerfil.onclick = null;
+      btnPerfil.classList.remove('cursor-pointer', 'hover:opacity-90');
+    }
+    crestEl.onclick = null;
+    titleEl.onclick = null;
+    crestEl.classList.remove('cursor-pointer', 'hover:border-emerald-500/40');
+    titleEl.classList.remove('cursor-pointer', 'hover:text-emerald-300');
+  } else if (!state.sala) {
     crestEl.innerHTML = `<span class="font-display font-bold text-emerald-400 text-sm">FC</span>`;
     titleEl.textContent = 'FutCel';
     subEl.textContent = USAR_SUPABASE ? 'Conectado a Supabase' : 'Modo Local · Fútbol Argentino 2026';
@@ -18220,6 +19893,10 @@ function actualizarHeaderYNav() {
 }
 
 async function renderLobbyInicial() {
+  if (!puedeEntrarAlJuego()) {
+    renderizarTodo();
+    return;
+  }
   const root = document.getElementById('view-lobby');
   root.innerHTML = `<div class="py-12 text-center text-sm text-slate-400">Cargando salas, partidas guardadas y base_datos.json...</div>`;
 
@@ -18237,7 +19914,9 @@ async function renderLobbyInicial() {
   }
 
   root.innerHTML = `
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 py-4">
+    <div class="pt-3 space-y-4">
+      ${renderBarraCuentaHTML()}
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 pb-4">
       <section class="lg:col-span-7 p-5 sm:p-6 rounded-2xl bg-surface border border-white/10 space-y-5">
         <div>
           <p class="text-xs text-emerald-400 font-semibold">${esc(pack.nombre_pack)}</p>
@@ -18344,7 +20023,7 @@ async function renderLobbyInicial() {
                             Salir (CPU)
                           </button>
                           ${
-                            p.es_creador
+                            puedeEliminarSala()
                               ? `<button type="button" data-eliminar-sala-id="${esc(p.sala_id)}" class="btn-eliminar-partida min-h-[44px] px-3 rounded-xl bg-rose-950/60 hover:bg-rose-900/80 border border-rose-500/35 text-xs font-semibold text-rose-200">
                                   Eliminar
                                 </button>`
@@ -18410,7 +20089,10 @@ async function renderLobbyInicial() {
         </div>
       </section>
     </div>
+    </div>
   `;
+
+  enlazarBarraCuentaEventos();
 
   document.getElementById('form-crear-sala').onsubmit = async (e) => {
     e.preventDefault();
@@ -18503,7 +20185,7 @@ async function renderLobbySalaEspera() {
                 Copiar: ${esc(state.sala.codigo)}
               </button>
               ${
-                soyCreador
+                puedeEliminarSala()
                   ? `<button id="btn-eliminar-lobby" type="button" class="min-h-[44px] px-3.5 rounded-xl bg-rose-950/60 hover:bg-rose-900/80 border border-rose-500/35 text-xs font-semibold text-rose-200">
                       Eliminar Sala
                     </button>`
@@ -18913,8 +20595,11 @@ function renderResumen() {
         </div>`
       : '';
 
+  const cuentaBarRes = renderBarraCuentaHTML();
   root.innerHTML = `
-    <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
+    <div class="space-y-4">
+      ${cuentaBarRes}
+      <div class="grid grid-cols-1 lg:grid-cols-12 gap-5">
       <section class="lg:col-span-7 space-y-4">
         ${cardVivoHtml}
         ${cardVotacionesHtml}
@@ -18931,7 +20616,7 @@ function renderResumen() {
                 ${renderEscudoHTML(miClub, 'w-full h-full')}
               </div>
               <div>
-                <p class="text-[11px] font-semibold text-emerald-400">${esc(ligaMiClub)} · Rep ${repMiClub} · Estadio Nv. ${miClub?.estadio_nivel || 1} (${capEstadio.toLocaleString('es-AR')} esp.)</p>
+                <p class="text-[11px] font-semibold text-emerald-400">${esc(ligaMiClub)}${miClub?.ciudad ? ` · ${esc(miClub.ciudad)}` : ''} · Rep ${repMiClub} · Estadio Nv. ${miClub?.estadio_nivel || 1} (${capEstadio.toLocaleString('es-AR')} esp.)</p>
                 <h2 class="font-display text-2xl font-bold text-white group-hover:text-emerald-300 leading-tight transition-colors">${esc(miClub?.nombre || 'Sin club')}</h2>
                 <p class="text-xs text-slate-400 mt-0.5">
                   Presidente: ${esc(miClub?.manager_nombre || 'Presidente')} · DT: ${esc(bal.entrenador?.nombre || 'DT Inicial')} (${bal.entrenador?.estrellas || 2}★) · Plan ${esc(PLANES_CAMBIOS_DT[bal.entrenador?.plan_cambios]?.nombre || 'Conservador')}
@@ -19315,7 +21000,10 @@ function renderResumen() {
         }
       </section>
     </div>
+    </div>
   `;
+
+  enlazarBarraCuentaEventos();
 
   const btnJugar = document.getElementById('btn-jugar-jornada');
   if (btnJugar) btnJugar.onclick = async () => { btnJugar.disabled = true; await jugarProximaJornada(); };
@@ -20331,6 +22019,7 @@ async function abrirModalVisorClub(clubIdOrCodigo, tabInicial = 'info') {
       codigo_externo: catDirecto.codigo,
       nombre: catDirecto.nombre,
       nombre_corto: catDirecto.nombre.slice(0, 3).toUpperCase(),
+      ciudad: catDirecto.ciudad || '',
       pais: catDirecto.pais || 'Internacional',
       liga_ext: catDirecto.liga || `${catDirecto.pais} (${catDirecto.division === 'SEGUNDA' ? '2ª Div.' : '1ª Div.'})`,
       apodo_hinchada: catDirecto.apodo_hinchada || `Hinchada de ${catDirecto.nombre}`,
@@ -20441,13 +22130,13 @@ async function abrirModalVisorClub(clubIdOrCodigo, tabInicial = 'info') {
             </div>
 
             <div class="p-4 rounded-xl bg-panel/70 border border-white/10 space-y-1.5">
-              <p class="text-[11px] font-semibold text-amber-300">Estadio y Reputación</p>
+              <p class="text-[11px] font-semibold text-amber-300">Ciudad, Estadio y Reputación</p>
               <p class="text-sm font-bold text-white truncate">${esc(club.estadio || `Estadio de ${club.nombre}`)}</p>
               <p class="text-xs text-slate-300 tabular-nums">
-                ${
+                ${esc(club.ciudad ? `${club.ciudad}, ` : '')}${esc(club.pais || 'Argentina')} · ${
                   capEstadio
-                    ? `Nivel ${club.estadio_nivel || 1} · Capacidad ${capEstadio.toLocaleString('es-AR')} esp.`
-                    : `Estadio Internacional · ${esc(club.pais || 'Exterior')}`
+                    ? `Nv. ${club.estadio_nivel || 1} (${capEstadio.toLocaleString('es-AR')} esp.)`
+                    : 'Internacional'
                 }
               </p>
               <p class="text-xs text-slate-300 tabular-nums">
@@ -20939,7 +22628,9 @@ function renderCompeticiones() {
 
   const cupoClasif = clasificanPorGrupoComp(comp, state.sala);
   const esPrimera = comp.codigo_externo === 'LIGA_PROFESIONAL';
-  const subTab = ['tabla', 'fixture', 'estadisticas', 'salon_fama'].includes(state.compSubTab) ? state.compSubTab : 'tabla';
+  const subTab = ['tabla', 'fixture', 'estadisticas', 'salon_fama', 'selecciones', 'ligas_mundo'].includes(state.compSubTab)
+    ? state.compSubTab
+    : 'tabla';
 
   const renderTabla = (filas, titulo = null) => {
     const ordenadas = ordenarTabla(filas);
@@ -21350,6 +23041,321 @@ function renderCompeticiones() {
         }
       </div>
     `;
+  } else if (subTab === 'selecciones') {
+    const selEstado = obtenerEstadoSeleccionesSala(state.sala);
+    const selSub = ['eliminatorias', 'torneos', 'convocatorias'].includes(state.compSeleccionesTab)
+      ? state.compSeleccionesTab
+      : 'eliminatorias';
+    const elim = selEstado.eliminatorias || {};
+    const torneosSel = Array.isArray(selEstado.torneos) ? selEstado.torneos : [];
+    const convs = Array.isArray(selEstado.ultimas_convocatorias) ? selEstado.ultimas_convocatorias : [];
+    const topGoleadoresSel = Object.values(selEstado.estadisticas_jugadores || {})
+      .filter((x) => Number(x.goles || 0) > 0)
+      .sort((a, b) => b.goles - a.goles || b.mvp - a.mvp)
+      .slice(0, 15);
+    const tempActSel = Number(state.sala?.temporada_actual || 1);
+    const proxSub20 = tempActSel % 2 === 1 ? tempActSel : tempActSel + 1;
+    const proxCopa = tempActSel % 4 <= 2 && tempActSel % 4 !== 0 ? tempActSel + (2 - (tempActSel % 4)) : tempActSel + (4 - (tempActSel % 4)) + 2;
+    const proxMundial = esTemporadaMundial(tempActSel) ? tempActSel : proximaTemporadaMundial(tempActSel);
+
+    const renderTablaElim = (tituloConf, rows, cuposDir) => `
+      <div class="rounded-xl bg-panel/50 border border-white/10 overflow-hidden">
+        <div class="px-3.5 py-2.5 bg-panel/80 border-b border-white/10 flex items-center justify-between gap-2">
+          <span class="text-xs font-bold text-emerald-400">${esc(tituloConf)}</span>
+          <span class="text-[11px] text-slate-400 tabular-nums">Top ${cuposDir} al Mundial</span>
+        </div>
+        <div class="overflow-x-auto">
+          <table class="w-full text-xs">
+            <thead>
+              <tr class="text-slate-400 border-b border-white/10 text-left">
+                <th class="py-2 px-2.5 font-medium">#</th>
+                <th class="py-2 px-2 font-medium">Selección</th>
+                <th class="py-2 px-2 font-medium text-right font-mono">PJ</th>
+                <th class="py-2 px-2 font-medium text-right font-mono">DG</th>
+                <th class="py-2 px-2.5 font-medium text-right font-mono text-white">PTS</th>
+              </tr>
+            </thead>
+            <tbody class="divide-y divide-white/5 tabular-nums">
+              ${ordenarTablaSelecciones(rows)
+                .map((r, idx) => `
+                  <tr class="${idx < cuposDir ? 'bg-emerald-950/15' : ''}">
+                    <td class="py-2 px-2.5 font-mono ${idx < cuposDir ? 'text-emerald-400 font-bold' : 'text-slate-400'}">${idx + 1}</td>
+                    <td class="py-2 px-2 font-medium text-white truncate">${esc(r.nombre)}</td>
+                    <td class="py-2 px-2 text-right font-mono text-slate-300">${r.pj}</td>
+                    <td class="py-2 px-2 text-right font-mono text-slate-300">${(r.gf || 0) - (r.gc || 0)}</td>
+                    <td class="py-2 px-2.5 text-right font-mono font-bold text-white">${r.pts}</td>
+                  </tr>`)
+                .join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    let cuerpoSel = '';
+    if (selSub === 'eliminatorias') {
+      const recRes = Array.isArray(elim.ultimos_resultados) ? elim.ultimos_resultados : [];
+      cuerpoSel = `
+        <div class="space-y-4">
+          <div class="p-3.5 rounded-xl bg-panel/60 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span class="text-slate-300">Ciclo Mundialista <strong class="text-white">T${selEstado.ciclo_inicio}–T${selEstado.ciclo_fin}</strong> · Ventanas FIFA jugadas: <strong class="text-emerald-400">${elim.ventanas_jugadas || 0}</strong></span>
+            <span class="text-[11px] text-slate-400">Avanzan en J5, J10 y J15 de cada temporada</span>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-3 gap-3.5">
+            ${renderTablaElim('CONMEBOL', elim.CONMEBOL || [], 6)}
+            ${renderTablaElim('UEFA', elim.UEFA || [], 7)}
+            ${renderTablaElim('Concacaf / Asia / África', elim.RESTO || [], 3)}
+          </div>
+          ${
+            recRes.length > 0
+              ? `<div class="p-3.5 rounded-xl bg-panel/50 border border-white/10 space-y-2">
+                  <p class="text-xs font-bold text-amber-300">Última Fecha FIFA de Eliminatorias (J${recRes[0]?.jornada || ''})</p>
+                  <div class="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 text-xs tabular-nums">
+                    ${recRes
+                      .map((m) => `
+                        <div class="px-2.5 py-2 rounded-lg bg-canvas/70 border border-white/5 flex items-center justify-between gap-1">
+                          <span class="text-slate-300 truncate">${esc(seleccionPorCodigo(m.local)?.nombre || m.local)}</span>
+                          <span class="font-mono font-bold text-emerald-400 shrink-0">${m.goles_local}-${m.goles_visitante}</span>
+                          <span class="text-slate-300 truncate text-right">${esc(seleccionPorCodigo(m.visitante)?.nombre || m.visitante)}</span>
+                        </div>`)
+                      .join('')}
+                  </div>
+                </div>`
+              : ''
+          }
+        </div>
+      `;
+    } else if (selSub === 'torneos') {
+      cuerpoSel = `
+        <div class="space-y-4">
+          <div class="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs tabular-nums">
+            <div class="p-3 rounded-xl bg-panel/60 border border-white/10">
+              <p class="text-[11px] text-amber-300 font-semibold">Mundial Sub-20</p>
+              <p class="text-white font-medium mt-0.5">Temporadas impares (Próx: T${proxSub20} J15)</p>
+            </div>
+            <div class="p-3 rounded-xl bg-panel/60 border border-white/10">
+              <p class="text-[11px] text-sky-300 font-semibold">Copa América y Eurocopa</p>
+              <p class="text-white font-medium mt-0.5">Ciclo intermedio (Próx: T${proxCopa} J15)</p>
+            </div>
+            <div class="p-3 rounded-xl bg-panel/60 border border-white/10">
+              <p class="text-[11px] text-emerald-300 font-semibold">Mundial Mayor (Cada 4 años)</p>
+              <p class="text-white font-medium mt-0.5">Cierre de ciclo (Próx: T${proxMundial} J15)</p>
+            </div>
+          </div>
+          ${
+            torneosSel.length === 0
+              ? `<div class="p-6 rounded-xl bg-panel/50 border border-white/10 text-center text-xs text-slate-400">
+                  Aún no finalizó ningún torneo de selecciones. En la Fecha FIFA J15 de cada temporada se disputan automáticamente los certámenes correspondientes en segundo plano.
+                </div>`
+              : `<div class="space-y-3">
+                  ${torneosSel
+                    .map((t) => `
+                      <div class="p-4 rounded-xl bg-panel/60 border border-white/10 space-y-3">
+                        <div class="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+                          <div>
+                            <p class="text-[11px] font-semibold ${t.categoria === 'SUB20' ? 'text-sky-300' : 'text-amber-300'}">${t.categoria === 'SUB20' ? 'Categoría Sub-20' : 'Selección Mayor'} · Temporada ${t.temporada}</p>
+                            <h4 class="font-display text-lg font-bold text-white">${esc(t.nombre)}</h4>
+                          </div>
+                          <div class="text-right">
+                            <p class="text-xs text-amber-300 font-bold">🏆 ${esc(t.campeon_nombre)}</p>
+                            <p class="text-[11px] text-slate-400">Subcampeón: ${esc(t.subcampeon_nombre || '—')}</p>
+                          </div>
+                        </div>
+                        ${
+                          Array.isArray(t.eliminatorias) && t.eliminatorias.length > 0
+                            ? `<div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+                                ${t.eliminatorias
+                                  .map((ronda) => `
+                                    <div class="p-2.5 rounded-lg bg-canvas/70 border border-white/5 space-y-1.5">
+                                      <p class="text-[11px] font-bold text-emerald-400">${esc(ronda.fase)}</p>
+                                      ${(ronda.partidos || [])
+                                        .map((m) => `
+                                          <div class="flex items-center justify-between gap-1 text-[11px] tabular-nums">
+                                            <span class="text-slate-200 truncate">${esc(seleccionPorCodigo(m.local)?.nombre || m.local)} vs ${esc(seleccionPorCodigo(m.visitante)?.nombre || m.visitante)}</span>
+                                            <span class="font-mono font-bold text-white shrink-0">${m.goles_local}-${m.goles_visitante}${m.penales ? ` (${m.penales}p)` : ''}</span>
+                                          </div>`)
+                                        .join('')}
+                                    </div>`)
+                                  .join('')}
+                              </div>`
+                            : ''
+                        }
+                        ${
+                          Array.isArray(t.goleadores) && t.goleadores.length > 0
+                            ? `<p class="text-[11px] text-slate-300 tabular-nums">Goleadores: ${t.goleadores.map((g) => `<strong class="text-white">${esc(g.nombre)}</strong> (${esc(g.seleccion)} · ${g.goles}G)`).join(' · ')}</p>`
+                            : ''
+                        }
+                      </div>`)
+                    .join('')}
+                </div>`
+          }
+        </div>
+      `;
+    } else {
+      cuerpoSel = `
+        <div class="space-y-4">
+          <div class="p-3.5 rounded-xl bg-emerald-950/25 border border-emerald-500/30 text-xs text-emerald-200">
+            <strong>Criterio de Convocatoria (70% Actualidad · 30% Media):</strong> Los seleccionados priorizan forma reciente, racha de goles y puntaje promedio de partidos sobre la media histórica, otorgando premios FIFA al club y subiendo su cotización en Mayor y Sub-20.
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="p-4 rounded-xl bg-panel/50 border border-white/10 space-y-2.5">
+              <h4 class="text-xs font-bold text-amber-300">Últimos Citados de la Liga (Mayor y Sub-20)</h4>
+              ${
+                convs.length === 0
+                  ? `<p class="text-xs text-slate-400">Las convocatorias se publican en cada Fecha FIFA (J5, J10, J15).</p>`
+                  : `<div class="divide-y divide-white/5 text-xs tabular-nums">
+                      ${convs
+                        .map((cv) => `
+                          <div class="py-2 flex items-center justify-between gap-2">
+                            <div class="min-w-0">
+                              <p class="font-medium text-white truncate">${esc(cv.nombre)} <span class="text-[11px] ${cv.categoria === 'SUB20' ? 'text-sky-300' : 'text-emerald-300'}">· ${esc(cv.categoria)}</span></p>
+                              <p class="text-[11px] text-slate-400 truncate">${esc(cv.nacionalidad)} · ${esc(cv.club_nombre)} · Act ${cv.actualidad} / Med ${cv.media}</p>
+                            </div>
+                            <span class="font-mono text-emerald-400 font-bold shrink-0">+${formatoDinero(cv.premio)}</span>
+                          </div>`)
+                        .join('')}
+                    </div>`
+              }
+            </div>
+            <div class="p-4 rounded-xl bg-panel/50 border border-white/10 space-y-2.5">
+              <h4 class="text-xs font-bold text-sky-300">Goleadores y Figuras en Selecciones</h4>
+              ${
+                topGoleadoresSel.length === 0
+                  ? `<p class="text-xs text-slate-400">Sin goles internacionales registrados todavía en esta sala.</p>`
+                  : `<div class="divide-y divide-white/5 text-xs tabular-nums">
+                      ${topGoleadoresSel
+                        .map((gs, i) => `
+                          <div class="py-2 flex items-center justify-between gap-2">
+                            <div class="min-w-0">
+                              <p class="font-medium text-white truncate"><strong class="font-mono text-amber-300 mr-1">${i + 1}.</strong>${esc(gs.nombre)}</p>
+                              <p class="text-[11px] text-slate-400 truncate">${esc(seleccionPorCodigo(gs.seleccion)?.nombre || gs.seleccion)} · ${esc(gs.ultimo_torneo || 'FIFA')}</p>
+                            </div>
+                            <span class="font-mono font-bold text-emerald-400 shrink-0">${gs.goles}G</span>
+                          </div>`)
+                        .join('')}
+                    </div>`
+              }
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    cuerpoSubTab = `
+      <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <div>
+            <h3 class="font-display text-xl font-bold text-white">Selecciones Nacionales (Mayor y Sub-20)</h3>
+            <p class="text-[11px] text-slate-400">Simulación automática en segundo plano de Eliminatorias, Copas Continentales y Mundiales.</p>
+          </div>
+          <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-panel border border-white/10">
+            ${[
+              { k: 'eliminatorias', l: 'Eliminatorias' },
+              { k: 'torneos', l: 'Copas / Mundiales' },
+              { k: 'convocatorias', l: 'Citados y Stats' },
+            ]
+              .map((s) => `<button type="button" data-sel-sub="${s.k}" class="btn-sel-sub min-h-[40px] px-2.5 rounded-lg text-xs font-semibold ${selSub === s.k ? 'bg-emerald-600 text-white' : 'text-slate-300'}">${s.l}</button>`)
+              .join('')}
+          </div>
+        </div>
+        ${cuerpoSel}
+      </div>
+    `;
+  } else if (subTab === 'ligas_mundo') {
+    const mundoEst = state.sala?.config_competiciones?.ligas_mundo_estado?.ligas?.length
+      ? state.sala.config_competiciones.ligas_mundo_estado
+      : generarTablasLigasMundo(state.sala?.temporada_actual || 1, state.catalogo?.clubes || []);
+    const ligasMundo = Array.isArray(mundoEst.ligas) ? mundoEst.ligas : [];
+    const ligaSel = ligasMundo.find((l) => l.codigo === state.compMundoLigaCodigo) || ligasMundo[0] || null;
+
+    cuerpoSubTab = `
+      <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
+        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h3 class="font-display text-xl font-bold text-white">Ligas del Mundo (${ligasMundo.length} Países)</h3>
+            <p class="text-[11px] text-slate-400">Tablas simuladas y campeones vigentes en Europa, América, Medio Oriente y Asia.</p>
+          </div>
+          ${
+            ligasMundo.length > 0
+              ? `<select id="sel-comp-mundo-liga" class="sm:w-72 min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
+                  ${ligasMundo
+                    .map((lm) => `<option value="${esc(lm.codigo)}" ${lm.codigo === ligaSel?.codigo ? 'selected' : ''}>${esc(lm.pais)} · ${esc(lm.nombre)}</option>`)
+                    .join('')}
+                </select>`
+              : ''
+          }
+        </div>
+
+        ${
+          !ligaSel
+            ? `<p class="text-xs text-slate-400 py-4 text-center">Cargando ligas internacionales del catálogo...</p>`
+            : `<div class="rounded-xl bg-panel/50 border border-white/10 overflow-hidden">
+                <div class="px-4 py-2.5 bg-panel/80 border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span class="font-bold text-emerald-400">${esc(ligaSel.pais)} · ${esc(ligaSel.nombre)}</span>
+                  <span class="text-amber-300 font-semibold">🏆 Líder / Campeón: ${esc(ligaSel.campeon_nombre)}</span>
+                </div>
+                <div class="overflow-x-auto">
+                  <table class="w-full text-xs sm:text-sm">
+                    <thead>
+                      <tr class="text-slate-400 border-b border-white/10 text-left">
+                        <th class="py-2.5 px-3 font-medium">#</th>
+                        <th class="py-2.5 px-2 font-medium">Club</th>
+                        <th class="py-2.5 px-2 font-medium hidden sm:table-cell">Ciudad</th>
+                        <th class="py-2.5 px-2 font-medium text-right font-mono">PJ</th>
+                        <th class="py-2.5 px-2 font-medium text-right font-mono">PG</th>
+                        <th class="py-2.5 px-2 font-medium text-right font-mono">PE</th>
+                        <th class="py-2.5 px-2 font-medium text-right font-mono">PP</th>
+                        <th class="py-2.5 px-2 font-medium text-right font-mono">DG</th>
+                        <th class="py-2.5 px-3 font-medium text-right font-mono text-white">PTS</th>
+                      </tr>
+                    </thead>
+                    <tbody class="divide-y divide-white/5 tabular-nums">
+                      ${(ligaSel.tabla || [])
+                        .map((row, idx) => {
+                          const catC = catalogoClubPorCodigo(row.codigo);
+                          return `
+                            <tr data-visor-club="${esc(row.codigo)}" role="button" tabindex="0" class="row-visor-club cursor-pointer hover:bg-panel/70 transition-colors ${idx === 0 ? 'bg-amber-500/10' : ''}">
+                              <td class="py-2.5 px-3 font-mono ${idx === 0 ? 'text-amber-300 font-bold' : 'text-slate-400'}">${idx + 1}</td>
+                              <td class="py-2.5 px-2">
+                                <div class="flex items-center gap-2 min-w-[130px]">
+                                  ${renderEscudoHTML(catC || { nombre: row.nombre }, 'w-5 h-5 shrink-0')}
+                                  <span class="font-medium text-white truncate">${esc(row.nombre)}</span>
+                                </div>
+                              </td>
+                              <td class="py-2.5 px-2 text-slate-400 hidden sm:table-cell">${esc(row.ciudad || '—')}</td>
+                              <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.pj}</td>
+                              <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.pg}</td>
+                              <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.pe}</td>
+                              <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.pp}</td>
+                              <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.dg}</td>
+                              <td class="py-2.5 px-3 text-right font-mono font-bold text-white">${row.pts}</td>
+                            </tr>`;
+                        })
+                        .join('')}
+                    </tbody>
+                  </table>
+                </div>
+              </div>`
+        }
+
+        ${
+          ligasMundo.length > 0
+            ? `<div class="space-y-2">
+                <p class="text-xs font-bold text-slate-300">Mapa Rápido de Punteros y Campeones (20 Ligas)</p>
+                <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 text-xs">
+                  ${ligasMundo
+                    .map((lm) => `
+                      <button type="button" data-mundo-cod="${esc(lm.codigo)}" class="btn-pick-mundo-liga p-2.5 rounded-xl text-left border transition-colors ${lm.codigo === ligaSel?.codigo ? 'bg-emerald-950/35 border-emerald-500/45' : 'bg-panel/50 hover:bg-panel border-white/10'}">
+                        <p class="text-[11px] text-slate-400 truncate">${esc(lm.pais)} · ${esc(lm.nombre)}</p>
+                        <p class="font-semibold text-white truncate mt-0.5">🏆 ${esc(lm.campeon_nombre)}</p>
+                      </button>`)
+                    .join('')}
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+    `;
   } else {
     const filtroStats = ['goleadores', 'asistencias', 'puntajes', 'tarjetas'].includes(state.compStatsFiltro)
       ? state.compStatsFiltro
@@ -21480,16 +23486,18 @@ function renderCompeticiones() {
           .join('')}
       </div>
 
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 p-1 rounded-xl bg-surface border border-white/10">
+      <div class="grid grid-cols-3 sm:grid-cols-6 gap-1.5 p-1 rounded-xl bg-surface border border-white/10">
         ${[
           { k: 'tabla', lbl: 'Tabla / Llaves' },
           { k: 'fixture', lbl: 'Fixture' },
           { k: 'estadisticas', lbl: 'Estadísticas' },
           { k: 'salon_fama', lbl: 'Salón de la Fama' },
+          { k: 'selecciones', lbl: 'Selecciones' },
+          { k: 'ligas_mundo', lbl: 'Ligas del Mundo' },
         ]
           .map(
             (t) => `
-            <button type="button" data-comp-sub="${t.k}" class="btn-comp-sub min-h-[44px] rounded-lg text-xs sm:text-sm font-semibold transition-colors ${
+            <button type="button" data-comp-sub="${t.k}" class="btn-comp-sub min-h-[44px] px-2 rounded-lg text-xs font-semibold transition-colors ${
               subTab === t.k ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'
             }">
               ${t.lbl}
@@ -21513,6 +23521,27 @@ function renderCompeticiones() {
   document.querySelectorAll('.btn-comp-sub').forEach((b) => {
     b.onclick = () => {
       state.compSubTab = b.dataset.compSub;
+      renderCompeticiones();
+    };
+  });
+
+  document.querySelectorAll('.btn-sel-sub').forEach((b) => {
+    b.onclick = () => {
+      state.compSeleccionesTab = b.dataset.selSub;
+      renderCompeticiones();
+    };
+  });
+
+  const selMundoLiga = document.getElementById('sel-comp-mundo-liga');
+  if (selMundoLiga) {
+    selMundoLiga.onchange = (e) => {
+      state.compMundoLigaCodigo = e.target.value;
+      renderCompeticiones();
+    };
+  }
+  document.querySelectorAll('.btn-pick-mundo-liga').forEach((b) => {
+    b.onclick = () => {
+      state.compMundoLigaCodigo = b.dataset.mundoCod;
       renderCompeticiones();
     };
   });
@@ -21690,7 +23719,7 @@ function renderPlantilla() {
                         <div class="flex items-start justify-between gap-2">
                           <div class="min-w-0">
                             <p class="font-semibold text-white truncate">${esc(p.nombre)}</p>
-                            <p class="text-xs text-slate-400 tabular-nums">${p.posicion} · ${p.edad} años · Pot <strong class="text-amber-300">${p.potencial}</strong></p>
+                            <p class="text-xs text-slate-400 tabular-nums">${p.posicion} · ${esc(p.nacionalidad || club.pais || 'Argentina')} · ${p.edad}a · Pot <strong class="text-amber-300">${p.potencial}</strong></p>
                           </div>
                           <div class="w-10 h-10 rounded-xl bg-emerald-600/20 border border-emerald-500/40 flex items-center justify-center font-mono text-sm font-bold text-emerald-300 tabular-nums shrink-0">
                             ${p.media}
@@ -21797,7 +23826,7 @@ function renderPlantilla() {
                   <div class="min-w-0 flex-1">
                     <p class="text-sm font-semibold text-white truncate">${esc(j.nombre)}</p>
                     <p class="text-[11px] text-slate-400 truncate tabular-nums">
-                      <span class="${colorRolPl}">${esc(compRolPl.rol.nombre)}</span> · ${j.edad}a · <span class="${porVencerJug && !esPrestamo ? 'text-amber-300 font-semibold' : ''}">${ctoCorto}</span> · ${j.minutos_temporada || 0}'
+                      <span class="${colorRolPl}">${esc(compRolPl.rol.nombre)}</span> · ${esc(j.nacionalidad || 'Argentina')} · ${j.edad}a · <span class="${porVencerJug && !esPrestamo ? 'text-amber-300 font-semibold' : ''}">${ctoCorto}</span> · ${j.minutos_temporada || 0}'
                     </p>
                   </div>
                   <div class="flex items-center gap-1.5 shrink-0 font-mono text-xs font-bold tabular-nums pl-1">
@@ -21986,6 +24015,10 @@ function renderMercado() {
 
   let cuerpoHtml = '';
 
+  const MERCADO_PAGE_SIZE = 20;
+  const ligaPrimeraIdMkt = state.competiciones.find((c) => c.codigo_externo === 'LIGA_PROFESIONAL')?.id || null;
+  const ligaSegundaIdMkt = state.competiciones.find((c) => c.codigo_externo === 'PRIMERA_NACIONAL')?.id || null;
+
   if (state.mercadoSubtab === 'jugadores' || state.mercadoSubtab === 'libres') {
     const soloLibresTab = state.mercadoSubtab === 'libres';
     const locales = state.jugadores
@@ -21996,12 +24029,21 @@ function renderMercado() {
       )
       .map((j) => {
         const clubDueno = j.club_id ? clubPorId.get(j.club_id) : null;
+        const divLoc = !clubDueno
+          ? 'LIBRE'
+          : clubDueno.liga_id === ligaPrimeraIdMkt
+          ? 'PRIMERA'
+          : clubDueno.liga_id === ligaSegundaIdMkt
+          ? 'SEGUNDA'
+          : 'PRIMERA';
         return {
           ...j,
+          nacionalidad: j.nacionalidad || clubDueno?.pais || 'Argentina',
           _esCatalogo: false,
           _clubOrigenObj: clubDueno,
           _clubNombre: clubDueno ? clubDueno.nombre : 'Agente Libre',
           _pais: clubDueno?.pais || 'Argentina',
+          _division: divLoc,
           _esHumano: Boolean(clubDueno?.es_humano),
           _esLibre: !j.club_id && j.en_mercado,
         };
@@ -22014,6 +24056,7 @@ function renderMercado() {
           if (fichados.has(p.id)) continue;
           extranjeros.push({
             ...p,
+            nacionalidad: p.nacionalidad || cc.pais,
             valor: p.valor || calcularValorJugador(p.media, p.edad),
             _esCatalogo: true,
             _catClub: cc,
@@ -22029,6 +24072,7 @@ function renderMercado() {
           if (v.club_codigo === cc.codigo) {
             extranjeros.push({
               ...v,
+              nacionalidad: v.nacionalidad || cc.pais,
               valor: v.valor || calcularValorJugador(v.media, v.edad),
               _esCatalogo: true,
               _catClub: cc,
@@ -22054,6 +24098,10 @@ function renderMercado() {
 
     if (!soloLibresTab && state.mercadoFiltroPais !== 'TODOS') {
       lista = lista.filter((j) => j._pais === state.mercadoFiltroPais);
+    }
+
+    if (!soloLibresTab && state.mercadoFiltroDivision !== 'TODOS') {
+      lista = lista.filter((j) => !j._esLibre && j._division === state.mercadoFiltroDivision);
     }
 
     if (!soloLibresTab) {
@@ -22160,7 +24208,11 @@ function renderMercado() {
     else lista.sort((a, b) => b.media - a.media || a.valor - b.valor);
 
     const totalEncontrados = lista.length;
-    const visibles = lista.slice(0, 60);
+    const totalPaginas = Math.max(1, Math.ceil(totalEncontrados / MERCADO_PAGE_SIZE));
+    const paginaActual = clampNum(Number(state.mercadoPagina || 1), 1, totalPaginas);
+    state.mercadoPagina = paginaActual;
+    const startIdxMkt = (paginaActual - 1) * MERCADO_PAGE_SIZE;
+    const visibles = lista.slice(startIdxMkt, startIdxMkt + MERCADO_PAGE_SIZE);
     const visiblesPorKey = new Map();
 
     const clubesCoincidentes = [];
@@ -22168,7 +24220,7 @@ function renderMercado() {
       const qClub = state.mercadoBusqueda.trim().toLowerCase();
       const vistosC = new Set();
       for (const c of state.clubes) {
-        if (c.nombre.toLowerCase().includes(qClub) || (c.pais || '').toLowerCase().includes(qClub)) {
+        if (c.nombre.toLowerCase().includes(qClub) || (c.pais || '').toLowerCase().includes(qClub) || (c.ciudad || '').toLowerCase().includes(qClub)) {
           vistosC.add(c.nombre.toLowerCase());
           clubesCoincidentes.push({
             key: c.id,
@@ -22180,7 +24232,7 @@ function renderMercado() {
       }
       for (const cc of clubesCatalogo) {
         if (vistosC.has(cc.nombre.toLowerCase())) continue;
-        if (cc.nombre.toLowerCase().includes(qClub) || (cc.pais || '').toLowerCase().includes(qClub)) {
+        if (cc.nombre.toLowerCase().includes(qClub) || (cc.pais || '').toLowerCase().includes(qClub) || (cc.ciudad || '').toLowerCase().includes(qClub)) {
           vistosC.add(cc.nombre.toLowerCase());
           clubesCoincidentes.push({
             key: cc.codigo,
@@ -22210,6 +24262,7 @@ function renderMercado() {
         (state.mercadoOportunidad !== 'TODAS' ||
           state.mercadoFiltroOrigen !== 'TODOS' ||
           state.mercadoFiltroPais !== 'TODOS' ||
+          state.mercadoFiltroDivision !== 'TODOS' ||
           state.mercadoFiltroDisponibilidad !== 'TODOS')) ||
       Boolean(state.mercadoBusqueda.trim());
 
@@ -22258,7 +24311,7 @@ function renderMercado() {
           </div>
         </div>
 
-        <div class="grid grid-cols-2 ${soloLibresTab ? 'lg:grid-cols-4' : 'lg:grid-cols-6'} gap-2.5">
+        <div class="grid grid-cols-2 ${soloLibresTab ? 'lg:grid-cols-4' : 'lg:grid-cols-7'} gap-2.5">
           ${
             soloLibresTab
               ? ''
@@ -22267,7 +24320,7 @@ function renderMercado() {
                   <select id="sel-mkt-origen" class="w-full min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
                     <option value="TODOS" ${state.mercadoFiltroOrigen === 'TODOS' ? 'selected' : ''}>Global + Argentina</option>
                     <option value="ARGENTINA" ${state.mercadoFiltroOrigen === 'ARGENTINA' ? 'selected' : ''}>Solo Argentina</option>
-                    <option value="CATALOGO" ${state.mercadoFiltroOrigen === 'CATALOGO' ? 'selected' : ''}>Catálogo Mundial (13 Países)</option>
+                    <option value="CATALOGO" ${state.mercadoFiltroOrigen === 'CATALOGO' ? 'selected' : ''}>Catálogo Mundial (${paisesCatalogo.length || 20} Países)</option>
                   </select>
                 </div>
                 <div>
@@ -22277,6 +24330,14 @@ function renderMercado() {
                     ${paisesDisponibles
                       .map((pais) => `<option value="${esc(pais)}" ${state.mercadoFiltroPais === pais ? 'selected' : ''}>${esc(pais)}</option>`)
                       .join('')}
+                  </select>
+                </div>
+                <div>
+                  <label class="block text-[11px] text-slate-400 mb-1">División</label>
+                  <select id="sel-mkt-division" class="w-full min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
+                    <option value="TODOS" ${state.mercadoFiltroDivision === 'TODOS' ? 'selected' : ''}>Todas</option>
+                    <option value="PRIMERA" ${state.mercadoFiltroDivision === 'PRIMERA' ? 'selected' : ''}>1ª División</option>
+                    <option value="SEGUNDA" ${state.mercadoFiltroDivision === 'SEGUNDA' ? 'selected' : ''}>2ª División</option>
                   </select>
                 </div>
                 <div>
@@ -22369,7 +24430,7 @@ function renderMercado() {
 
         <div class="flex flex-wrap items-center justify-between gap-2">
           <p class="text-[11px] text-slate-400 tabular-nums">
-            Mostrando ${visibles.length} de ${totalEncontrados} ${soloLibresTab ? 'agentes libres disponibles' : 'futbolistas'}. Tu club: <strong class="text-slate-200">${enPrimera ? '1ª División' : '2ª División'} · Rep ${repMiClub}</strong>.
+            ${totalEncontrados === 0 ? '0 resultados' : `Mostrando ${startIdxMkt + 1}–${startIdxMkt + visibles.length} de ${totalEncontrados}`} ${soloLibresTab ? 'agentes libres' : 'futbolistas'} (Pág. ${paginaActual}/${totalPaginas}). Tu club: <strong class="text-slate-200">${enPrimera ? '1ª División' : '2ª División'} · Rep ${repMiClub}</strong>.
           </p>
           ${
             hayFiltrosActivos
@@ -22436,8 +24497,8 @@ function renderMercado() {
                             ${esc(j.nombre)}
                             ${crisisMkt.enCrisis ? '<span class="ml-1 text-[10px] text-rose-400 font-bold">· Crisis -50%</span>' : ''}
                           </p>
-                          <p class="text-xs text-slate-400 tabular-nums">
-                            ${j.posicion} · ${j.edad} años · Pot ${j.potencial || j.media}
+                          <p class="text-xs text-slate-400 tabular-nums truncate">
+                            ${j.posicion} · ${esc(jNorm.nacionalidad || j._pais || 'Argentina')} · ${j.edad}a · Pot ${j.potencial || j.media}
                             <span class="font-mono font-bold ${fArrow.color} ml-1" title="Forma: ${esc(fArrow.etiqueta)}">F${fArrow.simbolo}</span>
                             <span class="font-mono font-bold ${aArrow.color} ml-0.5" title="Ánimo: ${esc(aArrow.etiqueta)}">A${aArrow.simbolo}</span>
                           </p>
@@ -22513,7 +24574,20 @@ function renderMercado() {
                     </div>`;
                 })
                 .join('')}
-            </div>`
+            </div>
+            ${
+              totalPaginas > 1
+                ? `<div class="p-3 rounded-2xl bg-surface border border-white/10 flex items-center justify-between gap-2">
+                    <button id="btn-mkt-prev-pag" type="button" ${paginaActual <= 1 ? 'disabled' : ''} class="min-h-[44px] px-4 rounded-xl bg-panel hover:bg-slate-700 disabled:opacity-40 border border-white/10 text-xs font-semibold text-white">
+                      ← Anterior
+                    </button>
+                    <span class="font-mono text-xs text-slate-300 tabular-nums">Página <strong class="text-white">${paginaActual}</strong> / ${totalPaginas}</span>
+                    <button id="btn-mkt-next-pag" type="button" ${paginaActual >= totalPaginas ? 'disabled' : ''} class="min-h-[44px] px-4 rounded-xl bg-panel hover:bg-slate-700 disabled:opacity-40 border border-white/10 text-xs font-semibold text-white">
+                      Siguiente →
+                    </button>
+                  </div>`
+                : ''
+            }`
       }
     `;
     state._visiblesMercadoMap = visiblesPorKey;
@@ -22790,7 +24864,7 @@ function renderMercado() {
         <div class="w-full sm:w-52 shrink-0">
           <label class="block text-[11px] text-slate-400 mb-1">Filtrar DT por País</label>
           <select id="sel-mkt-pais" class="w-full min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
-            <option value="TODOS" ${state.mercadoFiltroPais === 'TODOS' ? 'selected' : ''}>Argentina + 13 Países</option>
+            <option value="TODOS" ${state.mercadoFiltroPais === 'TODOS' ? 'selected' : ''}>Argentina + ${paisesCatalogo.length || 20} Países</option>
             ${paisesDisponibles
               .map((pais) => `<option value="${esc(pais)}" ${state.mercadoFiltroPais === pais ? 'selected' : ''}>${esc(pais)}</option>`)
               .join('')}
@@ -23230,6 +25304,7 @@ function renderMercado() {
   document.querySelectorAll('.btn-mkt-subtab').forEach((b) => {
     b.onclick = () => {
       state.mercadoSubtab = b.dataset.subtab;
+      state.mercadoPagina = 1;
       renderMercado();
     };
   });
@@ -23238,6 +25313,7 @@ function renderMercado() {
   if (inpBuscar) {
     inpBuscar.oninput = (e) => {
       state.mercadoBusqueda = e.target.value;
+      state.mercadoPagina = 1;
       renderMercado();
       const inp = document.getElementById('inp-mkt-buscar');
       if (inp) {
@@ -23250,6 +25326,7 @@ function renderMercado() {
   document.querySelectorAll('.btn-mkt-pos').forEach((b) => {
     b.onclick = () => {
       state.mercadoFiltroPos = b.dataset.pos;
+      state.mercadoPagina = 1;
       if (b.dataset.pos !== 'TODOS' && state.mercadoFiltroRol !== 'TODOS') {
         const rolesPos = ROLES_TACTICOS[b.dataset.pos] || [];
         if (!rolesPos.some((r) => r.clave === state.mercadoFiltroRol)) {
@@ -23263,48 +25340,68 @@ function renderMercado() {
   document.querySelectorAll('.btn-mkt-oportunidad').forEach((b) => {
     b.onclick = () => {
       state.mercadoOportunidad = b.dataset.op;
+      state.mercadoPagina = 1;
       renderMercado();
     };
   });
 
   const selOrigen = document.getElementById('sel-mkt-origen');
-  if (selOrigen) selOrigen.onchange = (e) => { state.mercadoFiltroOrigen = e.target.value; renderMercado(); };
+  if (selOrigen) selOrigen.onchange = (e) => { state.mercadoFiltroOrigen = e.target.value; state.mercadoPagina = 1; renderMercado(); };
 
   const selPais = document.getElementById('sel-mkt-pais');
-  if (selPais) selPais.onchange = (e) => { state.mercadoFiltroPais = e.target.value; renderMercado(); };
+  if (selPais) selPais.onchange = (e) => { state.mercadoFiltroPais = e.target.value; state.mercadoPagina = 1; renderMercado(); };
+
+  const selDivision = document.getElementById('sel-mkt-division');
+  if (selDivision) selDivision.onchange = (e) => { state.mercadoFiltroDivision = e.target.value; state.mercadoPagina = 1; renderMercado(); };
 
   const selDisp = document.getElementById('sel-mkt-disp');
-  if (selDisp) selDisp.onchange = (e) => { state.mercadoFiltroDisponibilidad = e.target.value; renderMercado(); };
+  if (selDisp) selDisp.onchange = (e) => { state.mercadoFiltroDisponibilidad = e.target.value; state.mercadoPagina = 1; renderMercado(); };
 
   const selEdad = document.getElementById('sel-mkt-edad');
-  if (selEdad) selEdad.onchange = (e) => { state.mercadoFiltroEdad = e.target.value; renderMercado(); };
+  if (selEdad) selEdad.onchange = (e) => { state.mercadoFiltroEdad = e.target.value; state.mercadoPagina = 1; renderMercado(); };
 
   const selMedia = document.getElementById('sel-mkt-media');
-  if (selMedia) selMedia.onchange = (e) => { state.mercadoFiltroMediaMin = Number(e.target.value); renderMercado(); };
+  if (selMedia) selMedia.onchange = (e) => { state.mercadoFiltroMediaMin = Number(e.target.value); state.mercadoPagina = 1; renderMercado(); };
 
   const selOrden = document.getElementById('sel-mkt-orden');
-  if (selOrden) selOrden.onchange = (e) => { state.mercadoOrden = e.target.value; renderMercado(); };
+  if (selOrden) selOrden.onchange = (e) => { state.mercadoOrden = e.target.value; state.mercadoPagina = 1; renderMercado(); };
 
   const selRol = document.getElementById('sel-mkt-rol');
-  if (selRol) selRol.onchange = (e) => { state.mercadoFiltroRol = e.target.value; renderMercado(); };
+  if (selRol) selRol.onchange = (e) => { state.mercadoFiltroRol = e.target.value; state.mercadoPagina = 1; renderMercado(); };
 
   const selPresupuesto = document.getElementById('sel-mkt-presupuesto');
-  if (selPresupuesto) selPresupuesto.onchange = (e) => { state.mercadoFiltroPresupuestoMax = e.target.value; renderMercado(); };
+  if (selPresupuesto) selPresupuesto.onchange = (e) => { state.mercadoFiltroPresupuestoMax = e.target.value; state.mercadoPagina = 1; renderMercado(); };
 
   const selVel = document.getElementById('sel-mkt-vel');
-  if (selVel) selVel.onchange = (e) => { state.mercadoFiltroVelMin = Number(e.target.value); renderMercado(); };
+  if (selVel) selVel.onchange = (e) => { state.mercadoFiltroVelMin = Number(e.target.value); state.mercadoPagina = 1; renderMercado(); };
 
   const selAlt = document.getElementById('sel-mkt-alt');
-  if (selAlt) selAlt.onchange = (e) => { state.mercadoFiltroAltMin = Number(e.target.value); renderMercado(); };
+  if (selAlt) selAlt.onchange = (e) => { state.mercadoFiltroAltMin = Number(e.target.value); state.mercadoPagina = 1; renderMercado(); };
 
   const selTec = document.getElementById('sel-mkt-tec');
-  if (selTec) selTec.onchange = (e) => { state.mercadoFiltroTecMin = Number(e.target.value); renderMercado(); };
+  if (selTec) selTec.onchange = (e) => { state.mercadoFiltroTecMin = Number(e.target.value); state.mercadoPagina = 1; renderMercado(); };
+
+  const btnPrevPag = document.getElementById('btn-mkt-prev-pag');
+  if (btnPrevPag) {
+    btnPrevPag.onclick = () => {
+      state.mercadoPagina = Math.max(1, (state.mercadoPagina || 1) - 1);
+      renderMercado();
+    };
+  }
+  const btnNextPag = document.getElementById('btn-mkt-next-pag');
+  if (btnNextPag) {
+    btnNextPag.onclick = () => {
+      state.mercadoPagina = (state.mercadoPagina || 1) + 1;
+      renderMercado();
+    };
+  }
 
   const btnLimpiarFiltros = document.getElementById('btn-mkt-limpiar-filtros');
   if (btnLimpiarFiltros) {
     btnLimpiarFiltros.onclick = () => {
       state.mercadoFiltroOrigen = 'TODOS';
       state.mercadoFiltroPais = 'TODOS';
+      state.mercadoFiltroDivision = 'TODOS';
       state.mercadoFiltroPos = 'TODOS';
       state.mercadoFiltroDisponibilidad = 'TODOS';
       state.mercadoFiltroEdad = 'TODAS';
@@ -23316,6 +25413,7 @@ function renderMercado() {
       state.mercadoFiltroPresupuestoMax = 'TODOS';
       state.mercadoOportunidad = 'TODAS';
       state.mercadoBusqueda = '';
+      state.mercadoPagina = 1;
       renderMercado();
     };
   }
@@ -24238,6 +26336,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
       JSON.stringify({
         id: club.id,
         nombre: club.nombre,
+        ciudad: club.ciudad || 'Buenos Aires',
         manager_nombre: club.manager_nombre || 'Presidente',
         dt_nombre: dtActual.nombre,
         dt_personalidad: dtActual.personalidad || 'PROFESIONAL',
@@ -24273,7 +26372,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
             </div>
             <div class="min-w-0">
               <h2 id="preview-nombre" class="font-display text-2xl font-bold text-white truncate">${esc(d.nombre)}</h2>
-              <p id="preview-sub" class="text-xs text-slate-400 truncate">Pres. ${esc(d.manager_nombre)} · DT ${esc(d.dt_nombre || dtActual.nombre)} (${dtActual.estrellas}★) · ${esc(d.estadio)}</p>
+              <p id="preview-sub" class="text-xs text-slate-400 truncate">Pres. ${esc(d.manager_nombre)} · DT ${esc(d.dt_nombre || dtActual.nombre)} (${dtActual.estrellas}★) · ${esc(d.ciudad || 'Buenos Aires')} · ${esc(d.estadio)}</p>
             </div>
           </div>
 
@@ -24384,6 +26483,10 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
             <input id="ed-estadio" type="text" value="${esc(d.estadio)}" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white" />
           </div>
           <div>
+            <label class="block text-xs font-medium text-slate-300 mb-1.5">Ciudad</label>
+            <input id="ed-ciudad" type="text" maxlength="42" value="${esc(d.ciudad || 'Buenos Aires')}" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white" />
+          </div>
+          <div class="sm:col-span-2">
             <label class="block text-xs font-medium text-slate-300 mb-1.5">Apodo de la Hinchada</label>
             <input id="ed-hinchada" type="text" value="${esc(d.apodo_hinchada)}" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white" />
           </div>
@@ -24393,7 +26496,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
           <div>
             <p class="text-sm font-semibold text-white">Escudo del Club (100×100 px Base64)</p>
             <p id="ed-escudo-info" class="text-xs text-slate-400">
-              ${tamanoKB ? `Imagen comprimida lista: ${tamanoKB} KB` : 'Sube PNG/JPG/WebP; se comprime automáticamente en tu navegador.'}
+              ${tamanoKB ? `Imagen comprimida lista: ${tamanoKB} KB` : 'Escudo vectorial SVG automático o sube tu PNG/JPG/WebP.'}
             </p>
           </div>
           <div class="flex items-center gap-2">
@@ -24424,8 +26527,17 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
                   ${
                     item.extra
                       ? `<select id="ed-camiseta-diseno" class="px-2 py-1 rounded-lg bg-canvas border border-white/15 text-xs text-white">
-                          ${['lisa', 'franjas', 'mitad', 'banda']
-                            .map((opt) => `<option value="${opt}" ${d.colores.camiseta.diseno === opt ? 'selected' : ''}>${opt}</option>`)
+                          ${[
+                            { v: 'lisa', l: 'Lisa' },
+                            { v: 'franjas', l: 'Franjas' },
+                            { v: 'mitad', l: 'Mitades' },
+                            { v: 'banda', l: 'Banda' },
+                            { v: 'horizontal', l: 'Horizontal' },
+                            { v: 'franja_central', l: 'Franja central' },
+                            { v: 'arcos', l: 'Arcos' },
+                            { v: 'v', l: 'En V' },
+                          ]
+                            .map((opt) => `<option value="${opt.v}" ${d.colores.camiseta.diseno === opt.v ? 'selected' : ''}>${opt.l}</option>`)
                             .join('')}
                         </select>`
                       : ''
@@ -24486,7 +26598,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
 
   const refrescarPreviewSVG = () => {
     document.getElementById('preview-nombre').textContent = d.nombre;
-    document.getElementById('preview-sub').textContent = `Pres. ${d.manager_nombre} · DT ${d.dt_nombre || dtActual.nombre} (${dtActual.estrellas}★) · ${d.estadio}`;
+    document.getElementById('preview-sub').textContent = `Pres. ${d.manager_nombre} · DT ${d.dt_nombre || dtActual.nombre} (${dtActual.estrellas}★) · ${d.ciudad || 'Buenos Aires'} · ${d.estadio}`;
     document.getElementById('preview-escudo-box').innerHTML = renderEscudoHTML(d, 'w-full h-full');
     document.getElementById('svg-kit-jugador').innerHTML = generarSVGEquipacion({
       camiseta: d.colores.camiseta,
@@ -24525,6 +26637,13 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
     d.estadio = e.target.value;
     refrescarPreviewSVG();
   };
+  const inpEdCiudad = document.getElementById('ed-ciudad');
+  if (inpEdCiudad) {
+    inpEdCiudad.oninput = (e) => {
+      d.ciudad = e.target.value;
+      refrescarPreviewSVG();
+    };
+  }
   document.getElementById('ed-hinchada').oninput = (e) => {
     d.apodo_hinchada = e.target.value;
     refrescarPreviewSVG();
@@ -24566,6 +26685,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
     const dtPersLimpia = PERSONALIDADES[d.dt_personalidad] ? d.dt_personalidad : dtActual.personalidad;
     await db.actualizarPorId('clubes', club.id, {
       nombre: d.nombre.trim() || club.nombre,
+      ciudad: (d.ciudad || '').trim().slice(0, 42) || club.ciudad || 'Buenos Aires',
       manager_nombre: d.manager_nombre.trim() || club.manager_nombre || 'Presidente',
       dt_nombre: dtNombreLimpio,
       dt_personalidad: dtPersLimpia,
@@ -24623,7 +26743,7 @@ function actualizarBotonChatHeader() {
   if (drawer) drawer.classList.add('hidden');
   if (!btn || !badge) return;
 
-  if (!state.sala) {
+  if (!puedeEntrarAlJuego() || !state.sala) {
     btn.classList.add('hidden');
     badge.classList.add('hidden');
     state.chatAbierto = false;
@@ -24860,27 +26980,31 @@ function recibirMensajeChatRealtime(msg) {
 document.addEventListener('DOMContentLoaded', async () => {
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.onclick = () => {
-      if (!state.sala || state.sala.fase_estado === 'LOBBY') return;
+      if (!puedeEntrarAlJuego() || !state.sala || state.sala.fase_estado === 'LOBBY') return;
       state.tab = btn.dataset.tab;
       renderizarTodo();
     };
   });
 
   document.getElementById('btn-salas').onclick = () => {
+    if (!puedeEntrarAlJuego()) return;
     state.sala = null;
     localStorage.removeItem('pcf2001_sala_id');
     renderizarTodo();
   };
 
   document.getElementById('btn-sync').onclick = async () => {
-    if (!state.sala) return;
+    if (!puedeEntrarAlJuego() || !state.sala) return;
     await abrirSala(state.sala.id);
     toast('Sala sincronizada');
   };
 
   const btnChat = document.getElementById('btn-chat-liga');
   if (btnChat) {
-    btnChat.onclick = () => abrirModalChatLiga(true);
+    btnChat.onclick = () => {
+      if (!puedeEntrarAlJuego()) return;
+      abrirModalChatLiga(true);
+    };
   }
 
   document.getElementById('modal-root').onclick = (e) => {
@@ -24888,7 +27012,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   };
 
   window.addEventListener('storage', (e) => {
-    if (e.key !== LOCAL_KEY || USAR_SUPABASE || !state.sala) return;
+    if (e.key !== LOCAL_KEY || USAR_SUPABASE || !state.sala || !puedeEntrarAlJuego()) return;
     try {
       const store = leerLocalDB();
       const nuevos = (store.chat_liga || []).filter((m) => m.sala_id === state.sala.id);
@@ -24900,15 +27024,17 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  await hidratarLocalDB();
+  await Promise.all([hidratarLocalDB(), inicializarAuth()]);
 
-  const salaGuardada = localStorage.getItem('pcf2001_sala_id');
-  if (salaGuardada) {
-    try {
-      await abrirSala(salaGuardada);
-      return;
-    } catch {
-      localStorage.removeItem('pcf2001_sala_id');
+  if (puedeEntrarAlJuego()) {
+    const salaGuardada = localStorage.getItem('pcf2001_sala_id');
+    if (salaGuardada) {
+      try {
+        await abrirSala(salaGuardada);
+        return;
+      } catch {
+        localStorage.removeItem('pcf2001_sala_id');
+      }
     }
   }
   renderizarTodo();
