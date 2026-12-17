@@ -5,6 +5,22 @@
 
 import { useState } from 'react';
 
+export const NOMBRES_COMPETICIONES_CANONICOS = {
+  LIGA_PROFESIONAL: 'Primera División',
+  PRIMERA_NACIONAL: 'Primera Nacional',
+  COPA_ARGENTINA: 'Copa Argentina',
+  COPA_LIBERTADORES: 'Copa Libertadores',
+  COPA_SUDAMERICANA: 'Copa Sudamericana',
+  MUNDIAL_DE_CLUBES: 'Mundial de Clubes',
+} as const;
+
+export interface PretemporadaEstadoSala {
+  temporada: number;
+  completada: boolean;
+  elecciones: Record<string, string>;
+  simulada_club_ids: string[];
+}
+
 export interface UsuarioAprobado {
   user_id: string;
   email: string;
