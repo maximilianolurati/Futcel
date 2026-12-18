@@ -11,8 +11,8 @@
  * 3. Pantalla dedicada de Táctica y Formaciones (4-4-2, 4-3-3, 3-5-2, 5-3-2, 4-2-3-1),
  *    asignación de titulares/suplentes y estilo de juego con impacto real en partidos.
  */
-const SUPABASE_URL = 'TU_SUPABASE_URL';
-const SUPABASE_ANON_KEY = 'TU_SUPABASE_ANON_KEY';
+const SUPABASE_URL = 'https://baveakdlsrzcthskymfv.supabase.co';
+const SUPABASE_ANON_KEY = 'sb_publishable_CXu_7E4W5hDfqiMtD9bhEA_UocWQ8Yw';
 
 const USAR_SUPABASE =
   SUPABASE_URL !== 'TU_SUPABASE_URL' &&
