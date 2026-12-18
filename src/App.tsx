@@ -21,6 +21,70 @@ export interface PretemporadaEstadoSala {
   simulada_club_ids: string[];
 }
 
+export interface Representante {
+  id: string;
+  nombre: string;
+  agencia: string;
+  nacionalidad: string;
+  especialidad: string;
+}
+
+export type ObligacionCompraTipo = 'NINGUNA' | 'PARTIDOS' | 'GOLES' | 'ASCENSO';
+
+export interface PrestamoAcuerdo {
+  id: string;
+  jugador_id: string;
+  jugador_nombre: string;
+  club_cedente_id: string | null;
+  club_receptor_id: string;
+  pct_sueldo_receptor: number;
+  cargo_prestamo: number;
+  opcion_compra_monto: number;
+  minutos_min_partido: number;
+  obligacion_compra_tipo: ObligacionCompraTipo;
+  obligacion_compra_meta: number;
+  partidos_jugados_prestamo: number;
+  minutos_prestamo: number;
+  goles_prestamo: number;
+  incumplimientos_minutos: number;
+}
+
+export interface CopropiedadAcuerdo {
+  jugador_id: string;
+  jugador_nombre: string;
+  club_federativo_id: string;
+  socio_id: string;
+  pct_federativo: number;
+  pct_socio: number;
+}
+
+export interface MvpPartido {
+  id: string | null;
+  club_id: string | null;
+  nombre: string;
+  pos: string;
+  nota: number;
+  goles: number;
+  asistencias: number;
+}
+
+export interface EstadisticaTorneoJugador {
+  nombre: string;
+  clubId: string | null;
+  clubNombre: string;
+  goles: number;
+  asistencias: number;
+  mvps: number;
+}
+
+export interface JornadaAvanceEstado {
+  listosCount: number;
+  totalHumanos: number;
+  todosListos: boolean;
+  horaVencida: boolean;
+  vivoActivo: boolean;
+}
+
 export interface UsuarioAprobado {
   user_id: string;
   email: string;
