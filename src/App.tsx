@@ -161,6 +161,15 @@ export interface ResumenInicioEstadioVivo {
   cesped_estado_pct?: number | null;
 }
 
+export interface ResumenInicioPretemporada {
+  en_pretemporada?: boolean;
+  fase_pretemporada?: 'ELECCION' | 'EN_CURSO' | 'FINALIZADA' | null;
+  jornada_pre?: number | null;
+  puede_inscribirse?: boolean;
+  titulo_copa?: string | null;
+  inscriptos_humanos?: string[] | null;
+}
+
 export interface ResumenInicioDatos {
   club_nombre?: string | null;
   proximo_partido?: ResumenInicioPartido | null;
@@ -168,6 +177,8 @@ export interface ResumenInicioDatos {
   tabla_resumida?: ResumenInicioFilaTabla[] | null;
   estadio_vivo?: ResumenInicioEstadioVivo | null;
   horario_pactado?: string | null;
+  asistencia_sala?: { listos?: number | null; total?: number | null } | null;
+  pretemporada?: ResumenInicioPretemporada | null;
   noticias?: ResumenInicioEvento[] | null;
   eventos?: ResumenInicioEvento[] | null;
 }
@@ -255,20 +266,40 @@ export function PanelInicioSeguro({ datos }: { datos?: ResumenInicioDatos | null
   const rivales = Array.isArray(safe?.rivales) ? safe.rivales : [];
   const tabla = Array.isArray(safe?.tabla_resumida) ? safe.tabla_resumida : [];
   const estadio = safe?.estadio_vivo || {};
-  const horarioPactado = safe?.horario_pactado || 'Por definir';
+  const horarioPactado = safe?.horario_pactado || 'Sin horario fijo pactado';
+  const asistencia = safe?.asistencia_sala || {};
+  const pretemporada = safe?.pretemporada || null;
+  const inscriptosPre = Array.isArray(pretemporada?.inscriptos_humanos) ? pretemporada.inscriptos_humanos : [];
   const noticias = Array.isArray(safe?.noticias) ? safe.noticias : [];
   const eventos = Array.isArray(safe?.eventos) ? safe.eventos : [];
   const boletin = [...noticias, ...eventos].filter(Boolean);
 
   return (
     <div className="space-y-4">
+      {pretemporada?.en_pretemporada ? (
+        <div className="p-4 rounded-2xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5">
+          <p className="text-xs text-emerald-300 font-semibold">
+            Pretemporada J{pretemporada?.jornada_pre ?? 1}/5 · {pretemporada?.puede_inscribirse ? 'Inscripción abierta (reemplaza CPU)' : 'En curso'}
+          </p>
+          <p className="text-sm font-bold text-white">{pretemporada?.titulo_copa || 'Elige tu Torneo de Pretemporada'}</p>
+          {inscriptosPre.length > 0 ? (
+            <p className="text-xs text-sky-300">
+              Clubes humanos en copa: {inscriptosPre.map((n) => n || 'Club').join(', ')}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 space-y-2">
         <p className="text-xs text-emerald-400 font-semibold">{safe?.club_nombre || 'Por definir'}</p>
         <p className="text-sm font-bold text-white">
           {proximo?.local_nombre || 'Por definir'} vs {proximo?.visitante_nombre || 'Por definir'}
         </p>
         <p className="text-xs text-slate-400">
-          {proximo?.competicion_nombre || 'Por definir'} · {proximo?.fase || 'Por definir'} · Horario: {horarioPactado}
+          {proximo?.competicion_nombre || 'Por definir'} · {proximo?.fase || 'Por definir'} · Horario Pactado: {horarioPactado}
+        </p>
+        <p className="text-xs text-slate-300">
+          Asistencia de Sala: {asistencia?.listos ?? 0}/{asistencia?.total ?? 0} listos
         </p>
         {proximo?.rivalidad_etiqueta ? (
           <p className="text-xs text-rose-300 font-semibold">{proximo.rivalidad_etiqueta}</p>
