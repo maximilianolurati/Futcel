@@ -6,16 +6,53 @@
 import { useState } from 'react';
 
 export const NOMBRES_COMPETICIONES_CANONICOS = {
+  TORNEO_APERTURA: 'Torneo Apertura',
+  TORNEO_CLAUSURA: 'Torneo Clausura',
   LIGA_PROFESIONAL: 'Primera División',
   PRIMERA_NACIONAL: 'Primera Nacional',
   COPA_ARGENTINA: 'Copa Argentina',
+  TROFEO_DE_CAMPEONES: 'Trofeo de Campeones',
+  SUPERCOPA_ARGENTINA: 'Supercopa Argentina',
+  SUPERCOPA_INTERNACIONAL: 'Supercopa Internacional',
+  RECOPA_DE_CAMPEONES: 'Recopa de Campeones',
   COPA_LIBERTADORES: 'Copa Libertadores',
   COPA_SUDAMERICANA: 'Copa Sudamericana',
+  RECOPA_SUDAMERICANA: 'Recopa Sudamericana',
   MUNDIAL_DE_CLUBES: 'Mundial de Clubes',
 } as const;
 
+export interface EstadioGestionConfig {
+  tribunas: number;
+  cesped: number;
+  comercio: number;
+  precio_entrada?: number;
+  abonos_vendidos?: number;
+  abonos_temp?: number;
+  socios?: number;
+  cesped_estado_pct?: number;
+}
+
+export interface RivalidadDinamica {
+  a_id: string;
+  b_id: string;
+  a_nombre: string;
+  b_nombre: string;
+  nivel: number;
+  motivos: string[];
+  temporada_ultimo?: number;
+}
+
+export interface PromedioClubRegistro {
+  club_id: string;
+  pts: number;
+  pj: number;
+  promedio: number;
+}
+
 export interface PretemporadaEstadoSala {
   temporada: number;
+  fase_pretemporada?: 'ELECCION' | 'EN_CURSO' | 'FINALIZADA';
+  jornada_pre?: number;
   completada: boolean;
   elecciones: Record<string, string>;
   simulada_club_ids: string[];
