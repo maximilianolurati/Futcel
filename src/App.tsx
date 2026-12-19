@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useState } from 'react';
 
 export const NOMBRES_COMPETICIONES_CANONICOS = {
   TORNEO_APERTURA: 'Torneo Apertura',
@@ -130,6 +130,48 @@ export interface UsuarioAprobado {
   creado_en?: string;
 }
 
+export interface ResumenInicioEvento {
+  titulo?: string | null;
+  texto?: string | null;
+}
+
+export interface ResumenInicioPartido {
+  id?: string | null;
+  competicion_nombre?: string | null;
+  fase?: string | null;
+  jornada?: number | null;
+  local_nombre?: string | null;
+  visitante_nombre?: string | null;
+  rivalidad_etiqueta?: string | null;
+}
+
+export interface ResumenInicioFilaTabla {
+  club_id?: string | null;
+  nombre?: string | null;
+  pj?: number | null;
+  pts?: number | null;
+}
+
+export interface ResumenInicioEstadioVivo {
+  nombre?: string | null;
+  capacidad?: number | null;
+  concurrencia?: number | null;
+  ocupacion_pct?: number | null;
+  recaudacion?: number | null;
+  cesped_estado_pct?: number | null;
+}
+
+export interface ResumenInicioDatos {
+  club_nombre?: string | null;
+  proximo_partido?: ResumenInicioPartido | null;
+  rivales?: string[] | null;
+  tabla_resumida?: ResumenInicioFilaTabla[] | null;
+  estadio_vivo?: ResumenInicioEstadioVivo | null;
+  horario_pactado?: string | null;
+  noticias?: ResumenInicioEvento[] | null;
+  eventos?: ResumenInicioEvento[] | null;
+}
+
 export interface AuthGateProps {
   supabaseClient?: {
     auth: {
@@ -139,10 +181,136 @@ export interface AuthGateProps {
     };
   } | null;
   perfil?: UsuarioAprobado | null;
+  inicioDatos?: ResumenInicioDatos | null;
+  onRecargarDatos?: () => void;
 }
 
-export default function App({ perfil }: AuthGateProps) {
+interface ErrorBoundaryProps {
+  children: ReactNode;
+  onReload?: () => void;
+}
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string;
+}
+
+export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  constructor(props: ErrorBoundaryProps) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Error inesperado al renderizar la pantalla.',
+    };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('ErrorBoundary capturó un error de renderizado:', error, info);
+  }
+
+  handleRecargar = () => {
+    this.setState({ hasError: false, errorMessage: '' });
+    if (this.props.onReload) {
+      this.props.onReload();
+    } else if (typeof window !== 'undefined') {
+      window.location.reload();
+    }
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="p-5 sm:p-6 rounded-2xl bg-rose-950/40 border border-rose-500/40 text-slate-100 space-y-3">
+          <p className="text-xs font-semibold uppercase tracking-wider text-rose-300">
+            Error de renderizado en pantalla
+          </p>
+          <h2 className="text-lg font-bold text-white">
+            No se pudo cargar esta vista con los datos actuales
+          </h2>
+          <p className="text-xs font-mono text-rose-200 bg-black/30 rounded-xl p-3 border border-rose-500/20 break-words">
+            {this.state.errorMessage || 'Error desconocido'}
+          </p>
+          <button
+            type="button"
+            onClick={this.handleRecargar}
+            className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
+          >
+            Recargar datos
+          </button>
+        </div>
+      );
+    }
+
+    return this.props.children;
+  }
+}
+
+export function PanelInicioSeguro({ datos }: { datos?: ResumenInicioDatos | null }) {
+  const safe = datos || {};
+  const proximo = safe?.proximo_partido || {};
+  const rivales = Array.isArray(safe?.rivales) ? safe.rivales : [];
+  const tabla = Array.isArray(safe?.tabla_resumida) ? safe.tabla_resumida : [];
+  const estadio = safe?.estadio_vivo || {};
+  const horarioPactado = safe?.horario_pactado || 'Por definir';
+  const noticias = Array.isArray(safe?.noticias) ? safe.noticias : [];
+  const eventos = Array.isArray(safe?.eventos) ? safe.eventos : [];
+  const boletin = [...noticias, ...eventos].filter(Boolean);
+
+  return (
+    <div className="space-y-4">
+      <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 space-y-2">
+        <p className="text-xs text-emerald-400 font-semibold">{safe?.club_nombre || 'Por definir'}</p>
+        <p className="text-sm font-bold text-white">
+          {proximo?.local_nombre || 'Por definir'} vs {proximo?.visitante_nombre || 'Por definir'}
+        </p>
+        <p className="text-xs text-slate-400">
+          {proximo?.competicion_nombre || 'Por definir'} · {proximo?.fase || 'Por definir'} · Horario: {horarioPactado}
+        </p>
+        {proximo?.rivalidad_etiqueta ? (
+          <p className="text-xs text-rose-300 font-semibold">{proximo.rivalidad_etiqueta}</p>
+        ) : null}
+        {rivales.length > 0 ? (
+          <p className="text-xs text-slate-300">Rivales: {rivales.map((r) => r || 'Por definir').join(', ')}</p>
+        ) : null}
+      </div>
+
+      {estadio?.nombre ? (
+        <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 text-xs text-slate-300">
+          {estadio.nombre || 'Por definir'} · Cap. {estadio?.capacidad ?? 0} · Ocupación {estadio?.ocupacion_pct ?? 0}% · Césped {estadio?.cesped_estado_pct ?? 100}%
+        </div>
+      ) : null}
+
+      {tabla.length > 0 ? (
+        <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 space-y-1 text-xs">
+          {tabla.map((row, idx) => (
+            <div key={row?.club_id || `fila-${idx}`} className="flex justify-between text-slate-200">
+              <span>{row?.nombre || 'Por definir'}</span>
+              <span>{row?.pts ?? 0} pts ({row?.pj ?? 0} PJ)</span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {boletin.length > 0 ? (
+        <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 space-y-1 text-xs text-slate-300">
+          {boletin.map((item, idx) => (
+            <p key={`ev-${idx}`}>
+              <strong>{item?.titulo || 'Evento'}:</strong> {item?.texto || 'Por definir'}
+            </p>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGateProps) {
   const [modo, setModo] = useState<'login' | 'signup'>('login');
+  const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
 
   if (perfil && !perfil.aprobado) {
     return (
@@ -151,7 +319,7 @@ export default function App({ perfil }: AuthGateProps) {
           <h2 className="text-xl font-bold text-white">
             Tu cuenta está en espera de aprobación por el administrador
           </h2>
-          <p className="text-xs text-slate-400">{perfil.email}</p>
+          <p className="text-xs text-slate-400">{perfil?.email || 'Por definir'}</p>
         </div>
       </div>
     );
@@ -159,6 +327,21 @@ export default function App({ perfil }: AuthGateProps) {
 
   return (
     <div data-auth-mode={modo} className="hidden">
+      <header className="h-14 flex items-center justify-between px-4">
+        <div className="font-bold text-white truncate">{inicioDatos?.club_nombre || 'FutCel'}</div>
+        <nav className="hidden md:flex items-center gap-1">
+          {(['resumen', 'plantilla', 'mercado', 'club', 'competiciones'] as const).map((t) => (
+            <button key={t} type="button" onClick={() => setTab(t)}>
+              {t}
+            </button>
+          ))}
+        </nav>
+      </header>
+      <main>
+        <ErrorBoundary onReload={onRecargarDatos}>
+          {tab === 'resumen' ? <PanelInicioSeguro datos={inicioDatos} /> : null}
+        </ErrorBoundary>
+      </main>
       <button type="button" onClick={() => setModo(modo === 'login' ? 'signup' : 'login')}>
         FutCel Auth
       </button>
