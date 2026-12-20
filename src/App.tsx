@@ -260,7 +260,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 }
 
-export function PanelInicioSeguro({ datos }: { datos?: ResumenInicioDatos | null }) {
+export function PanelInicioSeguro({
+  datos,
+  usuarioEsAdminAprobado = false,
+}: {
+  datos?: ResumenInicioDatos | null;
+  usuarioEsAdminAprobado?: boolean;
+}) {
   const safe = datos || {};
   const proximo = safe?.proximo_partido || {};
   const rivales = Array.isArray(safe?.rivales) ? safe.rivales : [];
@@ -275,7 +281,7 @@ export function PanelInicioSeguro({ datos }: { datos?: ResumenInicioDatos | null
   const boletin = [...noticias, ...eventos].filter(Boolean);
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" data-admin-aprobado={usuarioEsAdminAprobado ? 'true' : 'false'}>
       {pretemporada?.en_pretemporada ? (
         <div className="p-4 rounded-2xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5">
           <p className="text-xs text-emerald-300 font-semibold">
@@ -342,6 +348,7 @@ export function PanelInicioSeguro({ datos }: { datos?: ResumenInicioDatos | null
 export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGateProps) {
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
+  const usuarioEsAdminAprobado = Boolean(perfil?.es_admin ?? false);
 
   if (perfil && !perfil.aprobado) {
     return (
@@ -357,7 +364,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   }
 
   return (
-    <div data-auth-mode={modo} className="hidden">
+    <div data-auth-mode={modo} data-admin={usuarioEsAdminAprobado ? 'true' : 'false'} className="hidden">
       <header className="h-14 flex items-center justify-between px-4">
         <div className="font-bold text-white truncate">{inicioDatos?.club_nombre || 'FutCel'}</div>
         <nav className="hidden md:flex items-center gap-1">
@@ -370,7 +377,9 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       </header>
       <main>
         <ErrorBoundary onReload={onRecargarDatos}>
-          {tab === 'resumen' ? <PanelInicioSeguro datos={inicioDatos} /> : null}
+          {tab === 'resumen' ? (
+            <PanelInicioSeguro datos={inicioDatos} usuarioEsAdminAprobado={usuarioEsAdminAprobado} />
+          ) : null}
         </ErrorBoundary>
       </main>
       <button type="button" onClick={() => setModo(modo === 'login' ? 'signup' : 'login')}>
