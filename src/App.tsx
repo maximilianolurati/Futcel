@@ -49,10 +49,38 @@ export interface PromedioClubRegistro {
   promedio: number;
 }
 
+export const SPONSORS_PERSONALIZADOS = [
+  { key: 'liga_de_reyes', nombre: 'Liga de Reyes', rubro: 'Torneos amateur', perfil: 'Inicial', rep_minima: 0 },
+  { key: 'cercos_banroso', nombre: 'Cercos Banroso', rubro: 'Boyeros eléctricos', perfil: 'Seguro', rep_minima: 52 },
+  { key: 'repairalot', nombre: 'Repairalot', rubro: 'Reparación de plomería y electricidad', perfil: 'Equilibrado', rep_minima: 62 },
+  { key: 'lurati_consultora', nombre: 'Lurati Consultora', rubro: 'Inmobiliaria', perfil: 'Competitivo', rep_minima: 70 },
+  { key: 'inkorpo_servicios', nombre: 'Inkorpo Servicios', rubro: 'Servicios corporativos', perfil: 'Élite', rep_minima: 78 },
+] as const;
+
+export interface SponsorOferta {
+  id: string;
+  nombre: string;
+  rubro: string;
+  perfil: string;
+  rep_minima: number;
+  nivel_label?: string;
+  pago_por_partido: number;
+  objetivo_tipo: string;
+  objetivo_texto: string;
+  objetivo_bono: number;
+  temporada: number;
+}
+
+export interface PatrocinioClub {
+  activo: SponsorOferta | null;
+  ofertas: SponsorOferta[];
+}
+
 export interface PretemporadaEstadoSala {
   temporada: number;
   fase_pretemporada?: 'ELECCION' | 'EN_CURSO' | 'FINALIZADA';
   jornada_pre?: number;
+  max_jornadas?: 5;
   completada: boolean;
   elecciones: Record<string, string>;
   simulada_club_ids: string[];
@@ -165,9 +193,12 @@ export interface ResumenInicioPretemporada {
   en_pretemporada?: boolean;
   fase_pretemporada?: 'ELECCION' | 'EN_CURSO' | 'FINALIZADA' | null;
   jornada_pre?: number | null;
+  max_jornadas?: 5;
   puede_inscribirse?: boolean;
   titulo_copa?: string | null;
+  cupos_disponibles?: number | null;
   inscriptos_humanos?: string[] | null;
+  pendientes_eleccion?: string[] | null;
 }
 
 export interface ResumenInicioDatos {
@@ -179,6 +210,7 @@ export interface ResumenInicioDatos {
   horario_pactado?: string | null;
   asistencia_sala?: { listos?: number | null; total?: number | null } | null;
   pretemporada?: ResumenInicioPretemporada | null;
+  patrocinio?: PatrocinioClub | null;
   noticias?: ResumenInicioEvento[] | null;
   eventos?: ResumenInicioEvento[] | null;
 }
@@ -276,6 +308,9 @@ export function PanelInicioSeguro({
   const asistencia = safe?.asistencia_sala || {};
   const pretemporada = safe?.pretemporada || null;
   const inscriptosPre = Array.isArray(pretemporada?.inscriptos_humanos) ? pretemporada.inscriptos_humanos : [];
+  const pendientesPre = Array.isArray(pretemporada?.pendientes_eleccion) ? pretemporada.pendientes_eleccion : [];
+  const sponsorActivo = safe?.patrocinio?.activo || null;
+  const sponsorOfertas = Array.isArray(safe?.patrocinio?.ofertas) ? safe.patrocinio.ofertas : [];
   const noticias = Array.isArray(safe?.noticias) ? safe.noticias : [];
   const eventos = Array.isArray(safe?.eventos) ? safe.eventos : [];
   const boletin = [...noticias, ...eventos].filter(Boolean);
@@ -285,12 +320,21 @@ export function PanelInicioSeguro({
       {pretemporada?.en_pretemporada ? (
         <div className="p-4 rounded-2xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5">
           <p className="text-xs text-emerald-300 font-semibold">
-            Pretemporada J{pretemporada?.jornada_pre ?? 1}/5 · {pretemporada?.puede_inscribirse ? 'Inscripción abierta (reemplaza CPU)' : 'En curso'}
+            Pretemporada J{Math.min(5, Math.max(1, pretemporada?.jornada_pre ?? 1))}/5 ·{' '}
+            {pretemporada?.puede_inscribirse ? 'Inscripción abierta (reemplaza CPU)' : 'En curso'}
           </p>
           <p className="text-sm font-bold text-white">{pretemporada?.titulo_copa || 'Elige tu Torneo de Pretemporada'}</p>
+          {typeof pretemporada?.cupos_disponibles === 'number' ? (
+            <p className="text-xs text-slate-300">Cupos disponibles en grupo: {pretemporada.cupos_disponibles}/4</p>
+          ) : null}
           {inscriptosPre.length > 0 ? (
             <p className="text-xs text-sky-300">
               Clubes humanos en copa: {inscriptosPre.map((n) => n || 'Club').join(', ')}
+            </p>
+          ) : null}
+          {pendientesPre.length > 0 ? (
+            <p className="text-xs text-amber-300">
+              Pendientes (auto-asignación básica en J1): {pendientesPre.map((n) => n || 'Club').join(', ')}
             </p>
           ) : null}
         </div>
@@ -298,6 +342,11 @@ export function PanelInicioSeguro({
 
       <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 space-y-2">
         <p className="text-xs text-emerald-400 font-semibold">{safe?.club_nombre || 'Por definir'}</p>
+        <p className="text-xs text-slate-300">
+          {sponsorActivo
+            ? `Sponsor activo: ${sponsorActivo.nombre} (${sponsorActivo.rubro})`
+            : `Sin sponsor firmado · ${sponsorOfertas.length || SPONSORS_PERSONALIZADOS.length} firmas disponibles`}
+        </p>
         <p className="text-sm font-bold text-white">
           {proximo?.local_nombre || 'Por definir'} vs {proximo?.visitante_nombre || 'Por definir'}
         </p>

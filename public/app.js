@@ -63,15 +63,64 @@ const ESTADIO_AREAS = {
 };
 
 const SPONSORS_CATALOGO = [
-  { nombre: 'Banco Austral', rubro: 'Banca Nacional' },
-  { nombre: 'Aerolíneas del Sur', rubro: 'Transporte' },
-  { nombre: 'Cerveza Pampeana', rubro: 'Bebidas' },
-  { nombre: 'Energía Federal', rubro: 'Energía' },
-  { nombre: 'TechPampa', rubro: 'Tecnología' },
-  { nombre: 'Seguros Río de la Plata', rubro: 'Aseguradora' },
-  { nombre: 'Motor Patagónico', rubro: 'Automotriz' },
-  { nombre: 'Red Cordobesa', rubro: 'Telecomunicaciones' },
+  {
+    key: 'liga_de_reyes',
+    nombre: 'Liga de Reyes',
+    rubro: 'Torneos amateur',
+    perfil: 'Inicial',
+    rep_minima: 0,
+    base_partido: 45000,
+    bono_base: 600000,
+    objetivo_modo: 'PLAYOFFS',
+    nivel_label: 'Segunda Div. / Base',
+  },
+  {
+    key: 'cercos_banroso',
+    nombre: 'Cercos Banroso',
+    rubro: 'Boyeros eléctricos',
+    perfil: 'Seguro',
+    rep_minima: 52,
+    base_partido: 65000,
+    bono_base: 900000,
+    objetivo_modo: 'PLAYOFFS',
+    nivel_label: 'Ascenso / Regional',
+  },
+  {
+    key: 'repairalot',
+    nombre: 'Repairalot',
+    rubro: 'Reparación de plomería y electricidad',
+    perfil: 'Equilibrado',
+    rep_minima: 62,
+    base_partido: 85000,
+    bono_base: 1450000,
+    objetivo_modo: 'ASCENSO_O_COPA',
+    nivel_label: 'Segunda Top / Primera',
+  },
+  {
+    key: 'lurati_consultora',
+    nombre: 'Lurati Consultora',
+    rubro: 'Inmobiliaria',
+    perfil: 'Competitivo',
+    rep_minima: 70,
+    base_partido: 110000,
+    bono_base: 2100000,
+    objetivo_modo: 'ASCENSO_O_COPA',
+    nivel_label: 'Primera División',
+  },
+  {
+    key: 'inkorpo_servicios',
+    nombre: 'Inkorpo Servicios',
+    rubro: 'Servicios corporativos',
+    perfil: 'Élite',
+    rep_minima: 78,
+    base_partido: 140000,
+    bono_base: 2900000,
+    objetivo_modo: 'CAMPEON',
+    nivel_label: 'Primera / Copas Int.',
+  },
 ];
+
+const NOMBRES_SPONSORS_PERSONALIZADOS = new Set(SPONSORS_CATALOGO.map((s) => s.nombre));
 
 const PREMIOS_COPA_CONFIG = {
   TORNEO_APERTURA: {
@@ -5164,55 +5213,50 @@ function generarSVGEstadioDinamico(club, estCfg, opts = {}) {
 function generarOfertasPatrocinio(club, divisionCodigo, temporada) {
   const cod = String(divisionCodigo || '').toUpperCase();
   const esPrimera = esCodigoPrimeraDivision(cod) || cod === 'PRIMERA';
-  const multDiv = esPrimera ? 1.75 : 1.0;
-  const nivelEst = Math.max(1, club?.estadio_nivel || 1);
-  const multEst = 1 + (nivelEst - 1) * 0.14;
-  const elegidos = SPONSORS_CATALOGO.slice()
-    .sort(() => Math.random() - 0.5)
-    .slice(0, 3);
+  const multDiv = esPrimera ? 1.65 : 1.0;
+  const nivelEst = Math.max(1, Number(club?.estadio_nivel || 1));
+  const multEst = 1 + (nivelEst - 1) * 0.12;
+  const temp = Number(temporada || 1);
 
-  return [
-    {
-      id: uuid(),
-      nombre: elegidos[0].nombre,
-      rubro: elegidos[0].rubro,
-      perfil: 'Seguro',
-      pago_por_partido: Math.round((85000 * multDiv * multEst) / 5000) * 5000,
-      objetivo_tipo: 'CLASIFICAR_PLAYOFFS',
-      objetivo_texto: esPrimera ? 'Clasificar a Playoffs (Top 8 de Zona)' : 'Clasificar al Reducido (Top 4 de Zona)',
-      objetivo_bono: Math.round((750000 * multDiv) / 50000) * 50000,
-      temporada,
-    },
-    {
-      id: uuid(),
-      nombre: elegidos[1].nombre,
-      rubro: elegidos[1].rubro,
-      perfil: 'Equilibrado',
-      pago_por_partido: Math.round((65000 * multDiv * multEst) / 5000) * 5000,
-      objetivo_tipo: esPrimera ? 'CLASIFICAR_COPA' : 'ASCENDER',
-      objetivo_texto: esPrimera ? 'Top 4 de Zona o Cuartos de Copa Int.' : 'Ascender a Primera División',
-      objetivo_bono: Math.round((1650000 * (esPrimera ? 1.45 : 1.1)) / 50000) * 50000,
-      temporada,
-    },
-    {
-      id: uuid(),
-      nombre: elegidos[2].nombre,
-      rubro: elegidos[2].rubro,
-      perfil: 'Ambicioso',
-      pago_por_partido: Math.round((45000 * multDiv * multEst) / 5000) * 5000,
-      objetivo_tipo: 'CAMPEON',
-      objetivo_texto: 'Salir Campeón de Liga o Copa',
-      objetivo_bono: Math.round((2600000 * multDiv) / 50000) * 50000,
-      temporada,
-    },
-  ];
+  return SPONSORS_CATALOGO.map((sp) => {
+    let objetivo_tipo = 'CLASIFICAR_PLAYOFFS';
+    let objetivo_texto = esPrimera ? 'Clasificar a Playoffs (Top 8 de Zona)' : 'Clasificar al Reducido (Top 4 de Zona)';
+    let multBono = multDiv;
+
+    if (sp.objetivo_modo === 'ASCENSO_O_COPA') {
+      objetivo_tipo = esPrimera ? 'CLASIFICAR_COPA' : 'ASCENDER';
+      objetivo_texto = esPrimera ? 'Top 4 de Zona o Cuartos de Copa Int.' : 'Ascender a Primera División';
+      multBono = esPrimera ? 1.45 : 1.1;
+    } else if (sp.objetivo_modo === 'CAMPEON') {
+      objetivo_tipo = 'CAMPEON';
+      objetivo_texto = 'Salir Campeón de Liga o Copa';
+      multBono = esPrimera ? 1.7 : 1.25;
+    }
+
+    return {
+      id: `sp_${sp.key}_t${temp}`,
+      nombre: sp.nombre,
+      rubro: sp.rubro,
+      perfil: sp.perfil,
+      rep_minima: sp.rep_minima,
+      nivel_label: sp.nivel_label,
+      pago_por_partido: Math.round((sp.base_partido * multDiv * multEst) / 5000) * 5000,
+      objetivo_tipo,
+      objetivo_texto,
+      objetivo_bono: Math.round((sp.bono_base * multBono) / 50000) * 50000,
+      temporada: temp,
+    };
+  });
 }
 
 function normalizarPatrocinio(club, divisionCodigo = 'PRIMERA_NACIONAL', temporada = 1) {
   const raw = club?.patrocinio && typeof club.patrocinio === 'object' ? club.patrocinio : {};
   const activo = raw.activo || null;
-  let ofertas = Array.isArray(raw.ofertas) ? raw.ofertas : [];
-  if (!activo && ofertas.length === 0) {
+  let ofertas = Array.isArray(raw.ofertas) ? raw.ofertas.filter(Boolean) : [];
+  const tieneFirmasActuales =
+    ofertas.length === SPONSORS_CATALOGO.length &&
+    ofertas.every((o) => NOMBRES_SPONSORS_PERSONALIZADOS.has(String(o?.nombre || '')));
+  if (!activo && (ofertas.length === 0 || !tieneFirmasActuales)) {
     ofertas = generarOfertasPatrocinio(club, divisionCodigo, temporada);
   }
   return { activo, ofertas };
@@ -8477,6 +8521,8 @@ function obtenerTorneoPretemporadaDeClub(clubId, sala = state.sala) {
 }
 
 function crearPartidosPretemporadaFase(torneo, jornadaPre, pares, fase) {
+  const jNum = Math.round(Number(jornadaPre || 1));
+  if (jNum < 1 || jNum > 5) return [];
   const partidos = [];
   for (const [locId, visId] of pares) {
     const locEq = torneo.equipos.find((e) => e.id === locId);
@@ -8615,7 +8661,9 @@ function inscribirClubEnTorneoPretemporada(torneosTemp, club, opObj, allClubes, 
     }
     return ids;
   };
-  const candidatos = Object.values(torneosTemp).filter((t) => t && t.opcion_id === opObj.id && contarHumanosTorneo(t).size < 4);
+  const candidatos = Object.values(torneosTemp)
+    .filter((t) => t && t.opcion_id === opObj.id && contarHumanosTorneo(t).size < 4)
+    .sort((a, b) => contarHumanosTorneo(b).size - contarHumanosTorneo(a).size);
   if (candidatos.length > 0) {
     const tExist = candidatos[0];
     tExist.equipos = Array.isArray(tExist.equipos) ? tExist.equipos.slice() : [];
@@ -8686,13 +8734,142 @@ function inscribirClubEnTorneoPretemporada(torneosTemp, club, opObj, allClubes, 
   return nuevoTorneo;
 }
 
-function resolverOpcionPreClub(club, opcionPreferidaId = null) {
+function obtenerOpcionPretemporadaMasBasica(club) {
+  if (!club) return null;
+  const packHc = generarOpcionesPretemporada(club);
+  const opciones = Array.isArray(packHc?.opciones) ? packHc.opciones.filter(Boolean) : [];
+  if (opciones.length === 0) return null;
+  const masBasica = opciones
+    .slice()
+    .sort(
+      (a, b) =>
+        Number(a?.premioBase || 0) - Number(b?.premioBase || 0) ||
+        Number(a?.repBonus || 0) - Number(b?.repBonus || 0)
+    )[0];
+  return masBasica ? { pack: packHc, op: masBasica } : null;
+}
+
+function buscarOpcionPretemporadaPorId(opcionId, clubRef, torneosTemp = {}, allClubes = state.clubes) {
+  if (!opcionId) return null;
+  if (clubRef) {
+    const packMi = generarOpcionesPretemporada(clubRef);
+    const encontradaMi = (packMi?.opciones || []).find((o) => o && o.id === opcionId);
+    if (encontradaMi) return encontradaMi;
+  }
+  const tExist = Object.values(torneosTemp || {}).find((t) => t && (t.opcion_id === opcionId || t.id === opcionId));
+  if (tExist) {
+    return {
+      id: tExist.opcion_id || tExist.id,
+      titulo: tExist.titulo || 'Copa de Pretemporada',
+      ambito: tExist.ambito || 'Pretemporada · Máx. 5 jornadas',
+      descripcion: 'Copa de pretemporada activa en la sala (cupos humanos priorizados reemplazando CPU).',
+      rivales: (Array.isArray(tExist.equipos) ? tExist.equipos : [])
+        .filter((e) => e && !e.es_humano)
+        .slice(0, 3)
+        .map((e) => ({ nombre: e.nombre, pais: e.pais || 'Internacional', media: e.media || 70, codigo: e.codigo || null })),
+      premioBase: Number(tExist.premioBase || 250000),
+      bonoVictoria: Number(tExist.bonoVictoria || 80000),
+      formaBonus: Number(tExist.formaBonus || 1),
+      repBonus: Number(tExist.repBonus || 1),
+      esElite: Boolean(tExist.esElite),
+    };
+  }
+  for (const hc of allClubes || []) {
+    if (!hc || !hc.es_humano) continue;
+    const packHc = generarOpcionesPretemporada(hc);
+    const found = (packHc?.opciones || []).find((o) => o && o.id === opcionId);
+    if (found) return found;
+  }
+  return null;
+}
+
+function construirCatalogoCopasPretemporadaSala(sala = state.sala, allClubes = state.clubes, miClub = null) {
+  const torneosMap = obtenerTorneosPretemporadaSala(sala) || {};
+  const preEst = obtenerEstadoPretemporadaSala(sala);
+  const elecciones = preEst.elecciones && typeof preEst.elecciones === 'object' ? preEst.elecciones : {};
+  const humanos = (Array.isArray(allClubes) ? allClubes : []).filter((c) => c?.es_humano);
+  const opcionesMap = new Map();
+
+  const registrarOpcion = (op) => {
+    if (!op || !op.id || opcionesMap.has(op.id)) return;
+    opcionesMap.set(op.id, { ...op });
+  };
+
+  if (miClub) {
+    const packMi = generarOpcionesPretemporada(miClub);
+    (packMi?.opciones || []).forEach(registrarOpcion);
+  }
+  for (const hc of humanos) {
+    const packHc = generarOpcionesPretemporada(hc);
+    (packHc?.opciones || []).forEach(registrarOpcion);
+  }
+  for (const t of Object.values(torneosMap)) {
+    if (!t || !t.opcion_id) continue;
+    if (!opcionesMap.has(t.opcion_id)) {
+      opcionesMap.set(t.opcion_id, {
+        id: t.opcion_id,
+        titulo: t.titulo || 'Copa de Pretemporada',
+        ambito: t.ambito || 'Pretemporada · Máx. 5 jornadas',
+        premioBase: Number(t.premioBase || 250000),
+        bonoVictoria: Number(t.bonoVictoria || 80000),
+        formaBonus: Number(t.formaBonus || 1),
+        repBonus: Number(t.repBonus || 1),
+        esElite: Boolean(t.esElite),
+        rivales: [],
+      });
+    }
+  }
+
+  const items = [];
+  for (const op of opcionesMap.values()) {
+    const torneosDeOp = Object.values(torneosMap).filter((t) => t && t.opcion_id === op.id);
+    const inscriptosSet = new Set();
+    for (const hc of humanos) {
+      if (elecciones[hc.id] === op.id) inscriptosSet.add(hc.id);
+    }
+    for (const t of torneosDeOp) {
+      for (const hid of Array.isArray(t.humanos_ids) ? t.humanos_ids : []) {
+        if (hid) inscriptosSet.add(hid);
+      }
+      for (const eq of Array.isArray(t.equipos) ? t.equipos : []) {
+        if (eq?.id && eq.es_humano) inscriptosSet.add(eq.id);
+      }
+    }
+    const inscriptosClubes = humanos.filter((hc) => inscriptosSet.has(hc.id));
+    const totalGrupos = Math.max(1, torneosDeOp.length);
+    const cuposTotales = totalGrupos * 4;
+    const cuposDispUltimoGrupo = Math.max(0, 4 - (inscriptosClubes.length % 4 || (inscriptosClubes.length > 0 ? 4 : 0)));
+    items.push({
+      op,
+      torneos: torneosDeOp,
+      inscriptosClubes,
+      cuposOcupados: inscriptosClubes.length,
+      cuposTotales,
+      cuposDisponibles: torneosDeOp.length === 0 ? 4 : cuposDispUltimoGrupo === 0 ? 4 : cuposDispUltimoGrupo,
+    });
+  }
+
+  items.sort(
+    (a, b) =>
+      b.inscriptosClubes.length - a.inscriptosClubes.length ||
+      Number(a.op.premioBase || 0) - Number(b.op.premioBase || 0)
+  );
+  return items;
+}
+
+function resolverOpcionPreClub(club, opcionPreferidaId = null, torneosTemp = {}, allClubes = state.clubes) {
   if (!club) return null;
   const packHc = generarOpcionesPretemporada(club);
   const dirHc = obtenerDirectivaPresidente(club);
-  const opId = opcionPreferidaId || dirHc.pretemporada_opcion_id || packHc.opciones[1]?.id || packHc.opciones[0]?.id;
-  const opObj = packHc.opciones.find((o) => o.id === opId) || packHc.opciones[0] || null;
-  return opObj ? { pack: packHc, op: opObj } : null;
+  const prefId = opcionPreferidaId || dirHc.pretemporada_opcion_id || null;
+  if (prefId) {
+    const opPref =
+      packHc.opciones.find((o) => o.id === prefId) ||
+      buscarOpcionPretemporadaPorId(prefId, club, torneosTemp, allClubes);
+    if (opPref) return { pack: packHc, op: opPref, autoBasico: false };
+  }
+  const basica = obtenerOpcionPretemporadaMasBasica(club);
+  return basica ? { pack: basica.pack, op: basica.op, autoBasico: true } : null;
 }
 
 function prepararTorneosPretemporada5Jornadas(sala, allClubes, allJugadores, catalogoClubes) {
@@ -8702,9 +8879,15 @@ function prepararTorneosPretemporada5Jornadas(sala, allClubes, allJugadores, cat
   const prevMap = sala?.config_competiciones?.pretemporada_torneos?.[tempAct];
   const torneosMap = prevMap && typeof prevMap === 'object' ? JSON.parse(JSON.stringify(prevMap)) : {};
   const opcionesPorClub = new Map();
+  const autoAsignadosIds = [];
 
-  for (const hc of humanos) {
-    const info = resolverOpcionPreClub(hc, preEst.elecciones[hc.id] || null);
+  // 1. Primero inscribir quienes YA eligieron (priorizando completar cupos humanos en cada copa)
+  const conEleccion = humanos.filter((hc) => Boolean(preEst.elecciones[hc.id] || obtenerDirectivaPresidente(hc).pretemporada_opcion_id));
+  const sinEleccion = humanos.filter((hc) => !preEst.elecciones[hc.id] && !obtenerDirectivaPresidente(hc).pretemporada_opcion_id);
+
+  for (const hc of [...conEleccion, ...sinEleccion]) {
+    const prefId = preEst.elecciones[hc.id] || obtenerDirectivaPresidente(hc).pretemporada_opcion_id || null;
+    const info = resolverOpcionPreClub(hc, prefId, torneosMap, allClubes);
     if (!info) continue;
     opcionesPorClub.set(hc.id, info);
     const yaEnTorneo = Object.values(torneosMap).some(
@@ -8712,10 +8895,11 @@ function prepararTorneosPretemporada5Jornadas(sala, allClubes, allJugadores, cat
     );
     if (!yaEnTorneo) {
       inscribirClubEnTorneoPretemporada(torneosMap, hc, info.op, allClubes, allJugadores, tempAct);
+      if (!prefId || info.autoBasico) autoAsignadosIds.push(hc.id);
     }
   }
 
-  return { torneosMap, opcionesPorClub };
+  return { torneosMap, opcionesPorClub, autoAsignadosIds };
 }
 
 async function sincronizarYActivarPretemporadaParaSala(salaId) {
@@ -8724,12 +8908,31 @@ async function sincronizarYActivarPretemporadaParaSala(salaId) {
   const mundo = await db.cargarMundoCompleto(salaId);
   if (!mundo?.sala) return;
   const tempAct = Number(mundo.sala.temporada_actual || 1);
-  const { torneosMap, opcionesPorClub } = prepararTorneosPretemporada5Jornadas(
+  const { torneosMap, opcionesPorClub, autoAsignadosIds } = prepararTorneosPretemporada5Jornadas(
     mundo.sala,
     mundo.clubes || state.clubes,
     mundo.jugadores || state.jugadores,
     state.catalogo?.clubes || []
   );
+  if (Array.isArray(autoAsignadosIds) && autoAsignadosIds.length > 0) {
+    for (const cid of autoAsignadosIds) {
+      const hc = (mundo.clubes || []).find((c) => c.id === cid);
+      const info = opcionesPorClub.get(cid);
+      if (hc && info?.op) {
+        const dirHc = obtenerDirectivaPresidente(hc);
+        await db.actualizarPorId('clubes', hc.id, {
+          directiva_presidente: { ...dirHc, pretemporada_opcion_id: info.op.id },
+        });
+        await publicarNoticiaChat(
+          salaId,
+          hc,
+          'Pretemporada',
+          `${hc.nombre} no eligió copa antes de la J1 y fue asignado automáticamente a "${info.op.titulo}" (opción más básica).`,
+          'MENSAJE'
+        );
+      }
+    }
+  }
   await guardarConfigCompeticionesSala(salaId, (cfg) => {
     const prevT = cfg.pretemporada_torneos && typeof cfg.pretemporada_torneos === 'object' ? { ...cfg.pretemporada_torneos } : {};
     prevT[tempAct] = torneosMap;
@@ -8740,7 +8943,7 @@ async function sincronizarYActivarPretemporadaParaSala(salaId) {
       temporada: tempAct,
       completada: false,
       fase_pretemporada: 'EN_CURSO',
-      jornada_pre: Number(cfg.pretemporada_estado?.jornada_pre || 1),
+      jornada_pre: clampNum(Number(cfg.pretemporada_estado?.jornada_pre || 1), 1, 5),
       elecciones: nuevasEl,
       simulada_club_ids: [],
     };
@@ -9145,9 +9348,6 @@ function abrirModalCuadroPretemporada(torneo, resumenClub = null) {
 async function elegirInvitacionPretemporada(opcionId, { autoIniciarFase = true } = {}) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
   if (!club || !state.sala) return false;
-  const pack = generarOpcionesPretemporada(club);
-  const op = pack.opciones.find((o) => o.id === opcionId);
-  if (!op) return false;
 
   const tempAct = Number(state.sala.temporada_actual || 1);
   const dir = obtenerDirectivaPresidente(club);
@@ -9169,26 +9369,28 @@ async function elegirInvitacionPretemporada(opcionId, { autoIniciarFase = true }
 
   const prevTorneosRaw = salaActual.config_competiciones?.pretemporada_torneos?.[tempAct];
   const torneosTemp = prevTorneosRaw && typeof prevTorneosRaw === 'object' ? JSON.parse(JSON.stringify(prevTorneosRaw)) : {};
+  const op = buscarOpcionPretemporadaPorId(opcionId, club, torneosTemp, allClubes);
+  if (!op) return false;
   const preEstActual = obtenerEstadoPretemporadaSala(salaActual);
   const eleccionesActuales = { ...(preEstActual.elecciones || {}) };
 
   // Sincronizar elecciones previas de otros humanos que aún no estuvieran en torneosTemp
   for (const [hcId, hcOpId] of Object.entries(eleccionesActuales)) {
-    if (!hcId || hcId === club.id) continue;
+    if (!hcId || hcId === club.id || !hcOpId) continue;
     const hcObj = allClubes.find((c) => c.id === hcId);
     if (!hcObj) continue;
     const yaInscripto = Object.values(torneosTemp).some(
       (t) => t && ((Array.isArray(t.humanos_ids) && t.humanos_ids.includes(hcId)) || (Array.isArray(t.equipos) && t.equipos.some((e) => e?.id === hcId)))
     );
     if (!yaInscripto) {
-      const infoHc = resolverOpcionPreClub(hcObj, hcOpId);
+      const infoHc = resolverOpcionPreClub(hcObj, hcOpId, torneosTemp, allClubes);
       if (infoHc) inscribirClubEnTorneoPretemporada(torneosTemp, hcObj, infoHc.op, allClubes, allJugadores, tempAct);
     }
   }
 
-  // Incorporar dinámicamente a este club humano en la copa elegida (reemplazando CPU si ya existe)
+  // Incorporar dinámicamente a este club humano en la copa elegida (priorizando cupos humanos y reemplazando CPU)
   const torneoAsignado = inscribirClubEnTorneoPretemporada(torneosTemp, club, op, allClubes, allJugadores, tempAct);
-  eleccionesActuales[club.id] = opcionId;
+  eleccionesActuales[club.id] = op.id;
 
   const nuevaDir = { ...dir, pretemporada_opcion_id: opcionId };
   await db.actualizarPorId('clubes', club.id, { directiva_presidente: nuevaDir });
@@ -9265,17 +9467,43 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
     const humanosMundo = allClubes.filter((c) => c?.es_humano);
     const rawTorneosTemp = salaMundo.config_competiciones?.pretemporada_torneos?.[tempAct];
     const torneosTemp = rawTorneosTemp && typeof rawTorneosTemp === 'object' ? JSON.parse(JSON.stringify(rawTorneosTemp)) : {};
+    const eleccionesMundo = { ...(preMundo.elecciones || {}) };
     if (jPre === 1) {
-      for (const hc of humanosMundo) {
+      // Regla de no confirmación: humanos sin elección van automáticamente al torneo más básico
+      const ordenHumanos = [
+        ...humanosMundo.filter((hc) => Boolean(eleccionesMundo[hc.id])),
+        ...humanosMundo.filter((hc) => !eleccionesMundo[hc.id]),
+      ];
+      for (const hc of ordenHumanos) {
         const yaEnTorneo = Object.values(torneosTemp).some(
           (t) => t && ((Array.isArray(t.humanos_ids) && t.humanos_ids.includes(hc.id)) || (Array.isArray(t.equipos) && t.equipos.some((e) => e?.id === hc.id)))
         );
         if (!yaEnTorneo) {
-          const infoHc = resolverOpcionPreClub(hc, preMundo.elecciones?.[hc.id] || null);
-          if (infoHc) inscribirClubEnTorneoPretemporada(torneosTemp, hc, infoHc.op, allClubes, allJugadores, tempAct);
+          const habiaEleccion = Boolean(eleccionesMundo[hc.id]);
+          const infoHc = habiaEleccion
+            ? resolverOpcionPreClub(hc, eleccionesMundo[hc.id], torneosTemp, allClubes)
+            : obtenerOpcionPretemporadaMasBasica(hc);
+          if (infoHc?.op) {
+            inscribirClubEnTorneoPretemporada(torneosTemp, hc, infoHc.op, allClubes, allJugadores, tempAct);
+            eleccionesMundo[hc.id] = infoHc.op.id;
+            if (!habiaEleccion) {
+              const dirAuto = obtenerDirectivaPresidente(hc);
+              await db.actualizarPorId('clubes', hc.id, {
+                directiva_presidente: { ...dirAuto, pretemporada_opcion_id: infoHc.op.id },
+              });
+              await publicarNoticiaChat(
+                salaId,
+                hc,
+                'Pretemporada',
+                `${hc.nombre} no eligió copa antes de la J1 y fue asignado automáticamente a "${infoHc.op.titulo}" (opción más básica).`,
+                'MENSAJE'
+              );
+            }
+          }
         }
       }
     }
+    preMundo.elecciones = eleccionesMundo;
     const clubPorId = new Map(allClubes.map((c) => [c.id, c]));
     const cambiosCaja = new Map();
     const updatesClubesMap = new Map();
@@ -10356,7 +10584,7 @@ async function pedirCesionGratuitaFilial() {
     sala_id: state.sala.id,
     club_id: club.id,
     nombre: `${nom} (Ced.)`,
-    nacionalidad: esExterior ? (paisFilial || 'Argentina') : 'Argentina',
+    nacionalidad: paisPartner || 'Argentina',
     posicion: pos,
     edad,
     media,
@@ -11866,6 +12094,25 @@ async function abrirSala(salaId) {
   if (clubPorToken || state.sala?.config_competiciones?.creador_token === MANAGER_TOKEN) {
     registrarPartidaGuardada(state.sala, clubPorToken || state.clubes.find((c) => c.id === state.miClubId));
   }
+  // Compatibilidad automática con salas existentes: poblar las 5 firmas de sponsor si faltan ofertas
+  const miClubAbierto = state.clubes.find((c) => c.id === state.miClubId);
+  if (miClubAbierto && !miClubAbierto.patrocinio?.activo) {
+    const rawOfertasMi = Array.isArray(miClubAbierto.patrocinio?.ofertas) ? miClubAbierto.patrocinio.ofertas : [];
+    const tieneFirmasActualesMi =
+      rawOfertasMi.length === SPONSORS_CATALOGO.length &&
+      rawOfertasMi.every((o) => NOMBRES_SPONSORS_PERSONALIZADOS.has(String(o?.nombre || '')));
+    if (rawOfertasMi.length === 0 || !tieneFirmasActualesMi) {
+      const divMiCod = state.competiciones.find((c) => c.id === miClubAbierto.liga_id)?.codigo_externo || 'PRIMERA_NACIONAL';
+      const patNuevo = { activo: null, ofertas: generarOfertasPatrocinio(miClubAbierto, divMiCod, state.sala.temporada_actual) };
+      miClubAbierto.patrocinio = patNuevo;
+      try {
+        await db.actualizarPorId('clubes', miClubAbierto.id, { patrocinio: patNuevo });
+      } catch {
+        // mantener en memoria si no se pudo persistir
+      }
+    }
+  }
+
   suscribirRealtimeSala(salaId);
   iniciarRelojSala();
   renderizarTodo();
@@ -21278,6 +21525,12 @@ async function firmarPatrocinio(ofertaId) {
   }
   const elegida = pat.ofertas.find((o) => o.id === ofertaId);
   if (!elegida) return;
+  const repClub = calcularReputacionClub(club);
+  const repReq = Number(elegida.rep_minima || 0);
+  if (repClub < repReq) {
+    toast(`${elegida.nombre} requiere reputación mínima ${repReq} (tu club tiene ${repClub}).`, 'error');
+    return;
+  }
 
   await db.actualizarPorId('clubes', club.id, {
     patrocinio: { activo: elegida, ofertas: pat.ofertas },
@@ -22803,6 +23056,10 @@ function puedeEntrarAlJuego() {
 
 function esAdminAutenticado() {
   return Boolean(USAR_SUPABASE && state.auth?.user && state.auth?.perfil?.aprobado === true && state.auth?.perfil?.es_admin === true);
+}
+
+function usuarioEsAdminAprobado() {
+  return Boolean(esAdminAutenticado());
 }
 
 function traducirErrorAuth(err) {
@@ -24458,15 +24715,20 @@ function renderResumen() {
               }
             </p>
           </div>
-          ${
-            miTorneoPreRes
-              ? `<button id="btn-ver-cuadro-pre" type="button" class="min-h-[40px] px-3 rounded-xl bg-panel hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 text-xs font-semibold shrink-0">
-                  Ver Tabla y Cuadro
-                </button>`
-              : `<button id="btn-abrir-pretemporada" type="button" class="min-h-[40px] px-3 rounded-xl bg-panel hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 text-xs font-semibold shrink-0">
-                  Ver Invitaciones
-                </button>`
-          }
+          <div class="flex flex-wrap items-center gap-2 shrink-0">
+            <button id="btn-ir-pretemporada-tab" type="button" class="min-h-[40px] px-3 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-400/50 text-emerald-200 text-xs font-semibold shrink-0">
+              Ver en Torneos →
+            </button>
+            ${
+              miTorneoPreRes
+                ? `<button id="btn-ver-cuadro-pre" type="button" class="min-h-[40px] px-3 rounded-xl bg-panel hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 text-xs font-semibold shrink-0">
+                    Cuadro
+                  </button>`
+                : `<button id="btn-abrir-pretemporada" type="button" class="min-h-[40px] px-3 rounded-xl bg-panel hover:bg-slate-700 border border-emerald-500/40 text-emerald-300 text-xs font-semibold shrink-0">
+                    Invitaciones
+                  </button>`
+            }
+          </div>
         </div>
 
         ${
@@ -24556,7 +24818,8 @@ function renderResumen() {
         <span>Pretemporada T${tempActRes}: <strong class="text-white">${esc(preResTempActual?.titulo || 'Pretemporada')}</strong> (${preResTempActual?.puesto ? `${preResTempActual.puesto}° · ` : ''}${Number(preResTempActual?.ganados || 0)}G-${Number(preResTempActual?.empatados || 0)}E-${Number(preResTempActual?.perdidos || 0)}P)</span>
         <div class="flex items-center gap-2">
           <span class="font-mono text-emerald-400 font-semibold tabular-nums">+${formatoDinero(preResTempActual?.premioTotal || 0)} · +${Number(preResTempActual?.formaBonus || 0)} Forma</span>
-          ${miTorneoPreRes ? `<button id="btn-ver-cuadro-pre" type="button" class="min-h-[36px] px-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 font-semibold">Cuadro →</button>` : ''}
+          <button id="btn-ir-pretemporada-tab" type="button" class="min-h-[36px] px-2.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-300 font-semibold">Pretemporada →</button>
+          ${miTorneoPreRes ? `<button id="btn-ver-cuadro-pre" type="button" class="min-h-[36px] px-2.5 rounded-lg bg-panel hover:bg-slate-700 border border-white/10 text-slate-200 font-semibold">Cuadro</button>` : ''}
         </div>
       </div>`
     : '';
@@ -24751,7 +25014,7 @@ function renderResumen() {
               ${
                 patMiClub?.activo
                   ? `Sponsor: <strong class="text-white">${esc(patMiClub.activo?.nombre || 'Patrocinador')}</strong> (${formatoDinero(patMiClub.activo?.pago_por_partido || 0)}/part.)`
-                  : `<span class="text-amber-300 font-medium">Sin patrocinador firmado esta temporada (3 ofertas disponibles)</span>`
+                  : `<span class="text-amber-300 font-medium">Sin patrocinador firmado esta temporada (${patMiClub.ofertas.length || SPONSORS_CATALOGO.length} ofertas disponibles)</span>`
               }
               ${obrasEst.length > 0 ? ` · <span class="text-emerald-300">${obrasEst.length} obra(s) en curso</span>` : ''}
             </p>
@@ -25164,6 +25427,15 @@ function renderResumen() {
 
   const btnIrPreLock = document.getElementById('btn-ir-pretemporada-lock');
   if (btnIrPreLock) btnIrPreLock.onclick = abrirModalPretemporada;
+
+  const btnIrPreTab = document.getElementById('btn-ir-pretemporada-tab');
+  if (btnIrPreTab) {
+    btnIrPreTab.onclick = () => {
+      state.tab = 'competiciones';
+      state.compSubTab = 'pretemporada';
+      renderizarTodo();
+    };
+  }
 
   const btnVerCuadroPre = document.getElementById('btn-ver-cuadro-pre');
   if (btnVerCuadroPre && (miTorneoPreRes || preResTempActual)) {
@@ -26916,7 +27188,7 @@ function renderCompeticiones() {
   const codComp = obtenerCodigoCompeticion(comp);
   const esPrimera = esCodigoPrimeraDivision(codComp);
   const infoOficial = INFO_OFICIAL_COMPETICIONES[codComp] || null;
-  const subTab = ['tabla', 'fixture', 'estadisticas', 'salon_fama', 'selecciones', 'ligas_mundo'].includes(state.compSubTab)
+  const subTab = ['tabla', 'fixture', 'pretemporada', 'estadisticas', 'salon_fama', 'selecciones', 'ligas_mundo'].includes(state.compSubTab)
     ? state.compSubTab
     : 'tabla';
   const primeraModo = ['zonas', 'anual', 'promedios', 'rivalidades'].includes(state.compPrimeraTablaModo)
@@ -27394,6 +27666,229 @@ function renderCompeticiones() {
                             })
                             .join('')}
                         </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>`
+        }
+      </div>
+    `;
+  } else if (subTab === 'pretemporada') {
+    const preEstView = obtenerEstadoPretemporadaSala(state.sala);
+    const miClubPre = state.clubes.find((c) => c.id === state.miClubId) || null;
+    const puedeInscribirPre = puedeModificarInscripcionPretemporada(state.sala);
+    const tempPre = Number(state.sala?.temporada_actual || 1);
+    const jPreAct = clampNum(Number(preEstView.jornada_pre || 1), 1, 5);
+    const humanosPre = state.clubes.filter((c) => c?.es_humano);
+    const catalogoPre = construirCatalogoCopasPretemporadaSala(state.sala, state.clubes, miClubPre);
+    const eleccionesPre = preEstView.elecciones && typeof preEstView.elecciones === 'object' ? preEstView.elecciones : {};
+    const torneosMapPre = obtenerTorneosPretemporadaSala(state.sala) || {};
+    const sinElegirPre = humanosPre.filter(
+      (hc) =>
+        hc?.id &&
+        !eleccionesPre[hc.id] &&
+        !Object.values(torneosMapPre).some(
+          (t) => t && ((Array.isArray(t.humanos_ids) && t.humanos_ids.includes(hc.id)) || (Array.isArray(t.equipos) && t.equipos.some((e) => e?.id === hc.id)))
+        )
+    );
+    const miTorneoView = miClubPre ? obtenerTorneoPretemporadaDeClub(miClubPre.id, state.sala) : null;
+    const miOpIdView = miClubPre ? (eleccionesPre[miClubPre.id] || miTorneoView?.opcion_id || null) : null;
+    const ocultoVivoPre = isTransmisionEnVivoActiva(state.sala);
+    const vivoPreIds = new Set((state.sala?.config_competiciones?.transmision_vivo?.pretemporada_partidos || []).map((x) => x.id));
+    const fasePreLabel = (f) =>
+      Number(f) === 4 ? 'J4 · Semifinales' : Number(f) === 5 ? 'J5 · Final y 3.º Puesto' : `J${f} · Fase de Grupos`;
+
+    cuerpoSubTab = `
+      <div class="space-y-4">
+        <div class="p-4 sm:p-5 rounded-2xl bg-emerald-950/25 border border-emerald-500/35 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div class="space-y-0.5">
+              <p class="text-[11px] font-semibold uppercase tracking-wider text-emerald-300">
+                Temporada ${tempPre} · Máximo 5 Jornadas · Jornada ${jPreAct} / 5
+              </p>
+              <h2 class="font-display text-2xl font-bold text-white">Copas de Pretemporada en Tiempo Real</h2>
+              <p class="text-xs text-slate-300">
+                Formato compacto de <strong>5 fechas</strong>: J1–J3 Grupos (4 equipos), J4 Semifinales y J5 Final / 3.º Puesto. Los clubes humanos tienen prioridad y reemplazan automáticamente a equipos de la CPU.
+              </p>
+            </div>
+            <span class="px-3 py-1.5 rounded-xl text-[11px] font-bold border ${
+              preEstView.fase_pretemporada === 'FINALIZADA'
+                ? 'bg-panel border-white/15 text-slate-300'
+                : puedeInscribirPre
+                ? 'bg-emerald-600/25 border-emerald-400/50 text-emerald-200'
+                : 'bg-amber-950/40 border-amber-500/40 text-amber-300'
+            }">
+              ${
+                preEstView.fase_pretemporada === 'FINALIZADA'
+                  ? 'Pretemporada Finalizada'
+                  : puedeInscribirPre
+                  ? 'Inscripción Abierta (antes de J1)'
+                  : `En Juego · J${jPreAct}/5`
+              }
+            </span>
+          </div>
+
+          ${
+            sinElegirPre.length > 0 && preEstView.fase_pretemporada !== 'FINALIZADA'
+              ? `<div class="p-3 rounded-xl bg-amber-950/30 border border-amber-500/35 text-xs text-amber-200">
+                  <strong>Pendientes de elegir (${sinElegirPre.length}):</strong> ${esc(sinElegirPre.map((c) => c.nombre).join(', '))}.
+                  <span class="text-amber-100/80">Si no eligen antes de avanzar la Jornada 1, se los asignará automáticamente al torneo más básico.</span>
+                </div>`
+              : ''
+          }
+        </div>
+
+        ${
+          catalogoPre.length === 0
+            ? `<div class="p-5 rounded-2xl bg-surface border border-white/10 text-xs text-slate-400">No hay copas de pretemporada disponibles para esta sala aún.</div>`
+            : `<div class="space-y-4">
+                ${catalogoPre
+                  .map((item) => {
+                    const op = item.op;
+                    const esMiCopa = miOpIdView === op.id;
+                    const torneosMostrar = item.torneos.length > 0 ? item.torneos : [];
+                    return `
+                      <div class="p-4 sm:p-5 rounded-2xl bg-surface border ${esMiCopa ? 'border-emerald-400/60 ring-1 ring-emerald-400/25' : 'border-white/10'} space-y-4">
+                        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                          <div class="space-y-1 min-w-0">
+                            <div class="flex flex-wrap items-center gap-2">
+                              <span class="text-[11px] font-semibold ${op.esElite ? 'text-amber-300' : 'text-emerald-400'}">${esc(op.ambito || 'Pretemporada · Máx. 5 jornadas')}</span>
+                              <span class="px-2 py-0.5 rounded-lg bg-sky-950/45 border border-sky-500/35 text-[10px] font-bold text-sky-300 tabular-nums">
+                                Humanos: ${item.cuposOcupados} · Cupos disp. en grupo: ${item.cuposDisponibles}/4
+                              </span>
+                            </div>
+                            <h3 class="font-display text-xl font-bold text-white">${esc(op.titulo)}</h3>
+                            <p class="text-[11px] text-slate-400 tabular-nums">
+                              Base <strong class="text-emerald-400">${formatoDinero(op.premioBase)}</strong> · +${formatoDinero(op.bonoVictoria)}/victoria · +${op.formaBonus} Forma · +${op.repBonus} Rep
+                            </p>
+                          </div>
+                          ${
+                            puedeInscribirPre && miClubPre
+                              ? `<button type="button" data-pre-tab-join="${esc(op.id)}" ${esMiCopa ? 'disabled' : ''} class="btn-pre-torneo-join min-h-[44px] px-4 rounded-xl text-xs font-bold shrink-0 ${
+                                  esMiCopa
+                                    ? 'bg-emerald-600/25 border border-emerald-400/60 text-emerald-200 cursor-default'
+                                    : item.inscriptosClubes.length > 0
+                                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                                    : 'bg-panel hover:bg-slate-700 border border-white/15 text-white'
+                                }">
+                                  ${
+                                    esMiCopa
+                                      ? 'Inscripto ✓'
+                                      : item.inscriptosClubes.length > 0
+                                      ? 'Unirse (Reemplaza CPU)'
+                                      : miTorneoView
+                                      ? 'Cambiar a esta Copa'
+                                      : 'Inscribirse'
+                                  }
+                                </button>`
+                              : ''
+                          }
+                        </div>
+
+                        <div class="flex flex-wrap gap-1.5">
+                          ${
+                            item.inscriptosClubes.length > 0
+                              ? item.inscriptosClubes
+                                  .map(
+                                    (hc) =>
+                                      `<span class="px-2.5 py-1 rounded-lg bg-emerald-950/40 border border-emerald-500/35 text-[11px] font-medium text-emerald-200">
+                                        👤 ${esc(hc.nombre)} <span class="text-slate-400">(${esc(hc.manager_nombre || 'DT')})</span>
+                                      </span>`
+                                  )
+                                  .join('')
+                              : `<span class="text-[11px] text-slate-400">Sin usuarios humanos anotados aún · 4 cupos disponibles.</span>`
+                          }
+                        </div>
+
+                        ${
+                          torneosMostrar.length > 0
+                            ? torneosMostrar
+                                .map((t, gIdx) => {
+                                  const tablaT = Array.isArray(t.tabla) ? t.tabla : [];
+                                  const partidosT = (Array.isArray(t.partidos) ? t.partidos : []).filter((p) => Number(p?.fecha || p?.jornada || 1) <= 5);
+                                  return `
+                                    <div class="p-3.5 rounded-xl bg-panel/50 border border-white/10 space-y-3">
+                                      ${
+                                        torneosMostrar.length > 1
+                                          ? `<p class="text-[11px] font-semibold text-sky-300">Grupo ${gIdx + 1} · ${esc(t.titulo)}</p>`
+                                          : ''
+                                      }
+                                      <div class="grid grid-cols-1 xl:grid-cols-12 gap-4">
+                                        <div class="xl:col-span-5 overflow-x-auto">
+                                          <p class="text-[11px] font-semibold text-emerald-400 mb-1.5">Tabla de Posiciones</p>
+                                          <table class="w-full text-xs tabular-nums">
+                                            <thead>
+                                              <tr class="text-slate-400 border-b border-white/10 text-left">
+                                                <th class="py-1.5 pr-1">#</th>
+                                                <th class="py-1.5 pr-2">Club</th>
+                                                <th class="py-1.5 px-1 text-center">PJ</th>
+                                                <th class="py-1.5 px-1 text-center">PG</th>
+                                                <th class="py-1.5 px-1 text-center">PE</th>
+                                                <th class="py-1.5 px-1 text-center">PP</th>
+                                                <th class="py-1.5 px-1 text-center">DG</th>
+                                                <th class="py-1.5 pl-1 text-right">Pts</th>
+                                              </tr>
+                                            </thead>
+                                            <tbody class="divide-y divide-white/5">
+                                              ${tablaT
+                                                .map(
+                                                  (row, rIdx) => `
+                                                  <tr class="${row.id === state.miClubId ? 'bg-emerald-500/15 font-semibold text-white' : row.es_humano ? 'text-sky-200' : 'text-slate-300'}">
+                                                    <td class="py-1.5 pr-1 font-mono ${rIdx < 2 ? 'text-emerald-300 font-bold' : 'text-slate-400'}">${rIdx + 1}</td>
+                                                    <td class="py-1.5 pr-2 truncate max-w-[140px]">${esc(row.nombre)}${row.es_humano ? ' <span class="text-[9px] text-emerald-300 font-bold">HUM</span>' : ''}</td>
+                                                    <td class="py-1.5 px-1 text-center">${row.pj ?? 0}</td>
+                                                    <td class="py-1.5 px-1 text-center">${row.pg ?? 0}</td>
+                                                    <td class="py-1.5 px-1 text-center">${row.pe ?? 0}</td>
+                                                    <td class="py-1.5 px-1 text-center">${row.pp ?? 0}</td>
+                                                    <td class="py-1.5 px-1 text-center font-mono">${(row.gf ?? 0) - (row.gc ?? 0) >= 0 ? `+${(row.gf ?? 0) - (row.gc ?? 0)}` : (row.gf ?? 0) - (row.gc ?? 0)}</td>
+                                                    <td class="py-1.5 pl-1 text-right font-mono font-bold text-emerald-400">${row.pts ?? 0}</td>
+                                                  </tr>`
+                                                )
+                                                .join('')}
+                                            </tbody>
+                                          </table>
+                                        </div>
+                                        <div class="xl:col-span-7 space-y-2">
+                                          <p class="text-[11px] font-semibold text-emerald-400">Fixture (Máx. 5 Jornadas)</p>
+                                          <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                            ${[1, 2, 3, 4, 5]
+                                              .map((f) => {
+                                                const deF = partidosT.filter((p) => Number(p.fecha || p.jornada || 1) === f);
+                                                if (deF.length === 0) return '';
+                                                return `
+                                                  <div class="p-2 rounded-lg bg-surface/80 border border-white/5 space-y-1">
+                                                    <p class="text-[10px] font-semibold text-slate-400">${fasePreLabel(f)}</p>
+                                                    ${deF
+                                                      .map((p) => {
+                                                        const oculto = ocultoVivoPre && vivoPreIds.has(p.id);
+                                                        const gL = p.goles_local ?? p.gL;
+                                                        const gV = p.goles_visitante ?? p.gV;
+                                                        const marcador = oculto
+                                                          ? `<span class="text-rose-300 font-bold">VIVO</span>`
+                                                          : p.jugado
+                                                          ? `<span class="font-mono font-bold text-emerald-400">${gL}-${gV}${p.penales_local !== null && p.penales_local !== undefined ? ` <span class="text-[10px] text-amber-300">(${p.penales_local}-${p.penales_visitante}p)</span>` : ''}</span>`
+                                                          : `<span class="text-slate-500">vs</span>`;
+                                                        return `
+                                                          <div class="flex items-center justify-between gap-1 text-[11px] ${p.local_id === state.miClubId || p.visitante_id === state.miClubId ? 'text-white font-semibold' : 'text-slate-300'}">
+                                                            <span class="truncate">${esc(p.local)}</span>
+                                                            <span class="shrink-0 px-1">${marcador}</span>
+                                                            <span class="truncate text-right">${esc(p.visitante)}</span>
+                                                          </div>`;
+                                                      })
+                                                      .join('')}
+                                                  </div>`;
+                                              })
+                                              .join('')}
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </div>`;
+                                })
+                                .join('')
+                            : Array.isArray(op.rivales) && op.rivales.length > 0
+                            ? `<p class="text-[11px] text-slate-400">Rivales iniciales previstos (se reemplazan a medida que se anotan usuarios humanos): <strong class="text-slate-200">${esc(op.rivales.map((r) => r.nombre).join(', '))}</strong></p>`
+                            : ''
+                        }
                       </div>`;
                   })
                   .join('')}
@@ -28061,10 +28556,11 @@ function renderCompeticiones() {
           .join('')}
       </div>
 
-      <div class="grid grid-cols-3 sm:grid-cols-6 gap-1.5 p-1 rounded-xl bg-surface border border-white/10">
+      <div class="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 p-1 rounded-xl bg-surface border border-white/10">
         ${[
           { k: 'tabla', lbl: 'Tabla / Llaves' },
           { k: 'fixture', lbl: 'Fixture' },
+          { k: 'pretemporada', lbl: 'Pretemporada' },
           { k: 'estadisticas', lbl: 'Estadísticas' },
           { k: 'salon_fama', lbl: 'Salón de la Fama' },
           { k: 'selecciones', lbl: 'Selecciones' },
@@ -28097,6 +28593,16 @@ function renderCompeticiones() {
     b.onclick = () => {
       state.compSubTab = b.dataset.compSub;
       renderCompeticiones();
+    };
+  });
+
+  document.querySelectorAll('.btn-pre-torneo-join').forEach((b) => {
+    b.onclick = async () => {
+      document.querySelectorAll('.btn-pre-torneo-join').forEach((el) => {
+        el.disabled = true;
+      });
+      b.textContent = 'Inscribiendo...';
+      await elegirInvitacionPretemporada(b.dataset.preTabJoin, { autoIniciarFase: true });
     };
   });
 
@@ -30487,7 +30993,7 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
           ${
             pat.activo
               ? `<span class="text-xs font-semibold text-emerald-400">Contrato Vigente</span>`
-              : `<span class="text-xs font-semibold text-amber-400">3 Ofertas Disponibles</span>`
+              : `<span class="text-xs font-semibold text-amber-400">${pat.ofertas.length} Firmas Disponibles · Tu Rep: ${calcularReputacionClub(club)}</span>`
           }
         </div>
 
@@ -30510,38 +31016,50 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
                   </div>
                 </div>
               </div>`
-            : `<div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-                ${pat.ofertas
-                  .map(
-                    (of) => `
-                    <div class="p-4 rounded-2xl bg-panel/70 border border-white/10 flex flex-col justify-between gap-4">
-                      <div class="space-y-2">
-                        <div class="flex items-center justify-between gap-2">
-                          <span class="text-xs font-semibold text-emerald-400">${esc(of.perfil)}</span>
-                          <span class="text-[11px] text-slate-400">${esc(of.rubro)}</span>
-                        </div>
-                        <h3 class="font-display text-xl font-bold text-white">${esc(of.nombre)}</h3>
-                        <div class="pt-1 space-y-1 text-xs tabular-nums">
-                          <p class="flex justify-between text-slate-300">
-                            <span>Pago por partido:</span>
-                            <strong class="font-mono text-emerald-400">+${formatoDinero(of.pago_por_partido)}</strong>
+            : (() => {
+                const repClubAct = calcularReputacionClub(club);
+                return `<div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                  ${pat.ofertas
+                    .map((of) => {
+                      const repReq = Number(of.rep_minima || 0);
+                      const cumpleRep = repClubAct >= repReq;
+                      return `
+                      <div class="p-4 rounded-2xl ${cumpleRep ? 'bg-panel/70 border-white/10' : 'bg-panel/35 border-white/5 opacity-80'} border flex flex-col justify-between gap-4">
+                        <div class="space-y-2">
+                          <div class="flex flex-wrap items-center justify-between gap-2">
+                            <span class="text-xs font-semibold ${cumpleRep ? 'text-emerald-400' : 'text-amber-300'}">${esc(of.perfil)}${repReq > 0 ? ` · Rep mín. ${repReq}` : ' · Libre'}</span>
+                            <span class="text-[11px] text-slate-400">${esc(of.nivel_label || of.rubro)}</span>
+                          </div>
+                          <div>
+                            <h3 class="font-display text-xl font-bold text-white leading-tight">${esc(of.nombre)}</h3>
+                            <p class="text-[11px] text-slate-400 mt-0.5">${esc(of.rubro)}</p>
+                          </div>
+                          <div class="pt-1 space-y-1 text-xs tabular-nums">
+                            <p class="flex justify-between text-slate-300">
+                              <span>Pago por partido:</span>
+                              <strong class="font-mono text-emerald-400">+${formatoDinero(of.pago_por_partido)}</strong>
+                            </p>
+                            <p class="flex justify-between text-slate-300">
+                              <span>Bono objetivo:</span>
+                              <strong class="font-mono text-amber-400">+${formatoDinero(of.objetivo_bono)}</strong>
+                            </p>
+                          </div>
+                          <p class="text-[11px] text-slate-300 pt-1 border-t border-white/10">
+                            Objetivo: <strong class="text-white">${esc(of.objetivo_texto)}</strong>
                           </p>
-                          <p class="flex justify-between text-slate-300">
-                            <span>Bono objetivo:</span>
-                            <strong class="font-mono text-amber-400">+${formatoDinero(of.objetivo_bono)}</strong>
-                          </p>
                         </div>
-                        <p class="text-[11px] text-slate-300 pt-1 border-t border-white/10">
-                          Objetivo: <strong class="text-white">${esc(of.objetivo_texto)}</strong>
-                        </p>
-                      </div>
-                      <button data-sponsor-id="${esc(of.id)}" class="btn-firmar-sponsor w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors">
-                        Firmar Contrato
-                      </button>
-                    </div>`
-                  )
-                  .join('')}
-              </div>`
+                        <button data-sponsor-id="${esc(of.id)}" ${cumpleRep ? '' : 'disabled'} class="btn-firmar-sponsor w-full min-h-[44px] rounded-xl ${
+                          cumpleRep
+                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                            : 'bg-surface border border-white/10 text-slate-400 cursor-not-allowed'
+                        } text-xs font-semibold transition-colors">
+                          ${cumpleRep ? 'Firmar Contrato' : `Requiere Rep ${repReq} (actual ${repClubAct})`}
+                        </button>
+                      </div>`;
+                    })
+                    .join('')}
+                </div>`;
+              })()
         }
       </section>
 
