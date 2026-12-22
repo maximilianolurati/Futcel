@@ -1618,52 +1618,122 @@ function formatearCondicionesPublicacion(condRaw) {
 const MAX_FILIALES_CLUB = 3;
 const MAX_MECENAS_CLUB = 2;
 
-function obtenerAfiliadosClub(club) {
-  if (!club) return [];
-  const dir = obtenerDirectivaPresidente(club);
-  const desdeDir = Array.isArray(dir.afiliados_acuerdos) ? dir.afiliados_acuerdos : [];
-  const desdeCol = Array.isArray(club.afiliados) ? club.afiliados : [];
-  const combinados = [];
-  const vistos = new Set();
-  for (const a of [...desdeDir, ...desdeCol]) {
-    if (!a || !a.club_id || !['FILIAL', 'MECENAS'].includes(a.tipo)) continue;
-    const keyId = a.id ? `id:${a.id}` : '';
-    const keyClub = `club:${String(a.club_id)}`;
-    if ((keyId && vistos.has(keyId)) || vistos.has(keyClub)) continue;
-    if (keyId) vistos.add(keyId);
-    vistos.add(keyClub);
-    combinados.push({
-      ...a,
-      id: a.id || uuid(),
-      club_id: String(a.club_id),
-      tipo: a.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL',
-      permite_cesiones: a.permite_cesiones !== false,
-      primera_opcion_compra: Boolean(a.primera_opcion_compra ?? a.tipo === 'FILIAL'),
-      comparte_ojeo: Boolean(a.comparte_ojeo ?? a.tipo === 'MECENAS'),
-    });
+function normalizarNombreClubClave(nombre) {
+  return String(nombre || '')
+    .replace(/\s*\((convenio[^)]*|city group|prioridad|scouting[^)]*|red [^)]*|alianza [^)]*|puente [^)]*|intercambio [^)]*|cantera [^)]*|academia [^)]*)\)\s*$/i, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function normalizarIdClubClave(clubId) {
+  return String(clubId || '').trim().toLowerCase();
+}
+
+function normalizarItemAfiliado(a, tipoForzado = null) {
+  if (!a || typeof a !== 'object') return null;
+  const tipo = tipoForzado || (a.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL');
+  const clubId = String(a.club_id || (a.partner_club_codigo ? `cat::${a.partner_club_codigo}` : a.partner_codigo ? `fil::${a.partner_codigo}` : a.id || '')).trim();
+  const clubNombre = String(a.club_nombre || a.partner_nombre || '').trim();
+  if (!clubId && !clubNombre) return null;
+  return {
+    ...a,
+    id: a.id || uuid(),
+    tipo,
+    club_id: clubId || `nom::${normalizarNombreClubClave(clubNombre)}`,
+    club_nombre: clubNombre || 'Club',
+    pais: a.pais || a.partner_pais || 'Argentina',
+    liga: a.liga || a.partner_nivel || 'Liga',
+    permite_cesiones: a.permite_cesiones !== false,
+    primera_opcion_compra: Boolean(a.primera_opcion_compra ?? tipo === 'FILIAL'),
+    comparte_ojeo: Boolean(a.comparte_ojeo ?? tipo === 'MECENAS'),
+  };
+}
+
+function normalizarEstructuraAfiliados(raw) {
+  const filiales = [];
+  const mecenas = [];
+  const vistosId = new Set();
+  const vistosNom = new Set();
+
+  const agregarSiNuevo = (item, tipoForzado = null) => {
+    const norm = normalizarItemAfiliado(item, tipoForzado);
+    if (!norm) return;
+    const idKey = normalizarIdClubClave(norm.club_id);
+    const nomKey = normalizarNombreClubClave(norm.club_nombre);
+    if ((idKey && vistosId.has(idKey)) || (nomKey && vistosNom.has(nomKey))) return;
+    if (idKey) vistosId.add(idKey);
+    if (nomKey) vistosNom.add(nomKey);
+    if (norm.tipo === 'MECENAS') mecenas.push(norm);
+    else filiales.push(norm);
+  };
+
+  if (Array.isArray(raw)) {
+    for (const a of raw) agregarSiNuevo(a);
+  } else if (raw && typeof raw === 'object') {
+    const arrFil = Array.isArray(raw.filiales) ? raw.filiales : [];
+    const arrMec = Array.isArray(raw.mecenas) ? raw.mecenas : [];
+    for (const a of arrFil) agregarSiNuevo(a, 'FILIAL');
+    for (const a of arrMec) agregarSiNuevo(a, 'MECENAS');
   }
-  return combinados;
+
+  return { filiales, mecenas };
+}
+
+function obtenerAfiliadosEstructuradosClub(club) {
+  if (!club) return { filiales: [], mecenas: [] };
+  return normalizarEstructuraAfiliados(club.afiliados);
+}
+
+function obtenerAfiliadosClub(club) {
+  const est = obtenerAfiliadosEstructuradosClub(club);
+  return [...est.filiales, ...est.mecenas];
+}
+
+function buscarClubEnAfiliados(afiliadosObj, clubId, clubNombre = '') {
+  const est = afiliadosObj && Array.isArray(afiliadosObj.filiales) && Array.isArray(afiliadosObj.mecenas)
+    ? afiliadosObj
+    : normalizarEstructuraAfiliados(afiliadosObj);
+  const idKey = normalizarIdClubClave(clubId);
+  const nomKey = normalizarNombreClubClave(clubNombre);
+  const todos = [...est.filiales, ...est.mecenas];
+  for (const item of todos) {
+    const itemIdKey = normalizarIdClubClave(item.club_id);
+    const itemPartnerCodKey = item.partner_club_codigo ? normalizarIdClubClave(`cat::${item.partner_club_codigo}`) : '';
+    const itemCodKey = item.partner_codigo ? normalizarIdClubClave(`fil::${item.partner_codigo}`) : '';
+    const itemNomKey = normalizarNombreClubClave(item.club_nombre || item.partner_nombre);
+    if (idKey && (itemIdKey === idKey || (itemPartnerCodKey && itemPartnerCodKey === idKey) || (itemCodKey && itemCodKey === idKey))) {
+      return item;
+    }
+    if (nomKey && itemNomKey && itemNomKey === nomKey) {
+      return item;
+    }
+  }
+  return null;
 }
 
 function contarCuposAfiliadosClub(club) {
-  const acuerdos = obtenerAfiliadosClub(club);
+  const est = obtenerAfiliadosEstructuradosClub(club);
   return {
-    filiales: acuerdos.filter((a) => a.tipo === 'FILIAL').length,
-    mecenas: acuerdos.filter((a) => a.tipo === 'MECENAS').length,
+    filiales: est.filiales.length,
+    mecenas: est.mecenas.length,
     filialesMax: MAX_FILIALES_CLUB,
     mecenasMax: MAX_MECENAS_CLUB,
   };
 }
 
-function obtenerConvenioHumanoExistente(targetClubId, miClubId = null) {
-  if (!targetClubId) return null;
-  const targetStr = String(targetClubId);
+function obtenerConvenioHumanoExistente(targetClubId, miClubId = null, targetClubNombre = '') {
+  if (!targetClubId && !targetClubNombre) return null;
   const miStr = miClubId ? String(miClubId) : null;
+  const targetStr = String(targetClubId || '');
+  const targetNomKey = normalizarNombreClubClave(targetClubNombre);
   const humanos = (Array.isArray(state.clubes) ? state.clubes : []).filter((c) => c && c.es_humano);
   for (const hum of humanos) {
     if (miStr && String(hum.id) === miStr) continue;
-    const acuerdosHum = obtenerAfiliadosClub(hum);
-    const encontrado = acuerdosHum.find((a) => String(a.club_id) === targetStr);
+    const estHum = obtenerAfiliadosEstructuradosClub(hum);
+    const encontrado = buscarClubEnAfiliados(estHum, targetClubId, targetClubNombre);
     if (encontrado) {
       return {
         club_humano_id: hum.id,
@@ -1673,11 +1743,18 @@ function obtenerConvenioHumanoExistente(targetClubId, miClubId = null) {
     }
   }
   // Si el propio target es un club humano distinto del mío, verificar si ya tiene acuerdo con otro humano
-  const targetClub = humanos.find((c) => String(c.id) === targetStr);
+  const targetClub = humanos.find(
+    (c) => (targetStr && String(c.id) === targetStr) || (targetNomKey && normalizarNombreClubClave(c.nombre) === targetNomKey)
+  );
   if (targetClub && (!miStr || String(targetClub.id) !== miStr)) {
-    const acuerdosTarget = obtenerAfiliadosClub(targetClub);
-    for (const a of acuerdosTarget) {
-      const otroHum = humanos.find((h) => String(h.id) === String(a.club_id) && (!miStr || String(h.id) !== miStr));
+    const estTarget = obtenerAfiliadosEstructuradosClub(targetClub);
+    for (const a of [...estTarget.filiales, ...estTarget.mecenas]) {
+      const otroHum = humanos.find(
+        (h) =>
+          (!miStr || String(h.id) !== miStr) &&
+          (String(h.id) === String(a.club_id) ||
+            (a.club_nombre && normalizarNombreClubClave(h.nombre) === normalizarNombreClubClave(a.club_nombre)))
+      );
       if (otroHum) {
         return {
           club_humano_id: otroHum.id,
@@ -1688,6 +1765,33 @@ function obtenerConvenioHumanoExistente(targetClubId, miClubId = null) {
     }
   }
   return null;
+}
+
+async function persistirAfiliadosClubSupabase(clubId, nuevoAfiliados) {
+  const payload = normalizarEstructuraAfiliados(nuevoAfiliados);
+  if (USAR_SUPABASE) {
+    if (!sbClient) {
+      return { ok: false, error: 'Cliente de Supabase no inicializado.' };
+    }
+    try {
+      let q = sbClient.from('clubes').update({ afiliados: payload }).eq('id', clubId);
+      if (state.sala?.id) q = q.eq('sala_id', state.sala.id);
+      const { data, error } = await q.select('id,afiliados').single();
+      if (error) {
+        return { ok: false, error: error.message || error.details || error.hint || String(error) };
+      }
+      const guardado = data && 'afiliados' in data ? normalizarEstructuraAfiliados(data.afiliados) : payload;
+      return { ok: true, data: guardado };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
+  try {
+    await db.actualizarPorId('clubes', clubId, { afiliados: payload });
+    return { ok: true, data: payload };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
 }
 
 function obtenerTemporadasEnCargo(club) {
@@ -1701,10 +1805,10 @@ function obtenerTemporadasEnCargo(club) {
 function generarRecomendacionesAfiliados(club, tipo = 'FILIAL') {
   if (!club) return [];
   const repMia = calcularReputacionClub(club);
-  const existentes = new Set(obtenerAfiliadosClub(club).map((a) => String(a.club_id)));
+  const estAct = obtenerAfiliadosEstructuradosClub(club);
   const pool = [];
   for (const c of state.clubes || []) {
-    if (!c || c.id === club.id || existentes.has(String(c.id))) continue;
+    if (!c || c.id === club.id || buscarClubEnAfiliados(estAct, c.id, c.nombre)) continue;
     const repC = calcularReputacionClub(c);
     if (tipo === 'FILIAL' && repC <= repMia - 4) {
       pool.push({
@@ -1729,7 +1833,7 @@ function generarRecomendacionesAfiliados(club, tipo = 'FILIAL') {
   const catClubes = Array.isArray(state.catalogo?.clubes) ? state.catalogo.clubes : [];
   for (const cc of catClubes) {
     const cid = `cat::${cc.codigo || cc.nombre}`;
-    if (existentes.has(cid)) continue;
+    if (buscarClubEnAfiliados(estAct, cid, cc.nombre)) continue;
     const repC = Number(cc.reputacion || cc.ranking || (tipo === 'MECENAS' ? 84 : 58));
     if (tipo === 'FILIAL' && repC <= Math.max(68, repMia - 4)) {
       pool.push({
@@ -1751,8 +1855,7 @@ function generarRecomendacionesAfiliados(club, tipo = 'FILIAL') {
       });
     }
   }
-  // Asegurar al menos un filial extranjero flexible si no hubiera en catálogo aún
-  if (tipo === 'FILIAL' && !pool.some((x) => x.es_extranjero)) {
+  if (tipo === 'FILIAL' && !pool.some((x) => x.es_extranjero) && !buscarClubEnAfiliados(estAct, 'cat::filial_uruguay_flex', 'Montevideo Atlético')) {
     pool.push({
       club_id: 'cat::filial_uruguay_flex',
       club_nombre: 'Montevideo Atlético',
@@ -1762,7 +1865,7 @@ function generarRecomendacionesAfiliados(club, tipo = 'FILIAL') {
       es_extranjero: true,
     });
   }
-  if (tipo === 'MECENAS' && !pool.some((x) => x.es_extranjero)) {
+  if (tipo === 'MECENAS' && !pool.some((x) => x.es_extranjero) && !buscarClubEnAfiliados(estAct, 'cat::mecenas_europa_elite', 'Atlético Ibérico')) {
     pool.push({
       club_id: 'cat::mecenas_europa_elite',
       club_nombre: 'Atlético Ibérico',
@@ -1802,34 +1905,38 @@ function generarRecomendacionesAfiliados(club, tipo = 'FILIAL') {
 
 async function firmarAcuerdoAfiliado(club, cand) {
   if (!state.sala || !club || !cand) return false;
-  const dir = obtenerDirectivaPresidente(club);
-  const actuales = obtenerAfiliadosClub(club);
+  const estActual = obtenerAfiliadosEstructuradosClub(club);
   const tipoFinal = cand.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL';
-  if (String(cand.club_id) === String(club.id)) {
+  if (
+    String(cand.club_id) === String(club.id) ||
+    normalizarNombreClubClave(cand.club_nombre) === normalizarNombreClubClave(club.nombre)
+  ) {
     toast('No puedes firmar un convenio con tu propio club.', 'error');
     return false;
   }
-  if (actuales.some((a) => String(a.club_id) === String(cand.club_id))) {
-    toast('Ya existe un acuerdo vigente con ese club.', 'info');
+  const yaExistente = buscarClubEnAfiliados(estActual, cand.club_id, cand.club_nombre);
+  if (yaExistente) {
+    toast(
+      `Ya tienes un convenio vigente con ${yaExistente.club_nombre} (${yaExistente.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'}).`,
+      'error'
+    );
     return false;
   }
-  const cupos = contarCuposAfiliadosClub(club);
-  if (tipoFinal === 'FILIAL' && cupos.filiales >= MAX_FILIALES_CLUB) {
+  if (tipoFinal === 'FILIAL' && estActual.filiales.length >= MAX_FILIALES_CLUB) {
     toast(`Cupo completo: ya tienes el máximo de ${MAX_FILIALES_CLUB} filiales.`, 'error');
     return false;
   }
-  if (tipoFinal === 'MECENAS' && cupos.mecenas >= MAX_MECENAS_CLUB) {
+  if (tipoFinal === 'MECENAS' && estActual.mecenas.length >= MAX_MECENAS_CLUB) {
     toast(`Cupo completo: ya tienes el máximo de ${MAX_MECENAS_CLUB} mecenas.`, 'error');
     return false;
   }
-  const bloqueoHumano = obtenerConvenioHumanoExistente(cand.club_id, club.id);
+  const bloqueoHumano = obtenerConvenioHumanoExistente(cand.club_id, club.id, cand.club_nombre);
   if (bloqueoHumano) {
     toast(`No disponible: ya tiene convenio vigente con ${bloqueoHumano.club_humano_nombre}.`, 'error');
     return false;
   }
   const repMia = calcularReputacionClub(club);
   const repObj = Number(cand.reputacion || 65);
-  // Evaluar aceptación solo si no es una negociación abierta personalizada
   if (cand._sugeridoManual && !cand._negociadoAbierto) {
     const esValidoFilial = tipoFinal === 'FILIAL' && repObj <= repMia + 2;
     const esValidoMecenas = tipoFinal === 'MECENAS' && repObj >= repMia + 2;
@@ -1862,13 +1969,21 @@ async function firmarAcuerdoAfiliado(club, cand) {
     temporada_inicio: Number(state.sala.temporada_actual || 1),
     ultimo_pago_temp: Number(state.sala.temporada_actual || 1),
   };
-  await db.actualizarPorId('clubes', club.id, {
-    directiva_presidente: {
-      ...dir,
-      afiliados_acuerdos: [...actuales, nuevoAcuerdo],
-      temporadas_en_cargo: obtenerTemporadasEnCargo(club),
-    },
-  });
+  const nuevoAfiliados = {
+    filiales: tipoFinal === 'FILIAL' ? [...estActual.filiales, nuevoAcuerdo] : [...estActual.filiales],
+    mecenas: tipoFinal === 'MECENAS' ? [...estActual.mecenas, nuevoAcuerdo] : [...estActual.mecenas],
+  };
+
+  const res = await persistirAfiliadosClubSupabase(club.id, nuevoAfiliados);
+  if (!res.ok) {
+    toast(`Error al guardar el convenio: ${res.error}`, 'error');
+    return false;
+  }
+
+  club.afiliados = res.data;
+  const clubEnState = (state.clubes || []).find((c) => c.id === club.id);
+  if (clubEnState) clubEnState.afiliados = res.data;
+
   await publicarNoticiaChat(
     state.sala.id,
     club,
@@ -1876,7 +1991,8 @@ async function firmarAcuerdoAfiliado(club, cand) {
     `${club.nombre} firmó un convenio de ${nuevoAcuerdo.tipo === 'MECENAS' ? 'MECENAS (superior)' : 'FILIAL (inferior)'} con ${nuevoAcuerdo.club_nombre} (${nuevoAcuerdo.pais}). Cuota: ${formatoDinero(nuevoAcuerdo.cuota_anual)}/año${nuevoAcuerdo.amistoso_anual_rec > 0 ? ` · Amistoso: ${formatoDinero(nuevoAcuerdo.amistoso_anual_rec)}` : ''}.`,
     'NEGOCIACION'
   );
-  await abrirSala(state.sala.id);
+  if (state.tab === 'club') renderClub();
+  else renderizarTodo();
   toast(`Acuerdo de ${nuevoAcuerdo.tipo} firmado con ${nuevoAcuerdo.club_nombre}.`);
   return true;
 }
@@ -1884,9 +2000,10 @@ async function firmarAcuerdoAfiliado(club, cand) {
 function abrirModalNegociarAfiliado(club, candBase) {
   if (!club || !candBase) return;
   const tipoIni = candBase.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL';
+  const estAct = obtenerAfiliadosEstructuradosClub(club);
   const cupos = contarCuposAfiliadosClub(club);
-  const bloqueo = obtenerConvenioHumanoExistente(candBase.club_id, club.id);
-  const yaExiste = obtenerAfiliadosClub(club).some((a) => String(a.club_id) === String(candBase.club_id));
+  const bloqueo = obtenerConvenioHumanoExistente(candBase.club_id, club.id, candBase.club_nombre);
+  const yaExisteObj = buscarClubEnAfiliados(estAct, candBase.club_id, candBase.club_nombre);
   const esHumanoObj = Boolean(
     candBase.es_humano || (state.clubes || []).some((c) => String(c.id) === String(candBase.club_id) && c.es_humano)
   );
@@ -1914,9 +2031,9 @@ function abrirModalNegociarAfiliado(club, candBase) {
           ? `<div class="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 font-semibold">
               No disponible: ya tiene convenio vigente con ${esc(bloqueo.club_humano_nombre)}.
             </div>`
-          : yaExiste
+          : yaExisteObj
           ? `<div class="p-3 rounded-xl bg-sky-950/40 border border-sky-500/35 text-xs text-sky-200 font-semibold">
-              Ya tienes un convenio vigente con este club.
+              Ya tienes un convenio vigente con ${esc(yaExisteObj.club_nombre)} (${yaExisteObj.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'}).
             </div>`
           : ''
       }
@@ -1958,7 +2075,7 @@ function abrirModalNegociarAfiliado(club, candBase) {
 
       <div class="flex gap-2">
         <button id="btn-cancel-neg-af" type="button" class="flex-1 min-h-[44px] rounded-xl bg-panel text-slate-300 text-xs font-semibold">Cancelar</button>
-        <button id="btn-confirm-neg-af" type="button" ${bloqueo || yaExiste ? 'disabled' : ''} class="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold">
+        <button id="btn-confirm-neg-af" type="button" ${bloqueo || yaExisteObj ? 'disabled' : ''} class="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold">
           Enviar / Firmar acuerdo
         </button>
       </div>
@@ -1984,7 +2101,7 @@ function abrirModalNegociarAfiliado(club, candBase) {
       }
     }
     if (btnConfirm) {
-      btnConfirm.disabled = Boolean(bloqueo || yaExiste || excede);
+      btnConfirm.disabled = Boolean(bloqueo || yaExisteObj || excede);
     }
   };
   validarCupoModal();
@@ -2018,19 +2135,53 @@ function abrirModalNegociarAfiliado(club, candBase) {
   }
 }
 
-async function rescindirAcuerdoAfiliado(club, acuerdoId) {
-  if (!state.sala || !club || !acuerdoId) return;
-  const dir = obtenerDirectivaPresidente(club);
-  const actuales = obtenerAfiliadosClub(club);
-  const target = actuales.find((a) => a.id === acuerdoId);
-  await db.actualizarPorId('clubes', club.id, {
-    directiva_presidente: {
-      ...dir,
-      afiliados_acuerdos: actuales.filter((a) => a.id !== acuerdoId),
-    },
-  });
-  await abrirSala(state.sala.id);
+async function rescindirAcuerdoAfiliado(club, identificador) {
+  if (!state.sala || !club || !identificador) return false;
+  const estAct = obtenerAfiliadosEstructuradosClub(club);
+  const idStr = String(identificador).trim();
+  const idKey = normalizarIdClubClave(idStr);
+  const nomKey = normalizarNombreClubClave(idStr);
+
+  const coincide = (a) => {
+    if (!a) return false;
+    if (String(a.id) === idStr) return true;
+    if (idKey && normalizarIdClubClave(a.club_id) === idKey) return true;
+    if (idKey && a.partner_codigo && normalizarIdClubClave(a.partner_codigo) === idKey) return true;
+    if (idKey && a.partner_club_codigo && normalizarIdClubClave(`cat::${a.partner_club_codigo}`) === idKey) return true;
+    if (nomKey && normalizarNombreClubClave(a.club_nombre || a.partner_nombre) === nomKey) return true;
+    return false;
+  };
+
+  const target = [...estAct.filiales, ...estAct.mecenas].find(coincide) || null;
+  const targetNomKey = target ? normalizarNombreClubClave(target.club_nombre) : nomKey;
+  const targetClubIdKey = target ? normalizarIdClubClave(target.club_id) : idKey;
+
+  const mantener = (a) => {
+    if (coincide(a)) return false;
+    if (targetClubIdKey && normalizarIdClubClave(a.club_id) === targetClubIdKey) return false;
+    if (targetNomKey && normalizarNombreClubClave(a.club_nombre || a.partner_nombre) === targetNomKey) return false;
+    return true;
+  };
+
+  const nuevoAfiliados = {
+    filiales: estAct.filiales.filter(mantener),
+    mecenas: estAct.mecenas.filter(mantener),
+  };
+
+  const res = await persistirAfiliadosClubSupabase(club.id, nuevoAfiliados);
+  if (!res.ok) {
+    toast(`Error al rescindir el convenio: ${res.error}`, 'error');
+    return false;
+  }
+
+  club.afiliados = res.data;
+  const clubEnState = (state.clubes || []).find((c) => c.id === club.id);
+  if (clubEnState) clubEnState.afiliados = res.data;
+
+  if (state.tab === 'club') renderClub();
+  else renderizarTodo();
   toast(target ? `Convenio con ${target.club_nombre} finalizado.` : 'Convenio finalizado.');
+  return true;
 }
 
 async function cederJugadorAAfiliado(jugadorId, acuerdoId) {
@@ -6525,9 +6676,6 @@ function normalizarEstadioConfig(club) {
   };
   if (raw.juveniles && typeof raw.juveniles === 'object') {
     cfg.juveniles = raw.juveniles;
-  }
-  if (raw.filial && typeof raw.filial === 'object') {
-    cfg.filial = { ...raw.filial };
   }
   return cfg;
 }
@@ -12950,81 +13098,117 @@ const FILIAL_PARTNERS_MENORES = CATALOGO_CONVENIOS_FILIALES.filter((p) => p.tipo
 
 function obtenerMetaConvenioFilial(filial) {
   if (!filial) return null;
-  return CATALOGO_CONVENIOS_FILIALES.find((p) => p.codigo === filial.partner_codigo) || null;
+  const cod = filial.partner_codigo || filial.codigo || null;
+  if (cod) {
+    const byCod = CATALOGO_CONVENIOS_FILIALES.find((p) => p.codigo === cod);
+    if (byCod) return byCod;
+  }
+  const nomKey = normalizarNombreClubClave(filial.partner_nombre || filial.club_nombre);
+  if (nomKey) {
+    return CATALOGO_CONVENIOS_FILIALES.find((p) => normalizarNombreClubClave(p.nombre) === nomKey) || null;
+  }
+  return null;
 }
 
-function obtenerCupoCesionesFilial(estCfg) {
-  const f = estCfg?.filial;
-  if (!f) return 0;
-  if (typeof f.cupo_cesiones === 'number') return f.cupo_cesiones;
-  const meta = obtenerMetaConvenioFilial(f);
-  if (meta && typeof meta.cupo_cesiones === 'number') return meta.cupo_cesiones;
-  return f.tipo === 'FILIAL_DE' ? 2 : 0;
+function obtenerAcuerdoCatalogoFilial(club) {
+  if (!club) return null;
+  const lista = obtenerAfiliadosClub(club);
+  const conMeta = lista.find((a) => a.partner_codigo || obtenerMetaConvenioFilial(a));
+  return conMeta || lista[0] || null;
 }
 
-function puedeEnviarSub22Filial(estCfg) {
-  const f = estCfg?.filial;
-  if (!f) return false;
-  if (f.tipo === 'TIENE_FILIAL' || f.permite_enviar_sub22) return true;
-  return Boolean(obtenerMetaConvenioFilial(f)?.permite_enviar_sub22);
+function obtenerCupoCesionesFilial(club) {
+  const acuerdos = obtenerAfiliadosClub(club?.afiliados !== undefined ? club : state.clubes.find((c) => c.id === state.miClubId));
+  let maxCupo = 0;
+  for (const f of acuerdos) {
+    if (typeof f.cupo_cesiones === 'number') maxCupo = Math.max(maxCupo, f.cupo_cesiones);
+    else {
+      const meta = obtenerMetaConvenioFilial(f);
+      if (meta && typeof meta.cupo_cesiones === 'number') maxCupo = Math.max(maxCupo, meta.cupo_cesiones);
+      else if (f.tipo === 'MECENAS' || f.permite_cesiones) maxCupo = Math.max(maxCupo, 1);
+    }
+  }
+  return maxCupo;
+}
+
+function puedeEnviarSub22Filial(club) {
+  const acuerdos = obtenerAfiliadosClub(club?.afiliados !== undefined ? club : state.clubes.find((c) => c.id === state.miClubId));
+  return acuerdos.some((f) => {
+    if (f.tipo === 'FILIAL' || f.permite_enviar_sub22 || f.permite_cesiones) return true;
+    return Boolean(obtenerMetaConvenioFilial(f)?.permite_enviar_sub22);
+  });
 }
 
 function obtenerBonoOjeadoresFilial(club) {
-  const f = normalizarEstadioConfig(club).filial;
-  if (!f) return { activo: false, extraPromesas: 0, bonusPot: 0, descuentoCostoPct: 0, partnerNombre: '' };
-  const meta = obtenerMetaConvenioFilial(f);
-  const tipoAcuerdo = f.tipo_acuerdo || meta?.tipo_acuerdo || 'CANON_ANUAL';
-  const extraPromesas = Number(f.extra_promesas ?? meta?.extra_promesas ?? 0);
-  const bonusPot = Number(f.bonus_potencial ?? meta?.bonus_potencial ?? 0);
-  const descuentoCostoPct = Number(f.descuento_ojeo_pct ?? meta?.descuento_ojeo_pct ?? 0);
+  const acuerdos = obtenerAfiliadosClub(club);
+  let extraPromesas = 0;
+  let bonusPot = 0;
+  let descuentoCostoPct = 0;
+  let partnerNombre = '';
+  for (const f of acuerdos) {
+    const meta = obtenerMetaConvenioFilial(f);
+    const tipoAcuerdo = f.tipo_acuerdo || meta?.tipo_acuerdo || '';
+    const ep = Number(f.extra_promesas ?? meta?.extra_promesas ?? 0);
+    const bp = Number(f.bonus_potencial ?? meta?.bonus_potencial ?? 0);
+    const dc = Number(f.descuento_ojeo_pct ?? meta?.descuento_ojeo_pct ?? 0);
+    if (tipoAcuerdo === 'OJEADORES' || ep > 0 || f.comparte_ojeo) {
+      extraPromesas = Math.max(extraPromesas, ep);
+      bonusPot = Math.max(bonusPot, bp);
+      descuentoCostoPct = Math.max(descuentoCostoPct, dc);
+      if (!partnerNombre) partnerNombre = f.partner_nombre || f.club_nombre || meta?.nombre || 'Afiliado';
+    }
+  }
   return {
-    activo: tipoAcuerdo === 'OJEADORES' || extraPromesas > 0,
+    activo: extraPromesas > 0 || bonusPot > 0 || descuentoCostoPct > 0,
     extraPromesas,
     bonusPot,
     descuentoCostoPct,
-    partnerNombre: f.partner_nombre || meta?.nombre || 'Filial',
+    partnerNombre,
   };
 }
 
 function calcularDescuentoFilialCompra(miClub, { clubOrigen = null, catClub = null } = {}) {
   const sinDesc = { descuentoPct: 0, factor: 1, motivo: '' };
   if (!miClub) return sinDesc;
-  const f = normalizarEstadioConfig(miClub).filial;
-  if (!f) return sinDesc;
-  const meta = obtenerMetaConvenioFilial(f);
-  const tipoAcuerdo = f.tipo_acuerdo || meta?.tipo_acuerdo;
-  if (tipoAcuerdo !== 'PRIORIDAD_COMPRA') return sinDesc;
-
-  const partnerCod = String(f.partner_club_codigo || meta?.partner_club_codigo || '').toUpperCase();
-  const descClub = Number(f.descuento_compra_pct ?? meta?.descuento_compra_pct ?? 18);
-  const descLiga = Number(f.descuento_liga_pct ?? meta?.descuento_liga_pct ?? 10);
-  const alcance = f.alcance_compra || meta?.alcance_compra || '';
-
+  const acuerdos = obtenerAfiliadosClub(miClub);
   const targetCod = String(catClub?.codigo || clubOrigen?.codigo_externo || '').toUpperCase();
-  if (partnerCod && targetCod && targetCod === partnerCod) {
-    return {
-      descuentoPct: descClub,
-      factor: 1 - descClub / 100,
-      motivo: `Prioridad filial con ${f.partner_nombre} (-${descClub}%)`,
-    };
-  }
-
+  const targetNomKey = normalizarNombreClubClave(catClub?.nombre || clubOrigen?.nombre || '');
   const paisesEuropa = new Set(['España', 'Inglaterra', 'Italia', 'Alemania', 'Portugal', 'Francia', 'Países Bajos']);
   const targetPais = catClub?.pais || clubOrigen?.pais || '';
-  let aplicaAlcance = false;
-  if (alcance === 'BRASIL' && targetPais === 'Brasil') aplicaAlcance = true;
-  else if (alcance === 'EUROPA' && paisesEuropa.has(targetPais)) aplicaAlcance = true;
-  else if (alcance === 'ARGENTINA' && clubOrigen && targetPais === 'Argentina' && !clubOrigen.es_humano) aplicaAlcance = true;
-  else if (alcance === 'LIGA_PROFESIONAL' && clubOrigen && !clubOrigen.es_humano) {
-    if (esClubPrimeraDivision(clubOrigen)) aplicaAlcance = true;
-  }
 
-  if (aplicaAlcance && descLiga > 0) {
-    return {
-      descuentoPct: descLiga,
-      factor: 1 - descLiga / 100,
-      motivo: `Red de prioridad ${f.partner_nombre} (-${descLiga}%)`,
-    };
+  for (const f of acuerdos) {
+    const meta = obtenerMetaConvenioFilial(f);
+    const tipoAcuerdo = f.tipo_acuerdo || meta?.tipo_acuerdo;
+    if (tipoAcuerdo !== 'PRIORIDAD_COMPRA' && !f.primera_opcion_compra) continue;
+
+    const partnerCod = String(f.partner_club_codigo || meta?.partner_club_codigo || '').toUpperCase();
+    const descClub = Number(f.descuento_compra_pct ?? meta?.descuento_compra_pct ?? 18);
+    const descLiga = Number(f.descuento_liga_pct ?? meta?.descuento_liga_pct ?? 10);
+    const alcance = f.alcance_compra || meta?.alcance_compra || '';
+    const nombreSocio = f.partner_nombre || f.club_nombre || 'Afiliado';
+
+    if ((partnerCod && targetCod && targetCod === partnerCod) || (targetNomKey && normalizarNombreClubClave(nombreSocio) === targetNomKey)) {
+      return {
+        descuentoPct: descClub,
+        factor: 1 - descClub / 100,
+        motivo: `Prioridad filial con ${nombreSocio} (-${descClub}%)`,
+      };
+    }
+
+    if (tipoAcuerdo === 'PRIORIDAD_COMPRA' && descLiga > 0) {
+      let aplicaAlcance = false;
+      if (alcance === 'BRASIL' && targetPais === 'Brasil') aplicaAlcance = true;
+      else if (alcance === 'EUROPA' && paisesEuropa.has(targetPais)) aplicaAlcance = true;
+      else if (alcance === 'ARGENTINA' && clubOrigen && targetPais === 'Argentina' && !clubOrigen.es_humano) aplicaAlcance = true;
+      else if (alcance === 'LIGA_PROFESIONAL' && clubOrigen && !clubOrigen.es_humano && esClubPrimeraDivision(clubOrigen)) aplicaAlcance = true;
+      if (aplicaAlcance) {
+        return {
+          descuentoPct: descLiga,
+          factor: 1 - descLiga / 100,
+          motivo: `Red de prioridad ${nombreSocio} (-${descLiga}%)`,
+        };
+      }
+    }
   }
   return sinDesc;
 }
@@ -13036,33 +13220,73 @@ function esJugadorCedidoAFilial(jugId, club) {
 
 function esJugadorPrestamoRecibido(jug, club) {
   if (!club || !jug?.id) return false;
-  const est = normalizarEstadioConfig(club);
-  const ids = Array.isArray(est.filial?.prestamos_recibidos_ids) ? est.filial.prestamos_recibidos_ids : [];
-  return ids.includes(jug.id);
+  const acuerdos = obtenerAfiliadosClub(club);
+  return acuerdos.some((a) => Array.isArray(a.prestamos_recibidos_ids) && a.prestamos_recibidos_ids.includes(jug.id));
 }
 
 async function negociarConvenioFilial(tipoOrCodigo, partnerCodigoArg) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
-  if (!club || !state.sala) return;
-  const estCfg = normalizarEstadioConfig(club);
-  if (estCfg.filial) {
-    toast('Tu club ya posee un convenio filial activo. Rescíndelo primero si quieres cambiar.', 'error');
-    return;
-  }
+  if (!club || !state.sala) return false;
 
   const codigo = partnerCodigoArg || tipoOrCodigo;
   const p = CATALOGO_CONVENIOS_FILIALES.find((x) => x.codigo === codigo);
-  if (!p) return;
+  if (!p) return false;
+
+  const tipoFinal = p.tipo === 'FILIAL_DE' ? 'MECENAS' : p.permite_enviar_sub22 ? 'FILIAL' : p.categoria === 'LOCAL' ? 'FILIAL' : 'MECENAS';
+  const clubIdCanon = p.partner_club_codigo ? `cat::${p.partner_club_codigo}` : `fil::${p.codigo}`;
+  const estActual = obtenerAfiliadosEstructuradosClub(club);
+
+  if (normalizarNombreClubClave(p.nombre) === normalizarNombreClubClave(club.nombre)) {
+    toast('No puedes firmar un convenio con tu propio club.', 'error');
+    return false;
+  }
+
+  const yaExistente = buscarClubEnAfiliados(estActual, clubIdCanon, p.nombre);
+  if (yaExistente) {
+    toast(
+      `Ya tienes un convenio vigente con ${yaExistente.club_nombre} (${yaExistente.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'}).`,
+      'error'
+    );
+    return false;
+  }
+
+  if (tipoFinal === 'FILIAL' && estActual.filiales.length >= MAX_FILIALES_CLUB) {
+    toast(`Cupo completo: ya tienes el máximo de ${MAX_FILIALES_CLUB} filiales.`, 'error');
+    return false;
+  }
+  if (tipoFinal === 'MECENAS' && estActual.mecenas.length >= MAX_MECENAS_CLUB) {
+    toast(`Cupo completo: ya tienes el máximo de ${MAX_MECENAS_CLUB} mecenas.`, 'error');
+    return false;
+  }
+
+  const bloqueoHumano = obtenerConvenioHumanoExistente(clubIdCanon, club.id, p.nombre);
+  if (bloqueoHumano) {
+    toast(`No disponible: ya tiene convenio vigente con ${bloqueoHumano.club_humano_nombre}.`, 'error');
+    return false;
+  }
 
   const esIngreso = Number(p.canon || 0) > 0 && p.tipo === 'FILIAL_DE';
   const costo = Number(p.costoAnual || 0);
   if (!esIngreso && costo > 0 && (club.presupuesto || 0) < costo) {
     toast(`Necesitas ${formatoDinero(costo)} para firmar este convenio con ${p.nombre}.`, 'error');
-    return;
+    return false;
   }
 
-  const filialObj = {
-    tipo: p.tipo,
+  const nuevoAcuerdo = {
+    id: uuid(),
+    tipo: tipoFinal,
+    club_id: clubIdCanon,
+    club_nombre: p.nombre,
+    pais: p.pais,
+    liga: p.nivel,
+    reputacion: tipoFinal === 'MECENAS' ? 84 : 58,
+    es_extranjero: (p.pais || 'Argentina') !== (club.pais || 'Argentina'),
+    cuota_anual: esIngreso ? p.canon : costo,
+    amistoso_anual_rec: 0,
+    permite_cesiones: Boolean((p.cupo_cesiones || 0) > 0 || p.permite_enviar_sub22 || p.tipo === 'TIENE_FILIAL'),
+    primera_opcion_compra: p.tipo_acuerdo === 'PRIORIDAD_COMPRA' || tipoFinal === 'FILIAL',
+    comparte_ojeo: p.tipo_acuerdo === 'OJEADORES' || tipoFinal === 'MECENAS',
+    mejora_entrenamiento: tipoFinal === 'MECENAS',
     categoria: p.categoria,
     tipo_acuerdo: p.tipo_acuerdo,
     partner_codigo: p.codigo,
@@ -13082,57 +13306,78 @@ async function negociarConvenioFilial(tipoOrCodigo, partnerCodigoArg) {
     descuento_liga_pct: p.descuento_liga_pct || 0,
     alcance_compra: p.alcance_compra || '',
     beneficio_texto: p.beneficio_texto,
-    temporada_inicio: state.sala.temporada_actual,
-    ultimo_pago_temp: state.sala.temporada_actual,
+    temporada_inicio: Number(state.sala.temporada_actual || 1),
+    ultimo_pago_temp: Number(state.sala.temporada_actual || 1),
     prestamos_recibidos_ids: [],
   };
 
+  const nuevoAfiliados = {
+    filiales: tipoFinal === 'FILIAL' ? [...estActual.filiales, nuevoAcuerdo] : [...estActual.filiales],
+    mecenas: tipoFinal === 'MECENAS' ? [...estActual.mecenas, nuevoAcuerdo] : [...estActual.mecenas],
+  };
+
+  const res = await persistirAfiliadosClubSupabase(club.id, nuevoAfiliados);
+  if (!res.ok) {
+    toast(`Error al guardar el convenio: ${res.error}`, 'error');
+    return false;
+  }
+
+  club.afiliados = res.data;
   const deltaCaja = esIngreso ? p.canon : -costo;
   const metaAc = FILIAL_ACUERDOS_META[p.tipo_acuerdo] || FILIAL_ACUERDOS_META.CANON_ANUAL;
   const concepto = `${metaAc.corto} con ${p.nombre}`;
 
-  estCfg.filial = filialObj;
-  await db.actualizarPorId('clubes', club.id, {
-    presupuesto: (club.presupuesto || 0) + deltaCaja,
-    estadio_config: estCfg,
-  });
   if (deltaCaja !== 0) {
+    const nuevoPresupuesto = (club.presupuesto || 0) + deltaCaja;
+    await db.actualizarPorId('clubes', club.id, { presupuesto: nuevoPresupuesto }).catch(() => null);
+    club.presupuesto = nuevoPresupuesto;
     await registrarMovimientoFinanciero(club.id, 'FILIAL_CONVENIO', deltaCaja, concepto);
   }
   await persistirHitoClub(club.id, 'LOGRO', {
     codigo: 'CONVENIO_FILIAL',
-    detalle: filialObj.partner_nombre,
+    detalle: nuevoAcuerdo.club_nombre,
     temporada: state.sala.temporada_actual,
   });
   await publicarNoticiaChat(
     state.sala.id,
     club,
-    'Boletín Institucional',
-    `🤝 CONVENIO FILIAL (${metaAc.etiqueta}): ${club.nombre} firmó acuerdo con ${filialObj.partner_nombre} (${p.pais} · ${p.beneficio_texto}).`,
+    'Convenio Institucional',
+    `${club.nombre} firmó un convenio de ${tipoFinal === 'MECENAS' ? 'MECENAS (superior)' : 'FILIAL (inferior)'} con ${nuevoAcuerdo.club_nombre} (${p.pais} · ${p.beneficio_texto}).`,
     'NEGOCIACION'
   );
-  await abrirSala(state.sala.id);
-  toast(`Convenio firmado con ${filialObj.partner_nombre}`);
+  if (state.tab === 'club') renderClub();
+  else renderizarTodo();
+  toast(`Convenio firmado con ${nuevoAcuerdo.club_nombre}`);
+  return true;
 }
 
-async function pedirCesionGratuitaFilial() {
+async function pedirCesionGratuitaFilial(acuerdoId = null) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
-  if (!club || !state.sala) return;
-  const estCfg = normalizarEstadioConfig(club);
-  const cupoMax = obtenerCupoCesionesFilial(estCfg);
-  if (!estCfg.filial || cupoMax <= 0) return;
+  if (!club || !state.sala) return false;
+  const estAct = obtenerAfiliadosEstructuradosClub(club);
+  const todos = [...estAct.filiales, ...estAct.mecenas];
+  const fAct =
+    (acuerdoId ? todos.find((a) => a.id === acuerdoId) : null) ||
+    todos.find((a) => Number(a.cupo_cesiones ?? obtenerMetaConvenioFilial(a)?.cupo_cesiones ?? 0) > 0) ||
+    null;
+  if (!fAct) {
+    toast('No tienes un convenio con cupo de cesiones gratuitas.', 'error');
+    return false;
+  }
+  const meta = obtenerMetaConvenioFilial(fAct);
+  const cupoMax = Number(fAct.cupo_cesiones ?? meta?.cupo_cesiones ?? 0);
+  if (cupoMax <= 0) return false;
 
-  const actuales = Array.isArray(estCfg.filial.prestamos_recibidos_ids)
-    ? estCfg.filial.prestamos_recibidos_ids.filter((id) => state.jugadores.some((j) => j.id === id && j.club_id === club.id && !j.retirado))
+  const actuales = Array.isArray(fAct.prestamos_recibidos_ids)
+    ? fAct.prestamos_recibidos_ids.filter((id) => state.jugadores.some((j) => j.id === id && j.club_id === club.id && !j.retirado))
     : [];
   if (actuales.length >= cupoMax) {
-    toast(`Ya tienes el máximo de ${cupoMax} juveniles cedidos gratis esta temporada.`, 'error');
-    return;
+    toast(`Ya tienes el máximo de ${cupoMax} juveniles cedidos gratis desde ${fAct.club_nombre}.`, 'error');
+    return false;
   }
 
-  const meta = obtenerMetaConvenioFilial(estCfg.filial);
-  const paisPartner = estCfg.filial.partner_pais || 'Argentina';
-  const bonusMed = Number(estCfg.filial.media_cesion_bonus ?? meta?.media_cesion_bonus ?? 0);
+  const paisPartner = fAct.partner_pais || fAct.pais || 'Argentina';
+  const bonusMed = Number(fAct.media_cesion_bonus ?? meta?.media_cesion_bonus ?? 0);
   const posiciones = ['DEF', 'MED', 'DEL', 'MED', 'POR'];
   const pos = posiciones[Math.floor(Math.random() * posiciones.length)];
   const edad = 18 + Math.floor(Math.random() * 3);
@@ -13189,20 +13434,34 @@ async function pedirCesionGratuitaFilial() {
     clausula_rescision: 99000000,
   };
 
-  estCfg.filial.prestamos_recibidos_ids = [...actuales, nuevoId];
+  const mapItem = (a) =>
+    a.id === fAct.id ? { ...a, prestamos_recibidos_ids: [...actuales, nuevoId] } : a;
+  const nuevoAfiliados = {
+    filiales: estAct.filiales.map(mapItem),
+    mecenas: estAct.mecenas.map(mapItem),
+  };
+
+  const resAf = await persistirAfiliadosClubSupabase(club.id, nuevoAfiliados);
+  if (!resAf.ok) {
+    toast(`Error al actualizar cupo de cesiones: ${resAf.error}`, 'error');
+    return false;
+  }
+
   await db.insertar('jugadores', cedido);
-  await db.actualizarPorId('clubes', club.id, { estadio_config: estCfg });
-  await abrirSala(state.sala.id);
-  toast(`${cedido.nombre} (${pos} · ${media} MED) llegó cedido gratis desde ${estCfg.filial.partner_nombre}.`);
+  club.afiliados = resAf.data;
+  state.jugadores.push(cedido);
+  if (state.tab === 'club') renderClub();
+  else renderizarTodo();
+  toast(`${cedido.nombre} (${pos} · ${media} MED) llegó cedido gratis desde ${fAct.club_nombre}.`);
+  return true;
 }
 
 async function enviarJugadorAFilial(jugadorId) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
   const jug = state.jugadores.find((j) => j.id === jugadorId && j.club_id === club?.id && !j.retirado);
   if (!club || !jug) return;
-  const estCfg = normalizarEstadioConfig(club);
-  if (!puedeEnviarSub22Filial(estCfg)) {
-    toast('Tu convenio filial actual no incluye envío de juveniles Sub-22.', 'error');
+  if (!puedeEnviarSub22Filial(club)) {
+    toast('Tu club no tiene un convenio filial que permita enviar juveniles Sub-22.', 'error');
     return;
   }
   if (jug.edad > 22) {
@@ -13227,8 +13486,9 @@ async function enviarJugadorAFilial(jugadorId) {
     db.actualizarPorId('jugadores', jug.id, { titular: false }),
     db.actualizarPorId('clubes', club.id, { directiva_presidente: nuevaDir }),
   ]);
+  const filialRef = obtenerAfiliadosClub(club).find((a) => a.tipo === 'FILIAL' || a.permite_enviar_sub22);
   await abrirSala(state.sala.id);
-  toast(`${jug.nombre} enviado a ${estCfg.filial.partner_nombre} para sumar minutos.`);
+  toast(`${jug.nombre} enviado a ${filialRef?.club_nombre || 'tu club filial'} para sumar minutos.`);
 }
 
 async function rescatarJugadorDeFilial(jugadorId) {
@@ -13241,16 +13501,20 @@ async function rescatarJugadorDeFilial(jugadorId) {
   toast('Juvenil reincorporado al primer equipo.');
 }
 
-async function rescindirConvenioFilial() {
+async function rescindirConvenioFilial(identificador = null) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
-  if (!club) return;
-  const estCfg = normalizarEstadioConfig(club);
-  const dir = obtenerDirectivaPresidente(club);
-  delete estCfg.filial;
-  const nuevaDir = { ...dir, cedidos_a_filial: [] };
-  await db.actualizarPorId('clubes', club.id, { estadio_config: estCfg, directiva_presidente: nuevaDir });
-  await abrirSala(state.sala.id);
-  toast('Convenio de club filial finalizado.');
+  if (!club || !state.sala) return false;
+  const estAct = obtenerAfiliadosEstructuradosClub(club);
+  const target =
+    identificador ||
+    estAct.filiales[0]?.id ||
+    estAct.mecenas[0]?.id ||
+    null;
+  if (!target) {
+    toast('No hay convenio activo para rescindir.', 'info');
+    return false;
+  }
+  return rescindirAcuerdoAfiliado(club, target);
 }
 
 const PARES_CLASICOS_AR = [
@@ -20380,8 +20644,10 @@ async function avanzarTemporada(confirmadoContratos = false) {
   for (const club of state.clubes) {
     const est = normalizarEstadioConfig(club);
     const dir = obtenerDirectivaPresidente(club);
-    if (Array.isArray(est.filial?.prestamos_recibidos_ids)) {
-      est.filial.prestamos_recibidos_ids.forEach((id) => prestamosRetornanSet.add(id));
+    for (const af of obtenerAfiliadosClub(club)) {
+      if (Array.isArray(af?.prestamos_recibidos_ids)) {
+        af.prestamos_recibidos_ids.forEach((id) => prestamosRetornanSet.add(id));
+      }
     }
     dir.cedidos_a_filial.forEach((id) => cedidosFilialSet.add(id));
     if (dir.crisis_financiera) {
@@ -21047,56 +21313,46 @@ async function avanzarTemporada(confirmadoContratos = false) {
       }
     }
 
-    // Convenio de club filial anual (canon recibido o mantenimiento, y retorno de cesiones)
-    const estCfg = entry.estadio_config;
-    if (estCfg.filial) {
-      const fAct = estCfg.filial;
-      const esIngresoAnual = fAct.es_ingreso_anual ?? fAct.tipo === 'FILIAL_DE';
-      const montoAnual = Number(fAct.canon_anual || (esIngresoAnual ? 1400000 : 350000));
-      fAct.ultimo_pago_temp = nuevaTemporada;
-      if (Array.isArray(fAct.prestamos_recibidos_ids)) {
-        fAct.prestamos_recibidos_ids = [];
-      }
-      if (esIngresoAnual && montoAnual > 0) {
-        entry.presupuesto += montoAnual;
-        if (club.es_humano) {
-          movimientosCierre.push(
-            crearMovimiento(state.sala.id, club.id, temporadaCerrada, 'FILIAL_CANON', `Canon anual de ${fAct.partner_nombre}`, montoAnual)
-          );
-        }
-        if (club.id === state.miClubId) {
-          filialResumenMiClub = { tipo: fAct.tipo, partner: fAct.partner_nombre, monto: montoAnual };
-        }
-      } else if (montoAnual > 0) {
-        entry.presupuesto -= montoAnual;
-        if (club.es_humano) {
-          movimientosCierre.push(
-            crearMovimiento(state.sala.id, club.id, temporadaCerrada, 'FILIAL_COSTO', `Convenio filial ${fAct.partner_nombre}`, -montoAnual)
-          );
-        }
-        if (club.id === state.miClubId) {
-          filialResumenMiClub = {
-            tipo: fAct.tipo,
-            partner: fAct.partner_nombre,
-            monto: -montoAnual,
-            desarrollados: entry.directiva_presidente.cedidos_a_filial.length,
-          };
-        }
-      }
-    }
-
-    // Acuerdos de Filiales (abajo) y Mecenas (arriba) + incremento de temporadas en el cargo
+    // Acuerdos de Filiales (abajo) y Mecenas (arriba) desde clubes.afiliados + incremento de temporadas en el cargo
     const dir = entry.directiva_presidente;
     if (club.es_humano) {
       dir.temporadas_en_cargo = Math.max(1, Number(dir.temporadas_en_cargo || temporadaCerrada)) + 1;
-      const acuerdosAfil = Array.isArray(dir.afiliados_acuerdos) ? dir.afiliados_acuerdos : [];
-      for (const ac of acuerdosAfil) {
-        if (!ac || !ac.club_nombre) continue;
-        ac.ultimo_pago_temp = nuevaTemporada;
-        if (ac.tipo === 'FILIAL') {
-          const cuota = Math.max(0, Number(ac.cuota_anual || 0));
-          if (cuota > 0) {
-            entry.presupuesto -= cuota;
+    }
+    const estAf = obtenerAfiliadosEstructuradosClub(club);
+    const todosAf = [...estAf.filiales, ...estAf.mecenas];
+    if (todosAf.length > 0) {
+      const mapAfCierre = (ac) => {
+        if (!ac || !ac.club_nombre) return ac;
+        const actualizado = { ...ac, ultimo_pago_temp: nuevaTemporada };
+        if (Array.isArray(actualizado.prestamos_recibidos_ids)) {
+          actualizado.prestamos_recibidos_ids = [];
+        }
+        const esIngreso = ac.tipo === 'MECENAS' || Boolean(ac.es_ingreso_anual);
+        const montoCuota = Math.max(0, Number(ac.cuota_anual ?? ac.canon_anual ?? 0));
+        const montoAmistoso = ac.tipo === 'MECENAS' ? Math.max(0, Number(ac.amistoso_anual_rec || 0)) : 0;
+        if (esIngreso) {
+          const totalIngreso = montoCuota + montoAmistoso;
+          if (totalIngreso > 0) {
+            entry.presupuesto += totalIngreso;
+            if (club.es_humano) {
+              movimientosCierre.push(
+                crearMovimiento(
+                  state.sala.id,
+                  club.id,
+                  temporadaCerrada,
+                  'MECENAS_INGRESO',
+                  `Canon + amistoso anual Mecenas: ${ac.club_nombre}`,
+                  totalIngreso
+                )
+              );
+            }
+            if (club.id === state.miClubId && !filialResumenMiClub) {
+              filialResumenMiClub = { tipo: 'MECENAS', partner: ac.club_nombre, monto: totalIngreso };
+            }
+          }
+        } else if (montoCuota > 0) {
+          entry.presupuesto -= montoCuota;
+          if (club.es_humano) {
             movimientosCierre.push(
               crearMovimiento(
                 state.sala.id,
@@ -21104,29 +21360,26 @@ async function avanzarTemporada(confirmadoContratos = false) {
                 temporadaCerrada,
                 'FILIAL_COSTO',
                 `Cuota anual Filial: ${ac.club_nombre}`,
-                -cuota
+                -montoCuota
               )
             );
           }
-        } else if (ac.tipo === 'MECENAS') {
-          const ingresoMecenas = Math.max(0, Number(ac.cuota_anual || 0));
-          const ingresoAmistoso = Math.max(0, Number(ac.amistoso_anual_rec || 0));
-          const totalMecenas = ingresoMecenas + ingresoAmistoso;
-          if (totalMecenas > 0) {
-            entry.presupuesto += totalMecenas;
-            movimientosCierre.push(
-              crearMovimiento(
-                state.sala.id,
-                club.id,
-                temporadaCerrada,
-                'MECENAS_INGRESO',
-                `Canon + amistoso anual Mecenas: ${ac.club_nombre}`,
-                totalMecenas
-              )
-            );
+          if (club.id === state.miClubId && !filialResumenMiClub) {
+            filialResumenMiClub = {
+              tipo: 'FILIAL',
+              partner: ac.club_nombre,
+              monto: -montoCuota,
+              desarrollados: entry.directiva_presidente.cedidos_a_filial.length,
+            };
           }
         }
-      }
+        return actualizado;
+      };
+      const nuevoAfCierre = {
+        filiales: estAf.filiales.map(mapAfCierre),
+        mecenas: estAf.mecenas.map(mapAfCierre),
+      };
+      entry.afiliados = nuevoAfCierre;
     }
 
     // Incentivos por objetivos fijados por el Presidente (Ascenso, Copas/Playoffs, Título, Clásicos)
@@ -25025,7 +25278,7 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
   const esRivalConClub = !esMio && !esLibre && Boolean(clubDueno);
   const esPrestamoRecibido = esMio && esJugadorPrestamoRecibido(j, miClub);
   const esCedidoFilial = esMio && esJugadorCedidoAFilial(j.id, miClub);
-  const tieneFilialPropio = esMio && puedeEnviarSub22Filial(normalizarEstadioConfig(miClub));
+  const tieneFilialPropio = esMio && puedeEnviarSub22Filial(miClub);
 
   const fArrow = indicadorFlechaEstado(j.forma, 'forma');
   const aArrow = indicadorFlechaEstado(j.animo, 'animo');
@@ -34723,7 +34976,8 @@ function renderClub() {
     const host = document.getElementById('club-tab-host');
     const conf = calcularConfianzaDirectivaClub(club);
     const dTab = ['directiva', 'aficion', 'afiliados'].includes(state.clubDirectivaSubtab) ? state.clubDirectivaSubtab : 'directiva';
-    const acuerdosAct = obtenerAfiliadosClub(club);
+    const estAfClub = obtenerAfiliadosEstructuradosClub(club);
+    const acuerdosAct = [...estAfClub.filiales, ...estAfClub.mecenas];
     const tempCargo = obtenerTemporadasEnCargo(club);
     const desbloqueoManual = tempCargo >= 2;
     const tipoSol = state.solicitudAfiliadoTipo === 'MECENAS' ? 'MECENAS' : 'FILIAL';
@@ -34839,10 +35093,11 @@ function renderClub() {
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       ${recsAfil
                         .map((cand, idx) => {
-                          const bloqueo = obtenerConvenioHumanoExistente(cand.club_id, club.id);
-                          const disabledRec = Boolean(bloqueo || cupoLlenoSol);
+                          const yaFirmado = buscarClubEnAfiliados(estAfClub, cand.club_id, cand.club_nombre);
+                          const bloqueo = obtenerConvenioHumanoExistente(cand.club_id, club.id, cand.club_nombre);
+                          const disabledRec = Boolean(yaFirmado || bloqueo || cupoLlenoSol);
                           return `
-                          <div class="p-3 rounded-xl bg-canvas/85 border ${bloqueo ? 'border-rose-500/35' : 'border-white/10'} space-y-2 text-xs">
+                          <div class="p-3 rounded-xl bg-canvas/85 border ${bloqueo || yaFirmado ? 'border-rose-500/35' : 'border-white/10'} space-y-2 text-xs">
                             <div class="flex items-start justify-between gap-2">
                               <div class="min-w-0">
                                 <p class="font-bold text-white truncate">${esc(cand.club_nombre)}</p>
@@ -34858,7 +35113,9 @@ function renderClub() {
                               }
                             </p>
                             ${
-                              bloqueo
+                              yaFirmado
+                                ? `<p class="text-[10px] text-sky-300 font-semibold">Ya tienes convenio vigente (${yaFirmado.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'})</p>`
+                                : bloqueo
                                 ? `<p class="text-[10px] text-rose-300 font-semibold">No disponible: ya tiene convenio vigente con ${esc(bloqueo.club_humano_nombre)}</p>`
                                 : cupoLlenoSol
                                 ? `<p class="text-[10px] text-amber-300 font-semibold">Cupo completo (${tipoSol === 'FILIAL' ? `${cuposAf.filiales}/${MAX_FILIALES_CLUB}` : `${cuposAf.mecenas}/${MAX_MECENAS_CLUB}`})</p>`
@@ -34869,7 +35126,7 @@ function renderClub() {
                                 Negociar
                               </button>
                               <button type="button" data-firmar-idx="${idx}" ${disabledRec ? 'disabled' : ''} class="btn-firmar-af-rec min-h-[38px] rounded-lg ${cand.tipo === 'MECENAS' ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} disabled:opacity-40 text-xs font-bold">
-                                Firmar
+                                ${yaFirmado ? 'Ya firmado' : 'Firmar'}
                               </button>
                             </div>
                           </div>`;
@@ -34886,10 +35143,15 @@ function renderClub() {
                         <select id="sel-afiliado-manual" class="flex-1 min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
                           ${catalogoSugerencias
                             .map((s) => {
-                              const bloq = obtenerConvenioHumanoExistente(s.club_id, club.id);
+                              const yaF = buscarClubEnAfiliados(estAfClub, s.club_id, s.club_nombre);
+                              const bloq = obtenerConvenioHumanoExistente(s.club_id, club.id, s.club_nombre);
                               const tagHum = s.es_humano ? ' · Humano' : '';
-                              const tagBloq = bloq ? ` [No disponible: convenio con ${bloq.club_humano_nombre}]` : '';
-                              return `<option value="${esc(s.key)}" ${bloq ? 'disabled' : ''}>${esc(s.club_nombre)} (${esc(s.pais)} · Rep ${s.reputacion}${tagHum})${esc(tagBloq)}</option>`;
+                              const tagBloq = yaF
+                                ? ` [Ya firmado: ${yaF.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'}]`
+                                : bloq
+                                ? ` [No disponible: convenio con ${bloq.club_humano_nombre}]`
+                                : '';
+                              return `<option value="${esc(s.key)}" ${yaF || bloq ? 'disabled' : ''}>${esc(s.club_nombre)} (${esc(s.pais)} · Rep ${s.reputacion}${tagHum})${esc(tagBloq)}</option>`;
                             })
                             .join('')}
                         </select>
@@ -34970,7 +35232,8 @@ function renderClub() {
       host.querySelectorAll('.btn-rescindir-af').forEach((b) => {
         b.onclick = async () => {
           b.disabled = true;
-          await rescindirAcuerdoAfiliado(club, b.dataset.rescindirAf);
+          const ok = await rescindirAcuerdoAfiliado(club, b.dataset.rescindirAf);
+          if (!ok) b.disabled = false;
         };
       });
       const selAfMan = document.getElementById('sel-afiliado-manual');
@@ -34979,16 +35242,20 @@ function renderClub() {
       const actualizarEstadoSelectorManual = () => {
         if (!selAfMan || !btnSugMan) return;
         const obj = catalogoSugerencias.find((x) => x.key === selAfMan.value);
-        const bloq = obj ? obtenerConvenioHumanoExistente(obj.club_id, club.id) : null;
+        const yaF = obj ? buscarClubEnAfiliados(estAfClub, obj.club_id, obj.club_nombre) : null;
+        const bloq = obj ? obtenerConvenioHumanoExistente(obj.club_id, club.id, obj.club_nombre) : null;
         if (avisoAfMan) {
-          if (bloq) {
+          if (yaF) {
+            avisoAfMan.classList.remove('hidden');
+            avisoAfMan.textContent = `Ya tienes un convenio vigente con ${yaF.club_nombre} (${yaF.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'}).`;
+          } else if (bloq) {
             avisoAfMan.classList.remove('hidden');
             avisoAfMan.textContent = `No disponible: ya tiene convenio vigente con ${bloq.club_humano_nombre}.`;
           } else {
             avisoAfMan.classList.add('hidden');
           }
         }
-        btnSugMan.disabled = Boolean(!obj || bloq || cupoLlenoSol);
+        btnSugMan.disabled = Boolean(!obj || yaF || bloq || cupoLlenoSol);
       };
       if (selAfMan) selAfMan.onchange = actualizarEstadoSelectorManual;
       actualizarEstadoSelectorManual();
@@ -35041,11 +35308,14 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
 
   const dirClub = obtenerDirectivaPresidente(club);
   const incentivos = obtenerIncentivosClub(club);
-  const filialAct = estCfg.filial || null;
+  const estAfFin = obtenerAfiliadosEstructuradosClub(club);
+  const todosAfFin = [...estAfFin.filiales, ...estAfFin.mecenas];
+  const filialAct = obtenerAcuerdoCatalogoFilial(club);
   const cedidosFilial = dirClub.cedidos_a_filial
     .map((id) => state.jugadores.find((j) => j.id === id))
     .filter(Boolean);
-  const prestamosRecibidos = (filialAct?.prestamos_recibidos_ids || [])
+  const prestamosRecibidos = todosAfFin
+    .flatMap((af) => (Array.isArray(af?.prestamos_recibidos_ids) ? af.prestamos_recibidos_ids : []))
     .map((id) => state.jugadores.find((j) => j.id === id && j.club_id === club.id && !j.retirado))
     .filter(Boolean);
 
@@ -35201,78 +35471,82 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
         }
       </section>
 
-      <!-- Convenios de Clubes Filiales -->
+      <!-- Convenios de Clubes Filiales y Mecenas -->
       <section class="p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
             <h2 class="font-display text-2xl font-bold text-white">Convenios de Clubes Filiales</h2>
             <p class="text-xs text-slate-400">
-              Elige convenios con clubes locales, de Primera División o del exterior: cesión gratuita de juveniles, intercambio de ojeadores, prioridad de compra con rebaja o canon fijo anual.
+              Fuente única sincronizada con Club → Afiliados. Filiales: ${estAfFin.filiales.length}/${MAX_FILIALES_CLUB} · Mecenas: ${estAfFin.mecenas.length}/${MAX_MECENAS_CLUB}.
             </p>
           </div>
           ${
-            filialAct
-              ? `<button id="btn-rescindir-filial" class="min-h-[40px] px-3.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-rose-200 text-xs font-semibold">
+            todosAfFin.length > 0
+              ? `<button id="btn-rescindir-filial" data-rescindir-id="${esc(filialAct?.id || todosAfFin[0].id)}" class="min-h-[40px] px-3.5 rounded-xl bg-rose-950/50 hover:bg-rose-900/60 border border-rose-500/35 text-rose-200 text-xs font-semibold">
                   Finalizar Convenio
                 </button>`
               : ''
           }
         </div>
 
+        ${
+          todosAfFin.length > 0
+            ? `<div class="space-y-2.5">
+                ${todosAfFin
+                  .map((afItem) => {
+                    const metaF = obtenerMetaConvenioFilial(afItem);
+                    const tipoAc = afItem.tipo_acuerdo || metaF?.tipo_acuerdo || 'CANON_ANUAL';
+                    const acMeta = FILIAL_ACUERDOS_META[tipoAc] || FILIAL_ACUERDOS_META.CANON_ANUAL;
+                    const cupoCesItem = Number(afItem.cupo_cesiones ?? metaF?.cupo_cesiones ?? 0);
+                    const recItem = (Array.isArray(afItem.prestamos_recibidos_ids) ? afItem.prestamos_recibidos_ids : [])
+                      .filter((id) => state.jugadores.some((j) => j.id === id && j.club_id === club.id && !j.retirado));
+                    const puedeEnvItem = Boolean(afItem.tipo === 'FILIAL' || afItem.permite_enviar_sub22 || metaF?.permite_enviar_sub22);
+                    const esIngresoAn = afItem.tipo === 'MECENAS' || Boolean(afItem.es_ingreso_anual);
+                    const montoAn = Number(afItem.cuota_anual ?? afItem.canon_anual ?? 0);
+                    const nombreSocio = afItem.partner_nombre || afItem.club_nombre || 'Club';
+                    const paisSocio = afItem.partner_pais || afItem.pais || 'Argentina';
+                    return `<div class="p-4 rounded-2xl bg-panel/70 border ${afItem.tipo === 'MECENAS' ? 'border-emerald-500/35' : 'border-amber-500/35'} space-y-2">
+                        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div class="min-w-0">
+                            <p class="text-xs font-semibold ${acMeta.color}">${afItem.tipo === 'MECENAS' ? 'Mecenas (arriba)' : 'Filial (abajo)'} · ${esc(acMeta.etiqueta)} · ${esc(paisSocio)}</p>
+                            <h3 class="font-display text-lg font-bold text-white truncate">${esc(nombreSocio)}</h3>
+                            ${afItem.beneficio_texto || metaF?.beneficio_texto ? `<p class="text-xs text-slate-300 mt-0.5">${esc(afItem.beneficio_texto || metaF?.beneficio_texto || '')}</p>` : ''}
+                            <p class="text-xs text-slate-300 tabular-nums mt-1">
+                              ${
+                                esIngresoAn
+                                  ? `Canon anual recibido: <strong class="text-emerald-400">+${formatoDinero(montoAn)}</strong>`
+                                  : `Costo anual del convenio: <strong class="text-rose-300">-${formatoDinero(montoAn)}</strong>`
+                              }${cupoCesItem > 0 ? ` · Cesiones recibidas: ${recItem.length}/${cupoCesItem}` : ''}${puedeEnvItem ? ` · Sub-22 enviados: ${cedidosFilial.length}/4` : ''}
+                            </p>
+                          </div>
+                          <div class="flex flex-wrap gap-2 shrink-0">
+                            ${
+                              cupoCesItem > 0
+                                ? `<button type="button" data-cesion-af-id="${esc(afItem.id)}" ${recItem.length >= cupoCesItem ? 'disabled' : ''} class="btn-pedir-cesion-filial min-h-[40px] px-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold">
+                                    ${recItem.length >= cupoCesItem ? `Cupo ${cupoCesItem}/${cupoCesItem} Completo` : `Pedir Cedido Gratis (${recItem.length}/${cupoCesItem})`}
+                                  </button>`
+                                : ''
+                            }
+                            ${
+                              puedeEnvItem
+                                ? `<button type="button" class="btn-ir-plantilla-filial min-h-[40px] px-3.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-xs font-semibold">
+                                    Enviar Sub-22 →
+                                  </button>`
+                                : ''
+                            }
+                            <button type="button" data-rescindir-fin-id="${esc(afItem.id)}" class="btn-rescindir-fin-af min-h-[40px] px-3 rounded-xl bg-rose-950/60 hover:bg-rose-900/60 border border-rose-500/35 text-rose-200 text-xs font-semibold">
+                              Rescindir
+                            </button>
+                          </div>
+                        </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>`
+            : ''
+        }
+
         ${(() => {
-          if (filialAct) {
-            const metaF = obtenerMetaConvenioFilial(filialAct);
-            const tipoAc = filialAct.tipo_acuerdo || metaF?.tipo_acuerdo || 'CANON_ANUAL';
-            const acMeta = FILIAL_ACUERDOS_META[tipoAc] || FILIAL_ACUERDOS_META.CANON_ANUAL;
-            const cupoCes = obtenerCupoCesionesFilial(estCfg);
-            const puedeEnv = puedeEnviarSub22Filial(estCfg);
-            const esIngresoAn = filialAct.es_ingreso_anual ?? filialAct.tipo === 'FILIAL_DE';
-            const montoAn = Number(filialAct.canon_anual || 0);
-            const catLbl =
-              filialAct.categoria === 'LOCAL'
-                ? 'Club Local'
-                : filialAct.categoria === 'PRIMERA'
-                ? 'Primera División'
-                : filialAct.categoria === 'EXTERIOR'
-                ? 'Exterior'
-                : filialAct.tipo === 'FILIAL_DE'
-                ? 'Club Grande'
-                : 'Filial Menor';
-
-            return `<div class="p-4 rounded-2xl bg-panel/70 border border-emerald-500/35 space-y-3">
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <p class="text-xs font-semibold ${acMeta.color}">${esc(acMeta.etiqueta)} · ${esc(catLbl)} · ${esc(filialAct.partner_pais)}</p>
-                    <h3 class="font-display text-xl font-bold text-white">${esc(filialAct.partner_nombre)}</h3>
-                    <p class="text-xs text-slate-300 mt-0.5">${esc(filialAct.beneficio_texto || metaF?.beneficio_texto || '')}</p>
-                    <p class="text-xs text-slate-300 tabular-nums mt-1">
-                      ${
-                        esIngresoAn
-                          ? `Canon anual recibido: <strong class="text-emerald-400">+${formatoDinero(montoAn)}</strong>`
-                          : `Costo anual del convenio: <strong class="text-rose-300">-${formatoDinero(montoAn)}</strong>`
-                      }${cupoCes > 0 ? ` · Cesiones recibidas: ${prestamosRecibidos.length}/${cupoCes}` : ''}${puedeEnv ? ` · Sub-22 enviados: ${cedidosFilial.length}/4` : ''}
-                    </p>
-                  </div>
-                  <div class="flex flex-wrap gap-2 shrink-0">
-                    ${
-                      cupoCes > 0
-                        ? `<button id="btn-pedir-cesion-filial" ${prestamosRecibidos.length >= cupoCes ? 'disabled' : ''} class="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold">
-                            ${prestamosRecibidos.length >= cupoCes ? `Cupo ${cupoCes}/${cupoCes} Completo` : `Pedir Cedido Gratis (${prestamosRecibidos.length}/${cupoCes})`}
-                          </button>`
-                        : ''
-                    }
-                    ${
-                      puedeEnv
-                        ? `<button id="btn-ir-plantilla-filial" class="min-h-[44px] px-4 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 border border-amber-500/40 text-amber-200 text-xs font-semibold">
-                            Enviar Sub-22 en Plantel →
-                          </button>`
-                        : ''
-                    }
-                  </div>
-                </div>
-              </div>`;
-          }
-
           const catFil = ['TODAS', 'LOCAL', 'PRIMERA', 'EXTERIOR'].includes(state.filialFiltroCategoria)
             ? state.filialFiltroCategoria
             : 'TODAS';
@@ -35328,32 +35602,58 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
                     : opcionesFil
                         .map((p) => {
                           const ac = FILIAL_ACUERDOS_META[p.tipo_acuerdo] || FILIAL_ACUERDOS_META.CANON_ANUAL;
+                          const tipoP = p.tipo === 'FILIAL_DE' ? 'MECENAS' : p.permite_enviar_sub22 ? 'FILIAL' : p.categoria === 'LOCAL' ? 'FILIAL' : 'MECENAS';
+                          const idCanonP = p.partner_club_codigo ? `cat::${p.partner_club_codigo}` : `fil::${p.codigo}`;
+                          const yaFirmadoP = buscarClubEnAfiliados(estAfFin, idCanonP, p.nombre);
+                          const bloqP = obtenerConvenioHumanoExistente(idCanonP, club.id, p.nombre);
+                          const cupoLlenoP =
+                            (tipoP === 'FILIAL' && estAfFin.filiales.length >= MAX_FILIALES_CLUB) ||
+                            (tipoP === 'MECENAS' && estAfFin.mecenas.length >= MAX_MECENAS_CLUB);
                           const esIngreso = p.tipo === 'FILIAL_DE' && p.canon > 0;
                           const montoBtn = esIngreso ? p.canon : p.costoAnual;
                           const puedePagar = esIngreso || club.presupuesto >= montoBtn;
+                          const deshabilitadoP = Boolean(yaFirmadoP || bloqP || cupoLlenoP || !puedePagar);
                           const catTag = p.categoria === 'LOCAL' ? 'Local' : p.categoria === 'PRIMERA' ? '1ª Div.' : 'Exterior';
                           return `
-                            <div class="p-3.5 rounded-xl bg-panel/60 border border-white/10 flex flex-col justify-between gap-2.5">
+                            <div class="p-3.5 rounded-xl bg-panel/60 border ${yaFirmadoP || bloqP ? 'border-rose-500/30' : 'border-white/10'} flex flex-col justify-between gap-2.5">
                               <div class="space-y-1">
                                 <div class="flex items-start justify-between gap-2">
                                   <div class="min-w-0">
-                                    <p class="text-[11px] font-semibold ${ac.color}">${esc(ac.etiqueta)}</p>
+                                    <p class="text-[11px] font-semibold ${ac.color}">${tipoP === 'MECENAS' ? 'Mecenas' : 'Filial'} · ${esc(ac.etiqueta)}</p>
                                     <p class="text-sm font-bold text-white truncate">${esc(p.nombre)}</p>
                                     <p class="text-[11px] text-slate-400">${esc(catTag)} · ${esc(p.pais)} · ${esc(p.nivel)}</p>
                                   </div>
                                   <button
+                                    type="button"
                                     data-filial-tipo="${esc(p.tipo)}"
                                     data-filial-cod="${esc(p.codigo)}"
-                                    ${puedePagar ? '' : 'disabled'}
+                                    ${deshabilitadoP ? 'disabled' : ''}
                                     class="btn-firmar-filial min-h-[40px] px-3 rounded-xl ${
-                                      esIngreso
+                                      yaFirmadoP
+                                        ? 'bg-sky-950/60 border border-sky-500/35 text-sky-200'
+                                        : esIngreso
                                         ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
                                         : 'bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold'
-                                    } disabled:opacity-40 text-xs font-semibold tabular-nums shrink-0"
+                                    } disabled:opacity-45 text-xs font-semibold tabular-nums shrink-0"
                                   >
-                                    ${esIngreso ? `+${formatoDinero(montoBtn)}/año` : `-${formatoDinero(montoBtn)}/año`}
+                                    ${
+                                      yaFirmadoP
+                                        ? `Ya firmado (${yaFirmadoP.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'})`
+                                        : bloqP
+                                        ? 'No disponible'
+                                        : cupoLlenoP
+                                        ? 'Cupo lleno'
+                                        : esIngreso
+                                        ? `+${formatoDinero(montoBtn)}/año`
+                                        : `-${formatoDinero(montoBtn)}/año`
+                                    }
                                   </button>
                                 </div>
+                                ${
+                                  bloqP
+                                    ? `<p class="text-[10px] text-rose-300 font-semibold">No disponible: convenio vigente con ${esc(bloqP.club_humano_nombre)}</p>`
+                                    : ''
+                                }
                                 <p class="text-[11px] text-slate-300 leading-snug">${esc(p.beneficio_texto)}</p>
                               </div>
                             </div>`;
@@ -35752,32 +36052,41 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
   document.querySelectorAll('.btn-firmar-filial').forEach((btn) => {
     btn.onclick = async () => {
       btn.disabled = true;
-      await negociarConvenioFilial(btn.dataset.filialTipo, btn.dataset.filialCod);
+      const ok = await negociarConvenioFilial(btn.dataset.filialTipo, btn.dataset.filialCod);
+      if (!ok) btn.disabled = false;
     };
   });
 
-  const btnPedirCesion = document.getElementById('btn-pedir-cesion-filial');
-  if (btnPedirCesion) {
-    btnPedirCesion.onclick = async () => {
-      btnPedirCesion.disabled = true;
-      await pedirCesionGratuitaFilial();
+  document.querySelectorAll('.btn-pedir-cesion-filial').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const ok = await pedirCesionGratuitaFilial(btn.dataset.cesionAfId);
+      if (!ok) btn.disabled = false;
     };
-  }
+  });
 
-  const btnIrPlFilial = document.getElementById('btn-ir-plantilla-filial');
-  if (btnIrPlFilial) {
-    btnIrPlFilial.onclick = () => {
+  document.querySelectorAll('.btn-ir-plantilla-filial').forEach((btn) => {
+    btn.onclick = () => {
       state.tab = 'plantilla';
       state.plantillaSubtab = 'equipo';
       renderizarTodo();
     };
-  }
+  });
+
+  document.querySelectorAll('.btn-rescindir-fin-af').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      const ok = await rescindirAcuerdoAfiliado(club, btn.dataset.rescindirFinId);
+      if (!ok) btn.disabled = false;
+    };
+  });
 
   const btnRescindirFilial = document.getElementById('btn-rescindir-filial');
   if (btnRescindirFilial) {
     btnRescindirFilial.onclick = async () => {
       btnRescindirFilial.disabled = true;
-      await rescindirConvenioFilial();
+      const ok = await rescindirConvenioFilial(btnRescindirFilial.dataset.rescindirId || null);
+      if (!ok) btnRescindirFilial.disabled = false;
     };
   }
 
