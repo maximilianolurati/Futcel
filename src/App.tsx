@@ -10,6 +10,7 @@ export const NOMBRES_COMPETICIONES_CANONICOS = {
   TORNEO_CLAUSURA: 'Torneo Clausura',
   LIGA_PROFESIONAL: 'Primera División',
   PRIMERA_NACIONAL: 'Primera Nacional',
+  PRIMERA_B_FEDERAL: 'Primera B / Federal',
   COPA_ARGENTINA: 'Copa Argentina',
   TROFEO_DE_CAMPEONES: 'Trofeo de Campeones',
   SUPERCOPA_ARGENTINA: 'Supercopa Argentina',
@@ -218,6 +219,29 @@ export const MOVIMIENTOS_PREFERIDOS = [
   { clave: 'EVITA_PIERNA_INHABIL', nombre: 'Evita la pierna inhábil' },
 ] as const;
 
+export type PlantelSubtab = 'equipo' | 'tactica' | 'entrenamiento' | 'parte_medico' | 'promesas';
+
+export type BloqueSemanalDTClave =
+  | 'EQUILIBRADO'
+  | 'POSICIONAL_ATAQUE'
+  | 'SOLIDEZ_DEFENSIVA'
+  | 'FISICO_PRESION'
+  | 'PELOTA_PARADA'
+  | 'COHESION_MENTAL';
+
+export type MapaCalorFiltro = 'AMBOS' | 'TU_EQUIPO' | 'RIVAL';
+
+export interface MapaCalorVivo {
+  minuto: number;
+  filtro: MapaCalorFiltro;
+  banda_dominante: 'Izquierdo' | 'Centro' | 'Derecho' | 'Parejo';
+  pesos: number[][];
+  chances: number[][];
+  goles_zona: number[][];
+  xg_local: number;
+  xg_visitante: number;
+}
+
 export interface ResumenXgPartido {
   xg_local: number;
   xg_visitante: number;
@@ -328,6 +352,42 @@ export interface OpinionAficionDesglose {
   }>;
 }
 
+export interface PrimeraBFederalEstado {
+  temporada: number;
+  modo: 'LIVIANA' | 'ACTIVA';
+  campeon_nombre?: string | null;
+  ascensos?: string[];
+  descensos?: string[];
+  tabla?: Array<{
+    club_id?: string;
+    nombre: string;
+    ciudad?: string;
+    pj: number;
+    pg: number;
+    pe: number;
+    pp: number;
+    gf: number;
+    gc: number;
+    puntos: number;
+  }>;
+  top_goleadores?: Array<{ nombre: string; club_nombre: string; goles: number }>;
+  top_asistencias?: Array<{ nombre: string; club_nombre: string; asistencias: number }>;
+}
+
+export interface ResumenCesionJugador {
+  destino_tipo: 'EQUIVALENTE' | 'PRIMERA_B_FEDERAL' | 'EXTRANJERA_SUPERIOR' | 'EXTRANJERA_FLEXIBLE';
+  club_destino_nombre?: string | null;
+  club_origen_id?: string | null;
+  pj: number;
+  minutos: number;
+  goles: number;
+  asistencias: number;
+  nota_media: number;
+  multiplicador_ultimo?: number;
+  factor_confianza?: number;
+  liga_chica?: boolean;
+}
+
 export interface ResumenInicioDatos {
   club_nombre?: string | null;
   proximo_partido?: ResumenInicioPartido | null;
@@ -344,6 +404,10 @@ export interface ResumenInicioDatos {
   publicados_mercado?: PublicacionMercadoItem[] | null;
   parte_medico_riesgo?: ParteMedicoJugador[] | null;
   afiliados_acuerdos?: AcuerdoAfiliado[] | null;
+  primera_b_federal_estado?: PrimeraBFederalEstado | null;
+  resumen_cesion?: ResumenCesionJugador | null;
+  bloque_semanal_dt?: BloqueSemanalDTClave | null;
+  mapa_calor_vivo?: MapaCalorVivo | null;
   temporadas_en_cargo?: number | null;
   dias_residencia_extranjera?: number | null;
   doble_nacionalidad?: boolean | null;
@@ -547,6 +611,26 @@ export function PanelInicioSeguro({
               .map((a) => `${a?.club_nombre || 'Club'} (${a?.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'})`)
               .join(' · ')}
           </p>
+        </div>
+      ) : null}
+
+      {safe?.primera_b_federal_estado ? (
+        <div className="p-3 rounded-2xl bg-[#141d2b] border border-amber-500/25 text-xs text-slate-300 flex items-center justify-between gap-2">
+          <span>
+            Primera B / Federal ({safe.primera_b_federal_estado.modo === 'ACTIVA' ? 'Activa' : 'Capa Liviana'})
+          </span>
+          <span className="text-amber-300 font-semibold">
+            {safe.primera_b_federal_estado.campeon_nombre || 'En juego'}
+          </span>
+        </div>
+      ) : null}
+
+      {safe?.resumen_cesion ? (
+        <div className={`p-3 rounded-2xl bg-[#141d2b] border text-xs ${safe.resumen_cesion.liga_chica ? 'border-amber-500/40 text-amber-100' : 'border-sky-500/30 text-slate-300'}`}>
+          Préstamo ({safe.resumen_cesion.club_destino_nombre || 'Destino'}): {safe.resumen_cesion.pj ?? 0} PJ ·{' '}
+          {safe.resumen_cesion.minutos ?? 0}' · {safe.resumen_cesion.goles ?? 0}G/{safe.resumen_cesion.asistencias ?? 0}A · Nota{' '}
+          {(safe.resumen_cesion.nota_media ?? 6).toFixed(1)}
+          {safe.resumen_cesion.liga_chica ? ' · División chica (×0.5)' : ''}
         </div>
       ) : null}
 
