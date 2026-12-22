@@ -283,6 +283,11 @@ export interface AcuerdoAfiliado {
   ultimo_pago_temp?: number;
 }
 
+export interface AfiliadosClubEstructura {
+  filiales: AcuerdoAfiliado[];
+  mecenas: AcuerdoAfiliado[];
+}
+
 export interface ResumenAfiliadosClub {
   temporadas_en_cargo: number;
   desbloqueo_sugerencia_manual: boolean;
@@ -492,7 +497,7 @@ export interface ResumenInicioDatos {
   opinion_aficion?: OpinionAficionDesglose | null;
   publicados_mercado?: PublicacionMercadoItem[] | null;
   parte_medico_riesgo?: ParteMedicoJugador[] | null;
-  afiliados_acuerdos?: AcuerdoAfiliado[] | null;
+  afiliados?: AfiliadosClubEstructura | null;
   primera_b_federal_estado?: PrimeraBFederalEstado | null;
   resumen_cesion?: ResumenCesionJugador | null;
   bloque_semanal_dt?: BloqueSemanalDTClave | null;
@@ -720,19 +725,24 @@ export function PanelInicioSeguro({
         </div>
       ) : null}
 
-      {Array.isArray(safe?.afiliados_acuerdos) && safe.afiliados_acuerdos.length > 0 ? (
-        <div className="p-4 rounded-2xl bg-[#141d2b] border border-amber-500/30 space-y-1 text-xs text-amber-100">
-          <p className="font-semibold text-amber-300">
-            Convenios activos ({safe.afiliados_acuerdos.length}) · Temporadas en cargo: {safe?.temporadas_en_cargo ?? 1}
-          </p>
-          <p className="text-slate-300">
-            {safe.afiliados_acuerdos
-              .filter(Boolean)
-              .map((a) => `${a?.club_nombre || 'Club'} (${a?.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'})`)
-              .join(' · ')}
-          </p>
-        </div>
-      ) : null}
+      {(() => {
+        const afiliadosLista = [
+          ...(Array.isArray(safe?.afiliados?.filiales) ? safe.afiliados.filiales : []),
+          ...(Array.isArray(safe?.afiliados?.mecenas) ? safe.afiliados.mecenas : []),
+        ].filter(Boolean);
+        return afiliadosLista.length > 0 ? (
+          <div className="p-4 rounded-2xl bg-[#141d2b] border border-amber-500/30 space-y-1 text-xs text-amber-100">
+            <p className="font-semibold text-amber-300">
+              Convenios activos ({afiliadosLista.length}) · Temporadas en cargo: {safe?.temporadas_en_cargo ?? 1}
+            </p>
+            <p className="text-slate-300">
+              {afiliadosLista
+                .map((a) => `${a?.club_nombre || 'Club'} (${a?.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'})`)
+                .join(' · ')}
+            </p>
+          </div>
+        ) : null;
+      })()}
 
       {safe?.primera_b_federal_estado ? (
         <div className="p-3 rounded-2xl bg-[#141d2b] border border-amber-500/25 text-xs text-slate-300 flex items-center justify-between gap-2">
