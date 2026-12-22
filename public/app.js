@@ -1615,11 +1615,79 @@ function formatearCondicionesPublicacion(condRaw) {
   return partes.join(' · ');
 }
 
+const MAX_FILIALES_CLUB = 3;
+const MAX_MECENAS_CLUB = 2;
+
 function obtenerAfiliadosClub(club) {
   if (!club) return [];
   const dir = obtenerDirectivaPresidente(club);
-  const arr = Array.isArray(dir.afiliados_acuerdos) ? dir.afiliados_acuerdos : [];
-  return arr.filter((a) => a && a.id && a.club_id && ['FILIAL', 'MECENAS'].includes(a.tipo));
+  const desdeDir = Array.isArray(dir.afiliados_acuerdos) ? dir.afiliados_acuerdos : [];
+  const desdeCol = Array.isArray(club.afiliados) ? club.afiliados : [];
+  const combinados = [];
+  const vistos = new Set();
+  for (const a of [...desdeDir, ...desdeCol]) {
+    if (!a || !a.club_id || !['FILIAL', 'MECENAS'].includes(a.tipo)) continue;
+    const keyId = a.id ? `id:${a.id}` : '';
+    const keyClub = `club:${String(a.club_id)}`;
+    if ((keyId && vistos.has(keyId)) || vistos.has(keyClub)) continue;
+    if (keyId) vistos.add(keyId);
+    vistos.add(keyClub);
+    combinados.push({
+      ...a,
+      id: a.id || uuid(),
+      club_id: String(a.club_id),
+      tipo: a.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL',
+      permite_cesiones: a.permite_cesiones !== false,
+      primera_opcion_compra: Boolean(a.primera_opcion_compra ?? a.tipo === 'FILIAL'),
+      comparte_ojeo: Boolean(a.comparte_ojeo ?? a.tipo === 'MECENAS'),
+    });
+  }
+  return combinados;
+}
+
+function contarCuposAfiliadosClub(club) {
+  const acuerdos = obtenerAfiliadosClub(club);
+  return {
+    filiales: acuerdos.filter((a) => a.tipo === 'FILIAL').length,
+    mecenas: acuerdos.filter((a) => a.tipo === 'MECENAS').length,
+    filialesMax: MAX_FILIALES_CLUB,
+    mecenasMax: MAX_MECENAS_CLUB,
+  };
+}
+
+function obtenerConvenioHumanoExistente(targetClubId, miClubId = null) {
+  if (!targetClubId) return null;
+  const targetStr = String(targetClubId);
+  const miStr = miClubId ? String(miClubId) : null;
+  const humanos = (Array.isArray(state.clubes) ? state.clubes : []).filter((c) => c && c.es_humano);
+  for (const hum of humanos) {
+    if (miStr && String(hum.id) === miStr) continue;
+    const acuerdosHum = obtenerAfiliadosClub(hum);
+    const encontrado = acuerdosHum.find((a) => String(a.club_id) === targetStr);
+    if (encontrado) {
+      return {
+        club_humano_id: hum.id,
+        club_humano_nombre: hum.nombre || 'Club humano',
+        tipo: encontrado.tipo,
+      };
+    }
+  }
+  // Si el propio target es un club humano distinto del mío, verificar si ya tiene acuerdo con otro humano
+  const targetClub = humanos.find((c) => String(c.id) === targetStr);
+  if (targetClub && (!miStr || String(targetClub.id) !== miStr)) {
+    const acuerdosTarget = obtenerAfiliadosClub(targetClub);
+    for (const a of acuerdosTarget) {
+      const otroHum = humanos.find((h) => String(h.id) === String(a.club_id) && (!miStr || String(h.id) !== miStr));
+      if (otroHum) {
+        return {
+          club_humano_id: otroHum.id,
+          club_humano_nombre: otroHum.nombre || 'Club humano',
+          tipo: a.tipo,
+        };
+      }
+    }
+  }
+  return null;
 }
 
 function obtenerTemporadasEnCargo(club) {
@@ -1736,19 +1804,38 @@ async function firmarAcuerdoAfiliado(club, cand) {
   if (!state.sala || !club || !cand) return false;
   const dir = obtenerDirectivaPresidente(club);
   const actuales = obtenerAfiliadosClub(club);
+  const tipoFinal = cand.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL';
+  if (String(cand.club_id) === String(club.id)) {
+    toast('No puedes firmar un convenio con tu propio club.', 'error');
+    return false;
+  }
   if (actuales.some((a) => String(a.club_id) === String(cand.club_id))) {
     toast('Ya existe un acuerdo vigente con ese club.', 'info');
     return false;
   }
+  const cupos = contarCuposAfiliadosClub(club);
+  if (tipoFinal === 'FILIAL' && cupos.filiales >= MAX_FILIALES_CLUB) {
+    toast(`Cupo completo: ya tienes el máximo de ${MAX_FILIALES_CLUB} filiales.`, 'error');
+    return false;
+  }
+  if (tipoFinal === 'MECENAS' && cupos.mecenas >= MAX_MECENAS_CLUB) {
+    toast(`Cupo completo: ya tienes el máximo de ${MAX_MECENAS_CLUB} mecenas.`, 'error');
+    return false;
+  }
+  const bloqueoHumano = obtenerConvenioHumanoExistente(cand.club_id, club.id);
+  if (bloqueoHumano) {
+    toast(`No disponible: ya tiene convenio vigente con ${bloqueoHumano.club_humano_nombre}.`, 'error');
+    return false;
+  }
   const repMia = calcularReputacionClub(club);
   const repObj = Number(cand.reputacion || 65);
-  // Evaluar aceptación real si fue sugerido manualmente
-  if (cand._sugeridoManual) {
-    const esValidoFilial = cand.tipo === 'FILIAL' && repObj <= repMia + 2;
-    const esValidoMecenas = cand.tipo === 'MECENAS' && repObj >= repMia + 2;
+  // Evaluar aceptación solo si no es una negociación abierta personalizada
+  if (cand._sugeridoManual && !cand._negociadoAbierto) {
+    const esValidoFilial = tipoFinal === 'FILIAL' && repObj <= repMia + 2;
+    const esValidoMecenas = tipoFinal === 'MECENAS' && repObj >= repMia + 2;
     if (!esValidoFilial && !esValidoMecenas) {
       toast(
-        cand.tipo === 'FILIAL'
+        tipoFinal === 'FILIAL'
           ? `${cand.club_nombre} rechazó ser tu filial por tener reputación similar o superior (${repObj} vs ${repMia}).`
           : `${cand.club_nombre} rechazó ser tu mecenas por no existir suficiente diferencia de jerarquía (${repObj} vs ${repMia}).`,
         'error'
@@ -1758,19 +1845,20 @@ async function firmarAcuerdoAfiliado(club, cand) {
   }
   const nuevoAcuerdo = {
     id: uuid(),
-    tipo: cand.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL',
+    tipo: tipoFinal,
     club_id: String(cand.club_id),
     club_nombre: cand.club_nombre,
     pais: cand.pais || 'Argentina',
     liga: cand.liga || 'Liga',
     reputacion: repObj,
     es_extranjero: Boolean(cand.es_extranjero),
-    cuota_anual: Math.max(20000, Number(cand.cuota_anual || 100000)),
-    amistoso_anual_rec: Math.max(0, Number(cand.amistoso_anual_rec || 0)),
+    cuota_anual: Math.max(0, Number(cand.cuota_anual ?? 100000)),
+    amistoso_anual_rec: Math.max(0, Number(cand.amistoso_anual_rec ?? 0)),
     permite_cesiones: cand.permite_cesiones !== false,
-    primera_opcion_compra: cand.tipo === 'FILIAL',
-    comparte_ojeo: cand.tipo === 'MECENAS',
-    mejora_entrenamiento: Boolean(cand.mejora_entrenamiento),
+    primera_opcion_compra: cand.primera_opcion_compra !== undefined ? Boolean(cand.primera_opcion_compra) : tipoFinal === 'FILIAL',
+    comparte_ojeo: cand.comparte_ojeo !== undefined ? Boolean(cand.comparte_ojeo) : tipoFinal === 'MECENAS',
+    mejora_entrenamiento: Boolean(cand.mejora_entrenamiento ?? (tipoFinal === 'MECENAS' && repObj >= repMia + 10)),
+    negociado_con_humano: Boolean(cand.es_humano || (state.clubes || []).some((c) => String(c.id) === String(cand.club_id) && c.es_humano)),
     temporada_inicio: Number(state.sala.temporada_actual || 1),
     ultimo_pago_temp: Number(state.sala.temporada_actual || 1),
   };
@@ -1785,12 +1873,149 @@ async function firmarAcuerdoAfiliado(club, cand) {
     state.sala.id,
     club,
     'Convenio Institucional',
-    `${club.nombre} firmó un convenio de ${nuevoAcuerdo.tipo === 'MECENAS' ? 'MECENAS (superior)' : 'FILIAL (inferior)'} con ${nuevoAcuerdo.club_nombre} (${nuevoAcuerdo.pais}).`,
+    `${club.nombre} firmó un convenio de ${nuevoAcuerdo.tipo === 'MECENAS' ? 'MECENAS (superior)' : 'FILIAL (inferior)'} con ${nuevoAcuerdo.club_nombre} (${nuevoAcuerdo.pais}). Cuota: ${formatoDinero(nuevoAcuerdo.cuota_anual)}/año${nuevoAcuerdo.amistoso_anual_rec > 0 ? ` · Amistoso: ${formatoDinero(nuevoAcuerdo.amistoso_anual_rec)}` : ''}.`,
     'NEGOCIACION'
   );
   await abrirSala(state.sala.id);
   toast(`Acuerdo de ${nuevoAcuerdo.tipo} firmado con ${nuevoAcuerdo.club_nombre}.`);
   return true;
+}
+
+function abrirModalNegociarAfiliado(club, candBase) {
+  if (!club || !candBase) return;
+  const tipoIni = candBase.tipo === 'MECENAS' ? 'MECENAS' : 'FILIAL';
+  const cupos = contarCuposAfiliadosClub(club);
+  const bloqueo = obtenerConvenioHumanoExistente(candBase.club_id, club.id);
+  const yaExiste = obtenerAfiliadosClub(club).some((a) => String(a.club_id) === String(candBase.club_id));
+  const esHumanoObj = Boolean(
+    candBase.es_humano || (state.clubes || []).some((c) => String(c.id) === String(candBase.club_id) && c.es_humano)
+  );
+  const cuotaIni = Math.max(0, Number(candBase.cuota_anual ?? (tipoIni === 'MECENAS' ? 220000 : 95000)));
+  const amistosoIni = Math.max(0, Number(candBase.amistoso_anual_rec ?? (tipoIni === 'MECENAS' ? 140000 : 0)));
+
+  const html = `
+    <div class="space-y-4">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <p class="text-[10px] font-bold uppercase tracking-wider text-amber-300">Negociación Abierta de Convenio</p>
+          <h3 class="font-display text-xl font-bold text-white">${esc(candBase.club_nombre || 'Club')}</h3>
+          <p class="text-xs text-slate-400">${esc(candBase.pais || 'Argentina')} · ${esc(candBase.liga || 'Liga')} · Rep ${Number(candBase.reputacion || 65)}${esHumanoObj ? ' · <strong class="text-emerald-300">Presidente Humano</strong>' : ' · CPU'}</p>
+        </div>
+        <button id="cerrar-modal-neg-af" type="button" class="min-w-[38px] min-h-[38px] rounded-xl bg-panel text-slate-300 text-sm font-bold">✕</button>
+      </div>
+
+      <div class="flex flex-wrap gap-2 text-[11px] font-mono tabular-nums">
+        <span class="px-2.5 py-1 rounded-lg ${cupos.filiales >= MAX_FILIALES_CLUB ? 'bg-rose-950/60 border border-rose-500/40 text-rose-200' : 'bg-panel border border-white/10 text-amber-200'}">Filiales: ${cupos.filiales}/${MAX_FILIALES_CLUB}</span>
+        <span class="px-2.5 py-1 rounded-lg ${cupos.mecenas >= MAX_MECENAS_CLUB ? 'bg-rose-950/60 border border-rose-500/40 text-rose-200' : 'bg-panel border border-white/10 text-emerald-200'}">Mecenas: ${cupos.mecenas}/${MAX_MECENAS_CLUB}</span>
+      </div>
+
+      ${
+        bloqueo
+          ? `<div class="p-3 rounded-xl bg-rose-950/50 border border-rose-500/40 text-xs text-rose-200 font-semibold">
+              No disponible: ya tiene convenio vigente con ${esc(bloqueo.club_humano_nombre)}.
+            </div>`
+          : yaExiste
+          ? `<div class="p-3 rounded-xl bg-sky-950/40 border border-sky-500/35 text-xs text-sky-200 font-semibold">
+              Ya tienes un convenio vigente con este club.
+            </div>`
+          : ''
+      }
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+        <label class="space-y-1 sm:col-span-2">
+          <span class="text-slate-300 font-semibold">Tipo de convenio</span>
+          <select id="neg-af-tipo" class="w-full min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-white">
+            <option value="FILIAL" ${tipoIni === 'FILIAL' ? 'selected' : ''}>Filial (club inferior · cupo ${cupos.filiales}/${MAX_FILIALES_CLUB})</option>
+            <option value="MECENAS" ${tipoIni === 'MECENAS' ? 'selected' : ''}>Mecenas (club superior · cupo ${cupos.mecenas}/${MAX_MECENAS_CLUB})</option>
+          </select>
+        </label>
+        <label class="space-y-1">
+          <span class="text-slate-300 font-semibold">Cuota anual ($)</span>
+          <input id="neg-af-cuota" type="number" min="0" step="10000" value="${cuotaIni}" class="w-full min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-white font-mono" />
+        </label>
+        <label class="space-y-1">
+          <span class="text-slate-300 font-semibold">Amistoso anual recaudado ($)</span>
+          <input id="neg-af-amistoso" type="number" min="0" step="10000" value="${amistosoIni}" class="w-full min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-white font-mono" />
+        </label>
+      </div>
+
+      <div class="space-y-2 p-3 rounded-xl bg-panel/60 border border-white/10 text-xs">
+        <label class="flex items-center gap-2.5 text-slate-200 cursor-pointer">
+          <input id="neg-af-cesiones" type="checkbox" ${candBase.permite_cesiones !== false ? 'checked' : ''} class="w-4 h-4 accent-emerald-500" />
+          <span>Permite cesiones entre ambos clubes</span>
+        </label>
+        <label class="flex items-center gap-2.5 text-slate-200 cursor-pointer">
+          <input id="neg-af-primera" type="checkbox" ${(candBase.primera_opcion_compra !== undefined ? candBase.primera_opcion_compra : tipoIni === 'FILIAL') ? 'checked' : ''} class="w-4 h-4 accent-amber-500" />
+          <span>Primera opción de compra</span>
+        </label>
+        <label class="flex items-center gap-2.5 text-slate-200 cursor-pointer">
+          <input id="neg-af-ojeo" type="checkbox" ${(candBase.comparte_ojeo !== undefined ? candBase.comparte_ojeo : tipoIni === 'MECENAS') ? 'checked' : ''} class="w-4 h-4 accent-sky-500" />
+          <span>Comparte ojeo e informes de scouting</span>
+        </label>
+      </div>
+
+      <div id="neg-af-aviso-cupo" class="hidden p-2.5 rounded-xl bg-rose-950/50 border border-rose-500/35 text-[11px] text-rose-200 font-semibold"></div>
+
+      <div class="flex gap-2">
+        <button id="btn-cancel-neg-af" type="button" class="flex-1 min-h-[44px] rounded-xl bg-panel text-slate-300 text-xs font-semibold">Cancelar</button>
+        <button id="btn-confirm-neg-af" type="button" ${bloqueo || yaExiste ? 'disabled' : ''} class="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-bold">
+          Enviar / Firmar acuerdo
+        </button>
+      </div>
+    </div>
+  `;
+  abrirModal(html);
+
+  const selTipo = document.getElementById('neg-af-tipo');
+  const btnConfirm = document.getElementById('btn-confirm-neg-af');
+  const avisoCupo = document.getElementById('neg-af-aviso-cupo');
+  const validarCupoModal = () => {
+    const t = selTipo?.value === 'MECENAS' ? 'MECENAS' : 'FILIAL';
+    const excede = (t === 'FILIAL' && cupos.filiales >= MAX_FILIALES_CLUB) || (t === 'MECENAS' && cupos.mecenas >= MAX_MECENAS_CLUB);
+    if (avisoCupo) {
+      if (excede) {
+        avisoCupo.classList.remove('hidden');
+        avisoCupo.textContent =
+          t === 'FILIAL'
+            ? `No disponible: alcanzaste el máximo de ${MAX_FILIALES_CLUB} filiales.`
+            : `No disponible: alcanzaste el máximo de ${MAX_MECENAS_CLUB} mecenas.`;
+      } else {
+        avisoCupo.classList.add('hidden');
+      }
+    }
+    if (btnConfirm) {
+      btnConfirm.disabled = Boolean(bloqueo || yaExiste || excede);
+    }
+  };
+  validarCupoModal();
+  if (selTipo) selTipo.onchange = validarCupoModal;
+  const closeFn = () => cerrarModal();
+  document.getElementById('cerrar-modal-neg-af').onclick = closeFn;
+  document.getElementById('btn-cancel-neg-af').onclick = closeFn;
+  if (btnConfirm) {
+    btnConfirm.onclick = async () => {
+      const t = selTipo?.value === 'MECENAS' ? 'MECENAS' : 'FILIAL';
+      const cuota = Math.max(0, Number(document.getElementById('neg-af-cuota')?.value || 0));
+      const amistoso = Math.max(0, Number(document.getElementById('neg-af-amistoso')?.value || 0));
+      const permiteCesiones = Boolean(document.getElementById('neg-af-cesiones')?.checked);
+      const primeraOpcion = Boolean(document.getElementById('neg-af-primera')?.checked);
+      const comparteOjeo = Boolean(document.getElementById('neg-af-ojeo')?.checked);
+      btnConfirm.disabled = true;
+      const ok = await firmarAcuerdoAfiliado(club, {
+        ...candBase,
+        tipo: t,
+        cuota_anual: cuota,
+        amistoso_anual_rec: amistoso,
+        permite_cesiones: permiteCesiones,
+        primera_opcion_compra: primeraOpcion,
+        comparte_ojeo: comparteOjeo,
+        es_humano: esHumanoObj,
+        _negociadoAbierto: true,
+      });
+      if (ok) cerrarModal();
+      else validarCupoModal();
+    };
+  }
 }
 
 async function rescindirAcuerdoAfiliado(club, acuerdoId) {
@@ -3221,6 +3446,8 @@ const state = {
   mercadoOrden: 'media_desc',
   editorDraft: null,
   realtimeChannel: null,
+  onlineClubIds: [],
+  onlineTokens: [],
   chatMensajes: [],
   chatAbierto: false,
   chatNoLeidos: 0,
@@ -9311,12 +9538,635 @@ function calcularTablaPretemporadaEnVivo(minutoActual = 90) {
   return { titulo: torneoMi.titulo || 'Copa de Pretemporada', filas: ordenarTabla(Array.from(tablaMap.values())) };
 }
 
+function claveCierresVistosUsuario() {
+  const sid = state.sala?.id || 'global';
+  const cid = state.miClubId || MANAGER_TOKEN;
+  return `pcf2001_cierres_vistos_${sid}_${cid}`;
+}
+
+function leerCierresVistosUsuario() {
+  try {
+    const raw = localStorage.getItem(claveCierresVistosUsuario());
+    const arr = raw ? JSON.parse(raw) : [];
+    return new Set(Array.isArray(arr) ? arr.map(String) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function marcarCierreVistoUsuario(idCierre) {
+  if (!idCierre) return;
+  try {
+    const set = leerCierresVistosUsuario();
+    set.add(String(idCierre));
+    const arr = Array.from(set).slice(-200);
+    localStorage.setItem(claveCierresVistosUsuario(), JSON.stringify(arr));
+  } catch {
+    // ignorar si localStorage no está disponible
+  }
+}
+
+function obtenerCierresCompeticionesSala(sala = state.sala) {
+  const raw = sala?.config_competiciones?.cierres_competiciones;
+  return Array.isArray(raw) ? raw : [];
+}
+
+function obtenerCierresDuelosSala(sala = state.sala) {
+  const raw = sala?.config_competiciones?.cierres_duelos;
+  return Array.isArray(raw) ? raw : [];
+}
+
+function generarComentarioCierreCompeticion({ esCampeon, ascendio, descendio, puesto, totalEquipos, instancia, superoExpectativa }) {
+  if (esCampeon) {
+    return { tono: 'CAMPEON', mensaje: '¡Salud, campeón! La ciudad no duerme, el vestuario explotó y el presidente entra en los libros grandes del club.' };
+  }
+  if (ascendio) {
+    return { tono: 'ASCENSO', mensaje: '¡Ascenso histórico! Campaña para el recuerdo y fiesta total de la hinchada rumbo a la máxima categoría.' };
+  }
+  if (superoExpectativa) {
+    return { tono: 'SUPERADO', mensaje: `Campañón por encima de lo esperado (${instancia || `${puesto}°/${totalEquipos}`}). La tribuna aplaude de pie.` };
+  }
+  if (descendio) {
+    return { tono: 'CARGADA', mensaje: 'La calculadora no dio ni pidiendo horas extra... a remar desde abajo y volver con hambre de revancha.' };
+  }
+  if (totalEquipos >= 4 && puesto >= totalEquipos) {
+    return { tono: 'CARGADA', mensaje: 'Cierre en el fondo de la tabla: por suerte ya no queda nadie más atrás, así que el próximo torneo solo puede mejorar.' };
+  }
+  if (instancia && /grupos|octavos|ronda 1|cuartos/i.test(instancia) && puesto > 2) {
+    return { tono: 'CARGADA', mensaje: `Despedida temprana en ${instancia}. Más tiempo para el asado y la pretemporada, presidente.` };
+  }
+  return { tono: 'EQUILIBRADO', mensaje: `Cierre parejo (${instancia || `${puesto}°/${totalEquipos}`}). Buena base para ajustar piezas y pelear más arriba la próxima.` };
+}
+
+function extraerMvpPartido(partido) {
+  const cron = Array.isArray(partido?.cronica) ? partido.cronica : [];
+  const valEv = cron.find((ev) => ev?.tipo === 'VALORACIONES');
+  const mvp =
+    valEv?.mvp ||
+    (Array.isArray(valEv?.datos)
+      ? valEv.datos.slice().sort((a, b) => Number(b?.nota || 0) - Number(a?.nota || 0))[0]
+      : null);
+  if (!mvp || !mvp.nombre) return null;
+  const clubMvp = mvp.club_id ? (state.clubes || []).find((c) => c.id === mvp.club_id) : null;
+  return {
+    nombre: String(mvp.nombre),
+    pos: String(mvp.pos || 'MED'),
+    nota: Number(Number(mvp.nota || 7).toFixed(1)),
+    club_id: mvp.club_id || null,
+    club_nombre: clubMvp?.nombre || '',
+  };
+}
+
+function calcularInfoRivalidadEntre(clubA, clubB) {
+  if (!clubA || !clubB) return { es_clasico: false, etiqueta: '' };
+  const rivs = obtenerRivalidadesSala(state.sala);
+  const key = claveParClubes(clubA.id, clubB.id);
+  const dyn = key ? rivs[key] : null;
+  const hist = esClasicoHistoricoClubes(clubA, clubB);
+  if (dyn && Number(dyn.nivel || 0) >= 2) {
+    return { es_clasico: true, etiqueta: `Rivalidad Nivel ${dyn.nivel}` };
+  }
+  if (hist) {
+    return { es_clasico: true, etiqueta: clubA.es_humano && clubB.es_humano ? 'Clásico de Usuarios' : 'Clásico' };
+  }
+  return { es_clasico: false, etiqueta: '' };
+}
+
+function calcularResumenDueloHumano(p) {
+  if (!p || !p.local_id || !p.visitante_id) return null;
+  const loc = (state.clubes || []).find((c) => c.id === p.local_id);
+  const vis = (state.clubes || []).find((c) => c.id === p.visitante_id);
+  if (!loc?.es_humano || !vis?.es_humano) return null;
+  const gl = Number(p.goles_local ?? p.gL ?? 0);
+  const gv = Number(p.goles_visitante ?? p.gV ?? 0);
+  const pl = p.penales_local != null ? Number(p.penales_local) : null;
+  const pv = p.penales_visitante != null ? Number(p.penales_visitante) : null;
+  const xg = obtenerResumenXgPartido(p) || { xg_local: 0, xg_visitante: 0 };
+  const comp = (state.competiciones || []).find((c) => c.id === p.competicion_id);
+  const riv = calcularInfoRivalidadEntre(loc, vis);
+  const mvp = extraerMvpPartido(p);
+  const hayPen = pl != null && pv != null && gl === gv;
+  const ganaLocal = gl > gv || (hayPen && pl > pv);
+  const ganaVis = gv > gl || (hayPen && pv > pl);
+  const ganadorNombre = ganaLocal ? loc.nombre : ganaVis ? vis.nombre : null;
+  const perdedorNombre = ganaLocal ? vis.nombre : ganaVis ? loc.nombre : null;
+  const fraseGanador = ganadorNombre
+    ? hayPen
+      ? `${ganadorNombre} mostró nervios de acero en los penales y se quedó con el clásico.`
+      : `${ganadorNombre} pegó justo, manejó los tiempos y se llevó tres puntos de oro.`
+    : '';
+  const frasePerdedor = perdedorNombre
+    ? hayPen
+      ? `${perdedorNombre} lo peleó hasta la última ejecución: duele, pero la revancha ya se está cocinando.`
+      : `${perdedorNombre} se vuelve con las manos vacías y apuntando todo al próximo cruce.`
+    : '';
+  return {
+    id_cierre: `duelo_${p.id}`,
+    partido_id: p.id,
+    competicion_id: p.competicion_id || null,
+    competicion_nombre: p.competicion_nombre || (comp ? obtenerNombreCompeticion(comp) : 'Pretemporada'),
+    temporada: Number(p.temporada || state.sala?.temporada_actual || 1),
+    jornada: Number(p.jornada || state.sala?.jornada_actual || 1),
+    fase: p.fase || 'LIGA',
+    local_id: loc.id,
+    local_nombre: loc.nombre,
+    visitante_id: vis.id,
+    visitante_nombre: vis.nombre,
+    goles_local: gl,
+    goles_visitante: gv,
+    penales_local: hayPen ? pl : null,
+    penales_visitante: hayPen ? pv : null,
+    xg_local: Number(Number(xg.xg_local || 0).toFixed(2)),
+    xg_visitante: Number(Number(xg.xg_visitante || 0).toFixed(2)),
+    mvp,
+    es_clasico: Boolean(riv.es_clasico),
+    rivalidad_etiqueta: riv.etiqueta || '',
+    ganador_id: ganaLocal ? loc.id : ganaVis ? vis.id : null,
+    frase_ganador: fraseGanador,
+    frase_perdedor: frasePerdedor,
+    frase_empate: 'Reparto de puntos en un cruce eléctrico entre presidentes. Nadie cedió un centímetro.',
+    creado_en: new Date().toISOString(),
+  };
+}
+
+function calcularGoleadorClubEnPartidos(clubId, partidosComp) {
+  const conteo = new Map();
+  for (const p of partidosComp) {
+    for (const ev of Array.isArray(p?.cronica) ? p.cronica : []) {
+      if (ev?.tipo === 'GOL' && ev.club_id === clubId && ev.jugador) {
+        conteo.set(ev.jugador, (conteo.get(ev.jugador) || 0) + 1);
+      }
+    }
+  }
+  const top = Array.from(conteo.entries()).sort((a, b) => b[1] - a[1])[0];
+  return top ? `${top[0]} (${top[1]})` : 'Sin goles';
+}
+
+function calcularActasCierreCompeticion(partidosRecienJugados = []) {
+  const tempAct = Number(state.sala?.temporada_actual || 1);
+  const compIdsTocadas = new Set(partidosRecienJugados.map((p) => p?.competicion_id).filter(Boolean));
+  const actas = [];
+
+  for (const compId of compIdsTocadas) {
+    const comp = (state.competiciones || []).find((c) => c.id === compId);
+    if (!comp) continue;
+    const partComp = (state.partidos || []).filter((p) => p && p.competicion_id === compId && Number(p.temporada || 1) === tempAct);
+    if (partComp.length === 0) continue;
+    const todosJugados = partComp.every((p) => p.jugado);
+    const finalJugada = partComp.find((p) => p.fase === 'FINAL' && p.jugado);
+    if (!todosJugados && !finalJugada) continue;
+
+    const clubIdsEnComp = new Set();
+    for (const p of partComp) {
+      if (p.local_id) clubIdsEnComp.add(p.local_id);
+      if (p.visitante_id) clubIdsEnComp.add(p.visitante_id);
+    }
+    const humanosEnComp = (state.clubes || []).filter((c) => c?.es_humano && clubIdsEnComp.has(c.id));
+    if (humanosEnComp.length === 0) continue;
+
+    // Armar tabla acumulada
+    const tablaMap = new Map();
+    for (const cid of clubIdsEnComp) {
+      const c = (state.clubes || []).find((x) => x.id === cid);
+      tablaMap.set(cid, {
+        club_id: cid,
+        nombre: c?.nombre || 'Club',
+        pj: 0, pg: 0, pe: 0, pp: 0, gf: 0, gc: 0, puntos: 0, xg_favor: 0,
+      });
+    }
+    for (const p of partComp) {
+      if (!p.jugado) continue;
+      const loc = tablaMap.get(p.local_id);
+      const vis = tablaMap.get(p.visitante_id);
+      if (!loc || !vis) continue;
+      const gl = Number(p.goles_local ?? 0);
+      const gv = Number(p.goles_visitante ?? 0);
+      const xg = obtenerResumenXgPartido(p) || { xg_local: 0, xg_visitante: 0 };
+      loc.pj += 1; vis.pj += 1;
+      loc.gf += gl; loc.gc += gv;
+      vis.gf += gv; vis.gc += gl;
+      loc.xg_favor += Number(xg.xg_local || 0);
+      vis.xg_favor += Number(xg.xg_visitante || 0);
+      if (gl > gv) { loc.pg += 1; loc.puntos += 3; vis.pp += 1; }
+      else if (gv > gl) { vis.pg += 1; vis.puntos += 3; loc.pp += 1; }
+      else { loc.pe += 1; vis.pe += 1; loc.puntos += 1; vis.puntos += 1; }
+    }
+    const tablaOrd = ordenarTabla(Array.from(tablaMap.values()));
+
+    let campeonNombre = tablaOrd[0]?.nombre || 'Por definir';
+    let campeonId = tablaOrd[0]?.club_id || null;
+    let subcampeonNombre = tablaOrd[1]?.nombre || 'Por definir';
+    let subcampeonId = tablaOrd[1]?.club_id || null;
+    let mvpFinal = null;
+    if (finalJugada) {
+      const gl = Number(finalJugada.goles_local ?? 0);
+      const gv = Number(finalJugada.goles_visitante ?? 0);
+      const pl = Number(finalJugada.penales_local ?? 0);
+      const pv = Number(finalJugada.penales_visitante ?? 0);
+      const gLoc = gl > gv || (gl === gv && pl > pv);
+      campeonId = gLoc ? finalJugada.local_id : finalJugada.visitante_id;
+      subcampeonId = gLoc ? finalJugada.visitante_id : finalJugada.local_id;
+      campeonNombre = (state.clubes || []).find((c) => c.id === campeonId)?.nombre || campeonNombre;
+      subcampeonNombre = (state.clubes || []).find((c) => c.id === subcampeonId)?.nombre || subcampeonNombre;
+      mvpFinal = extraerMvpPartido(finalJugada);
+    } else {
+      const ultPart = partComp.filter((p) => p.jugado).slice(-1)[0];
+      mvpFinal = extraerMvpPartido(ultPart);
+    }
+
+    const totalEq = tablaOrd.length;
+    const codComp = String(comp.codigo_externo || '');
+    const esSegunda = codComp === 'PRIMERA_NACIONAL';
+    const esPrimera = ['LIGA_PROFESIONAL', 'TORNEO_APERTURA', 'TORNEO_CLAUSURA'].includes(codComp);
+
+    const resumenHumanos = humanosEnComp.map((hc) => {
+      const idx = tablaOrd.findIndex((r) => r.club_id === hc.id);
+      const puesto = idx >= 0 ? idx + 1 : totalEq;
+      const fila = tablaMap.get(hc.id) || { pj: 0, pg: 0, pe: 0, pp: 0, gf: 0, gc: 0, puntos: 0, xg_favor: 0 };
+      const esCampeon = campeonId === hc.id;
+      const ascendio = esSegunda && puesto <= 2;
+      const descendio = esPrimera && totalEq >= 4 && puesto > totalEq - 2;
+      const superoExpectativa = !esCampeon && puesto <= Math.max(2, Math.ceil(totalEq * 0.25));
+      const instancia = finalJugada
+        ? esCampeon
+          ? 'Campeón'
+          : subcampeonId === hc.id
+          ? 'Subcampeón'
+          : `${puesto}° general`
+        : `${puesto}° / ${totalEq}`;
+      const comentario = generarComentarioCierreCompeticion({
+        esCampeon,
+        ascendio,
+        descendio,
+        puesto,
+        totalEquipos: totalEq,
+        instancia,
+        superoExpectativa,
+      });
+      const premioCobrado = esCampeon
+        ? Math.round((Number(comp.premio_campeon || 900000)))
+        : Math.max(100000, Math.round(Number(comp.premio_campeon || 600000) * Math.max(0.15, (totalEq - puesto + 1) / Math.max(1, totalEq))));
+      const deltaSocios = esCampeon ? 420 : ascendio ? 350 : descendio ? -210 : superoExpectativa ? 160 : puesto <= Math.ceil(totalEq / 2) ? 45 : -60;
+      const deltaMoral = esCampeon ? 15 : ascendio ? 12 : descendio ? -12 : superoExpectativa ? 7 : puesto <= Math.ceil(totalEq / 2) ? 2 : -5;
+      return {
+        club_id: hc.id,
+        club_nombre: hc.nombre,
+        puesto,
+        instancia,
+        pj: fila.pj,
+        pg: fila.pg,
+        pe: fila.pe,
+        pp: fila.pp,
+        gf: fila.gf,
+        gc: fila.gc,
+        xg_total: Number(Number(fila.xg_favor || 0).toFixed(2)),
+        goleador_club: calcularGoleadorClubEnPartidos(hc.id, partComp.filter((p) => p.jugado)),
+        premio_cobrado: premioCobrado,
+        delta_socios: deltaSocios,
+        delta_moral: deltaMoral,
+        tono: comentario.tono,
+        mensaje: comentario.mensaje,
+      };
+    });
+
+    actas.push({
+      id_cierre: `comp_${comp.id}_T${tempAct}`,
+      competicion_id: comp.id,
+      competicion_nombre: obtenerNombreCompeticion(comp),
+      temporada: tempAct,
+      campeon_id: campeonId,
+      campeon_nombre: campeonNombre,
+      subcampeon_id: subcampeonId,
+      subcampeon_nombre: subcampeonNombre,
+      mvp: mvpFinal,
+      resumen_humanos: resumenHumanos,
+      creado_en: new Date().toISOString(),
+    });
+  }
+
+  // También verificar copas de Pretemporada terminadas
+  const torneosPre = state.sala?.config_competiciones?.pretemporada_torneos?.[tempAct] || {};
+  for (const torneo of Object.values(torneosPre)) {
+    if (!torneo || !torneo.id) continue;
+    const partsPre = Array.isArray(torneo.partidos) ? torneo.partidos : [];
+    if (partsPre.length === 0 || !partsPre.every((p) => p.jugado)) continue;
+    const idsHum = (torneo.humanos_ids || []).filter((hid) => (state.clubes || []).some((c) => c.id === hid && c.es_humano));
+    if (idsHum.length === 0) continue;
+    const tablaMap = new Map(
+      (torneo.equipos || []).map((e) => [e.id, { club_id: e.id, nombre: e.nombre, pj: 0, pg: 0, pe: 0, pp: 0, gf: 0, gc: 0, puntos: 0, xg_favor: 0 }])
+    );
+    for (const p of partsPre) {
+      const loc = tablaMap.get(p.local_id);
+      const vis = tablaMap.get(p.visitante_id);
+      if (!loc || !vis) continue;
+      const gl = Number(p.goles_local ?? p.gL ?? 0);
+      const gv = Number(p.goles_visitante ?? p.gV ?? 0);
+      const xg = obtenerResumenXgPartido(p) || { xg_local: 0, xg_visitante: 0 };
+      loc.pj += 1; vis.pj += 1;
+      loc.gf += gl; loc.gc += gv;
+      vis.gf += gv; vis.gc += gl;
+      loc.xg_favor += Number(xg.xg_local || 0);
+      vis.xg_favor += Number(xg.xg_visitante || 0);
+      if (gl > gv) { loc.pg += 1; loc.puntos += 3; vis.pp += 1; }
+      else if (gv > gl) { vis.pg += 1; vis.puntos += 3; loc.pp += 1; }
+      else { loc.pe += 1; vis.pe += 1; loc.puntos += 1; vis.puntos += 1; }
+    }
+    const tablaOrd = ordenarTabla(Array.from(tablaMap.values()));
+    const totalEq = tablaOrd.length;
+    const ult = partsPre.slice(-1)[0];
+    const resumenHumanos = idsHum.map((hid) => {
+      const hc = (state.clubes || []).find((c) => c.id === hid);
+      const idx = tablaOrd.findIndex((r) => r.club_id === hid);
+      const puesto = idx >= 0 ? idx + 1 : totalEq;
+      const fila = tablaMap.get(hid) || { pj: 0, pg: 0, pe: 0, pp: 0, gf: 0, gc: 0, xg_favor: 0 };
+      const esCampeon = puesto === 1;
+      const com = generarComentarioCierreCompeticion({
+        esCampeon,
+        ascendio: false,
+        descendio: false,
+        puesto,
+        totalEquipos: totalEq,
+        instancia: esCampeon ? 'Campeón' : `${puesto}° / ${totalEq}`,
+        superoExpectativa: !esCampeon && puesto === 2,
+      });
+      return {
+        club_id: hid,
+        club_nombre: hc?.nombre || 'Club',
+        puesto,
+        instancia: esCampeon ? 'Campeón' : `${puesto}° / ${totalEq}`,
+        pj: fila.pj,
+        pg: fila.pg,
+        pe: fila.pe,
+        pp: fila.pp,
+        gf: fila.gf,
+        gc: fila.gc,
+        xg_total: Number(Number(fila.xg_favor || 0).toFixed(2)),
+        goleador_club: calcularGoleadorClubEnPartidos(hid, partsPre),
+        premio_cobrado: esCampeon ? Number(torneo.premio_campeon || 250000) : 75000,
+        delta_socios: esCampeon ? 120 : puesto === 2 ? 40 : -15,
+        delta_moral: esCampeon ? 10 : puesto === 2 ? 4 : -2,
+        tono: com.tono,
+        mensaje: com.mensaje,
+      };
+    });
+    actas.push({
+      id_cierre: `pre_${torneo.id}_T${tempAct}`,
+      competicion_id: torneo.id,
+      competicion_nombre: torneo.titulo || 'Copa de Pretemporada',
+      temporada: tempAct,
+      campeon_id: tablaOrd[0]?.club_id || null,
+      campeon_nombre: tablaOrd[0]?.nombre || 'Por definir',
+      subcampeon_id: tablaOrd[1]?.club_id || null,
+      subcampeon_nombre: tablaOrd[1]?.nombre || 'Por definir',
+      mvp: extraerMvpPartido(ult),
+      resumen_humanos: resumenHumanos,
+      creado_en: new Date().toISOString(),
+    });
+  }
+  return actas;
+}
+
+async function generarYGuardarCierresDesdeTransmision(tvSnapshot = null) {
+  if (!state.sala) return;
+  const tv = tvSnapshot || state.sala?.config_competiciones?.transmision_vivo;
+  const esPre = Boolean(tv?.es_pretemporada && Array.isArray(tv?.pretemporada_partidos));
+  const partidosTv = esPre
+    ? (tv.pretemporada_partidos || [])
+    : (Array.isArray(tv?.partido_ids) ? tv.partido_ids : [])
+        .map((id) => (state.partidos || []).find((p) => p.id === id))
+        .filter((p) => p && p.jugado);
+
+  const nuevosDuelos = [];
+  for (const p of partidosTv) {
+    const d = calcularResumenDueloHumano(p);
+    if (d) nuevosDuelos.push(d);
+  }
+  const nuevasActas = calcularActasCierreCompeticion(partidosTv);
+  if (nuevosDuelos.length === 0 && nuevasActas.length === 0) return;
+
+  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+    const prevComp = Array.isArray(cfg.cierres_competiciones) ? cfg.cierres_competiciones : [];
+    const idsComp = new Set(prevComp.map((x) => String(x?.id_cierre || '')));
+    for (const a of nuevasActas) {
+      if (!idsComp.has(String(a.id_cierre))) {
+        prevComp.push(a);
+        idsComp.add(String(a.id_cierre));
+      }
+    }
+    cfg.cierres_competiciones = prevComp.slice(-30);
+
+    const prevDuelos = Array.isArray(cfg.cierres_duelos) ? cfg.cierres_duelos : [];
+    const idsDuelos = new Set(prevDuelos.map((x) => String(x?.id_cierre || '')));
+    for (const d of nuevosDuelos) {
+      if (!idsDuelos.has(String(d.id_cierre))) {
+        prevDuelos.push(d);
+        idsDuelos.add(String(d.id_cierre));
+      }
+    }
+    cfg.cierres_duelos = prevDuelos.slice(-40);
+    return cfg;
+  });
+}
+
+function abrirModalCierreCompeticion(acta) {
+  if (!acta) return;
+  const miId = String(state.miClubId || '');
+  const html = `
+    <div class="space-y-4">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <p class="text-[10px] font-bold uppercase tracking-wider text-amber-300">Acta Oficial de Cierre · T${Number(acta.temporada || 1)}</p>
+          <h3 class="font-display text-xl sm:text-2xl font-bold text-white">${esc(acta.competicion_nombre || 'Competición')}</h3>
+          <p class="text-xs text-slate-300 mt-0.5">
+            Campeón: <strong class="text-emerald-300">${esc(acta.campeon_nombre || 'Por definir')}</strong> ·
+            Subcampeón: <strong class="text-sky-300">${esc(acta.subcampeon_nombre || 'Por definir')}</strong>
+          </p>
+        </div>
+        <button id="cerrar-modal-cierre-comp" type="button" class="min-w-[38px] min-h-[38px] rounded-xl bg-panel text-slate-300 text-sm font-bold">✕</button>
+      </div>
+
+      ${
+        acta.mvp?.nombre
+          ? `<div class="p-3 rounded-xl bg-amber-950/35 border border-amber-500/40 flex items-center justify-between gap-2 text-xs">
+              <div>
+                <p class="text-[10px] uppercase tracking-wider font-bold text-amber-300">MVP del cierre</p>
+                <p class="font-semibold text-white">${esc(acta.mvp.nombre)} <span class="text-slate-400">(${esc(acta.mvp.pos || 'MED')}${acta.mvp.club_nombre ? ` · ${esc(acta.mvp.club_nombre)}` : ''})</span></p>
+              </div>
+              <span class="font-mono font-bold text-amber-300 text-sm">${Number(acta.mvp.nota || 7).toFixed(1)}</span>
+            </div>`
+          : ''
+      }
+
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[52vh] overflow-y-auto pr-1">
+        ${(Array.isArray(acta.resumen_humanos) ? acta.resumen_humanos : [])
+          .map((r) => {
+            const esMio = String(r.club_id) === miId;
+            const borde = esMio
+              ? 'bg-emerald-950/35 border-emerald-500/50'
+              : 'bg-panel/75 border-white/10';
+            const badgeColor =
+              r.tono === 'CAMPEON' || r.tono === 'ASCENSO'
+                ? 'bg-emerald-500/25 text-emerald-200'
+                : r.tono === 'CARGADA'
+                ? 'bg-rose-500/25 text-rose-200'
+                : 'bg-sky-500/20 text-sky-200';
+            return `<div class="p-3.5 rounded-xl border ${borde} space-y-2 text-xs">
+              <div class="flex items-start justify-between gap-2">
+                <div class="min-w-0">
+                  <p class="font-bold text-white truncate">${esc(r.club_nombre)} ${esMio ? '<span class="text-[10px] text-emerald-300 font-semibold">(Tu club)</span>' : ''}</p>
+                  <span class="inline-block mt-0.5 px-2 py-0.5 rounded-md text-[10px] font-bold ${badgeColor}">${esc(r.instancia || `${r.puesto}°`)}</span>
+                </div>
+                <span class="font-mono text-[11px] text-slate-300 tabular-nums shrink-0">${r.pg}-${r.pe}-${r.pp} (${r.pj} PJ)</span>
+              </div>
+              <p class="text-[11px] text-slate-200 leading-snug italic">"${esc(r.mensaje || '')}"</p>
+              <div class="grid grid-cols-2 gap-1.5 text-[10px] font-mono text-slate-300 tabular-nums pt-1 border-t border-white/10">
+                <span>GF-GC: <strong class="text-white">${r.gf}-${r.gc}</strong></span>
+                <span>xG favor: <strong class="text-emerald-300">${Number(r.xg_total || 0).toFixed(2)}</strong></span>
+                <span class="col-span-2 truncate">Goleador: <strong class="text-amber-200">${esc(r.goleador_club || 'Sin goles')}</strong></span>
+                <span>Premio: <strong class="text-emerald-300">+${formatoDinero(r.premio_cobrado || 0)}</strong></span>
+                <span>Socios/Moral: <strong class="${Number(r.delta_socios) >= 0 ? 'text-emerald-300' : 'text-rose-300'}">${Number(r.delta_socios) >= 0 ? '+' : ''}${r.delta_socios} / ${Number(r.delta_moral) >= 0 ? '+' : ''}${r.delta_moral}</strong></span>
+              </div>
+            </div>`;
+          })
+          .join('')}
+      </div>
+
+      <button id="btn-ok-cierre-comp" type="button" class="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
+        Entendido
+      </button>
+    </div>
+  `;
+  abrirModal(html, { ancho: 'wide' });
+  const close = () => cerrarModal();
+  document.getElementById('cerrar-modal-cierre-comp').onclick = close;
+  document.getElementById('btn-ok-cierre-comp').onclick = close;
+}
+
+function abrirModalCierreDuelo(duelo) {
+  if (!duelo) return;
+  const miId = String(state.miClubId || '');
+  const soyLocal = miId === String(duelo.local_id);
+  const soyVis = miId === String(duelo.visitante_id);
+  const hayGanador = Boolean(duelo.ganador_id);
+  const soyGanador = hayGanador && miId === String(duelo.ganador_id);
+  const frase = !hayGanador
+    ? duelo.frase_empate
+    : soyLocal || soyVis
+    ? soyGanador
+      ? duelo.frase_ganador
+      : duelo.frase_perdedor
+    : duelo.frase_ganador;
+
+  const html = `
+    <div class="space-y-4">
+      <div class="flex items-start justify-between gap-2">
+        <div>
+          <p class="text-[10px] font-bold uppercase tracking-wider text-sky-300">${esc(duelo.competicion_nombre || 'Duelo entre Usuarios')} · J${Number(duelo.jornada || 1)}</p>
+          <h3 class="font-display text-xl font-bold text-white">Final del Cruce entre Presidentes</h3>
+        </div>
+        <button id="cerrar-modal-cierre-duelo" type="button" class="min-w-[38px] min-h-[38px] rounded-xl bg-panel text-slate-300 text-sm font-bold">✕</button>
+      </div>
+
+      ${duelo.es_clasico ? `<div class="inline-flex px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[11px] font-bold">🔥 ${esc(duelo.rivalidad_etiqueta || 'Clásico')}</div>` : ''}
+
+      <div class="p-4 rounded-2xl bg-panel/80 border border-white/10 flex items-center justify-between gap-3">
+        <div class="flex-1 min-w-0">
+          <p class="font-bold text-white text-sm truncate">${esc(duelo.local_nombre)}</p>
+          <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_local || 0).toFixed(2)}</p>
+        </div>
+        <div class="px-4 py-2 rounded-xl bg-canvas border border-emerald-500/40 text-center shrink-0 tabular-nums">
+          <p class="font-mono text-2xl font-bold text-emerald-400">${Number(duelo.goles_local ?? 0)} - ${Number(duelo.goles_visitante ?? 0)}</p>
+          ${duelo.penales_local != null ? `<p class="text-[10px] font-mono text-amber-300">(${duelo.penales_local}-${duelo.penales_visitante} pen)</p>` : `<p class="text-[10px] font-mono text-slate-400">FINAL</p>`}
+        </div>
+        <div class="flex-1 min-w-0 text-right">
+          <p class="font-bold text-white text-sm truncate">${esc(duelo.visitante_nombre)}</p>
+          <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_visitante || 0).toFixed(2)}</p>
+        </div>
+      </div>
+
+      ${
+        duelo.mvp?.nombre
+          ? `<div class="p-3 rounded-xl bg-amber-950/35 border border-amber-500/35 flex items-center justify-between gap-2 text-xs">
+              <div>
+                <p class="text-[10px] font-bold uppercase text-amber-300">MVP del partido</p>
+                <p class="font-semibold text-white">${esc(duelo.mvp.nombre)} <span class="text-slate-400">(${esc(duelo.mvp.pos || 'MED')})</span></p>
+              </div>
+              <span class="font-mono font-bold text-amber-300">${Number(duelo.mvp.nota || 7).toFixed(1)}</span>
+            </div>`
+          : ''
+      }
+
+      <p class="p-3 rounded-xl bg-canvas/70 border border-white/10 text-xs text-slate-200 italic">"${esc(frase || '')}"</p>
+
+      <button id="btn-ok-cierre-duelo" type="button" class="w-full min-h-[44px] rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold">
+        Cerrar resumen
+      </button>
+    </div>
+  `;
+  abrirModal(html);
+  const close = () => cerrarModal();
+  document.getElementById('cerrar-modal-cierre-duelo').onclick = close;
+  document.getElementById('btn-ok-cierre-duelo').onclick = close;
+}
+
+function abrirModalUltimoCierre() {
+  const actas = obtenerCierresCompeticionesSala(state.sala);
+  const duelos = obtenerCierresDuelosSala(state.sala);
+  const ultComp = actas[actas.length - 1] || null;
+  const ultDuelo = duelos[duelos.length - 1] || null;
+  if (!ultComp && !ultDuelo) {
+    toast('Todavía no hay cierres registrados en esta sala.', 'info');
+    return;
+  }
+  if (ultComp && ultDuelo) {
+    const tComp = Date.parse(ultComp.creado_en || '') || 0;
+    const tDuelo = Date.parse(ultDuelo.creado_en || '') || 0;
+    if (tComp >= tDuelo) abrirModalCierreCompeticion(ultComp);
+    else abrirModalCierreDuelo(ultDuelo);
+  } else if (ultComp) {
+    abrirModalCierreCompeticion(ultComp);
+  } else {
+    abrirModalCierreDuelo(ultDuelo);
+  }
+}
+
+function verificarYMostrarCierresPendientes() {
+  if (!state.sala) return false;
+  // Prohibido mostrar cierres antes del minuto 90 del relato en vivo (anti-spoiler)
+  if (isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90) return false;
+  const rootModal = document.getElementById('modal-root');
+  if (rootModal && !rootModal.classList.contains('hidden')) return false;
+
+  const vistos = leerCierresVistosUsuario();
+  const actas = obtenerCierresCompeticionesSala(state.sala);
+  for (let i = actas.length - 1; i >= 0; i--) {
+    const a = actas[i];
+    if (a?.id_cierre && !vistos.has(String(a.id_cierre))) {
+      marcarCierreVistoUsuario(a.id_cierre);
+      abrirModalCierreCompeticion(a);
+      return true;
+    }
+  }
+  const duelos = obtenerCierresDuelosSala(state.sala);
+  for (let i = duelos.length - 1; i >= 0; i--) {
+    const d = duelos[i];
+    if (d?.id_cierre && !vistos.has(String(d.id_cierre))) {
+      marcarCierreVistoUsuario(d.id_cierre);
+      abrirModalCierreDuelo(d);
+      return true;
+    }
+  }
+  return false;
+}
+
 async function finalizarTransmisionEnVivo() {
   if (!state.sala) return;
   if (state.vivoTimerId) {
     clearInterval(state.vivoTimerId);
     state.vivoTimerId = null;
   }
+  const tvSnap = state.sala?.config_competiciones?.transmision_vivo || null;
+  await generarYGuardarCierresDesdeTransmision(tvSnap);
   await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
     if (cfg.transmision_vivo) {
       cfg.transmision_vivo = { ...cfg.transmision_vivo, duracion_ms: 0 };
@@ -9332,6 +10182,7 @@ async function finalizarTransmisionEnVivo() {
   }
   cerrarModal();
   await abrirSala(state.sala.id);
+  verificarYMostrarCierresPendientes();
 }
 
 function abrirModalTransmisionEnVivo() {
@@ -9717,6 +10568,7 @@ function abrirModalTransmisionEnVivo() {
     if (minNow >= 90 && state.vivoTimerId) {
       clearInterval(state.vivoTimerId);
       state.vivoTimerId = null;
+      generarYGuardarCierresDesdeTransmision(tv).catch(() => {});
     }
   }, 1000);
 }
@@ -13825,6 +14677,87 @@ async function abrirSala(salaId) {
       toast(`Carpeta de Deseados: ${alertasCarpeta.length} alerta(s) (${alertasCarpeta[0].detalle})`);
     }
   }
+  // Verificar si hay un cierre de competición o duelo humano pendiente (solo si ya pasó el min 90)
+  verificarYMostrarCierresPendientes();
+}
+
+function obtenerPayloadPresenciaSala() {
+  return {
+    club_id: state.miClubId ? String(state.miClubId) : null,
+    token: String(MANAGER_TOKEN || ''),
+    user_id: obtenerUsuarioAuthId() || null,
+    online_at: new Date().toISOString(),
+  };
+}
+
+function usuarioClubEstaOnline(club) {
+  if (!club) return false;
+  const cid = String(club.id || '');
+  if (state.miClubId && cid === String(state.miClubId)) return true;
+  if (Array.isArray(state.onlineClubIds) && state.onlineClubIds.includes(cid)) return true;
+  if (club.manager_token && Array.isArray(state.onlineTokens) && state.onlineTokens.includes(String(club.manager_token))) return true;
+  return false;
+}
+
+function renderStripEstadoUsuariosHTML() {
+  const humanos = (Array.isArray(state.clubes) ? state.clubes : []).filter((c) => c && c.es_humano);
+  if (humanos.length === 0) return '';
+  const items = humanos
+    .map((c) => {
+      const esMio = state.miClubId && String(c.id) === String(state.miClubId);
+      const online = usuarioClubEstaOnline(c);
+      const esAuto = Boolean(obtenerDirectivaPresidente(c).modo_vacaciones);
+      const listo = Boolean(c.listo_siguiente_jornada || esAuto);
+      return `<div class="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border ${esMio ? 'bg-emerald-950/30 border-emerald-500/35' : 'bg-panel/75 border-white/10'} text-[11px] shrink-0">
+        <span class="w-2 h-2 rounded-full ${online ? 'bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.7)]' : 'bg-slate-500'}" title="${online ? 'Online' : 'Desconectado'}"></span>
+        <span class="font-semibold text-white truncate max-w-[115px]">${esc(c.nombre || 'Club')}</span>
+        <span class="text-[10px] font-medium ${online ? 'text-emerald-300' : 'text-slate-400'}">${online ? 'Online' : 'Desc.'}</span>
+        <span class="text-slate-600">|</span>
+        ${
+          listo
+            ? `<span class="text-[10px] font-bold text-emerald-300">${esAuto ? '✓ Auto' : '✓ Listo'}</span>`
+            : `<span class="text-[10px] font-semibold text-amber-300">◷ Pend.</span>`
+        }
+      </div>`;
+    })
+    .join('');
+
+  return `<div id="strip-estado-usuarios" class="p-2 rounded-xl bg-surface border border-white/10 flex items-center gap-2 overflow-x-auto no-scrollbar">
+    <span class="text-[10px] font-bold uppercase tracking-wider text-slate-400 px-1 shrink-0">Sala en vivo:</span>
+    ${items}
+  </div>`;
+}
+
+function actualizarStripEstadoUsuariosDOM() {
+  const el = document.getElementById('strip-estado-usuarios');
+  if (!el) return;
+  const wrap = document.createElement('div');
+  wrap.innerHTML = renderStripEstadoUsuariosHTML();
+  if (wrap.firstElementChild) {
+    el.replaceWith(wrap.firstElementChild);
+  }
+}
+
+function sincronizarPresenciaDesdeChannel(ch) {
+  if (!ch || typeof ch.presenceState !== 'function') return;
+  try {
+    const pState = ch.presenceState() || {};
+    const ids = new Set();
+    const toks = new Set();
+    if (state.miClubId) ids.add(String(state.miClubId));
+    if (MANAGER_TOKEN) toks.add(String(MANAGER_TOKEN));
+    for (const metas of Object.values(pState)) {
+      for (const m of Array.isArray(metas) ? metas : []) {
+        if (m?.club_id) ids.add(String(m.club_id));
+        if (m?.token) toks.add(String(m.token));
+      }
+    }
+    state.onlineClubIds = Array.from(ids);
+    state.onlineTokens = Array.from(toks);
+    actualizarStripEstadoUsuariosDOM();
+  } catch {
+    // ignorar si el canal no está listo
+  }
 }
 
 let realtimeDebounceTimer = null;
@@ -13840,8 +14773,14 @@ function suscribirRealtimeSala(salaId) {
       }
     }, 180);
   };
-  state.realtimeChannel = sbClient
-    .channel(`sala_${salaId}`)
+  const presenceKey = String(state.miClubId || MANAGER_TOKEN || uuid());
+  const ch = sbClient.channel(`sala_${salaId}`, {
+    config: { presence: { key: presenceKey } },
+  });
+  state.realtimeChannel = ch
+    .on('presence', { event: 'sync' }, () => sincronizarPresenciaDesdeChannel(ch))
+    .on('presence', { event: 'join' }, () => sincronizarPresenciaDesdeChannel(ch))
+    .on('presence', { event: 'leave' }, () => sincronizarPresenciaDesdeChannel(ch))
     .on('postgres_changes', { event: '*', schema: 'public', table: 'salas', filter: `id=eq.${salaId}` }, recargarSalaActiva)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'competiciones', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
     .on('postgres_changes', { event: '*', schema: 'public', table: 'partidos', filter: `sala_id=eq.${salaId}` }, recargarSalaActiva)
@@ -13853,7 +14792,16 @@ function suscribirRealtimeSala(salaId) {
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_liga', filter: `sala_id=eq.${salaId}` }, (payload) => {
       if (state.sala?.id === salaId) recibirMensajeChatRealtime(payload?.new);
     })
-    .subscribe();
+    .subscribe(async (status) => {
+      if (status === 'SUBSCRIBED') {
+        try {
+          await ch.track(obtenerPayloadPresenciaSala());
+        } catch {
+          // presencia opcional
+        }
+        sincronizarPresenciaDesdeChannel(ch);
+      }
+    });
 }
 
 function puedeEliminarSala() {
@@ -27543,6 +28491,7 @@ function renderResumen() {
   root.innerHTML = `
     <div class="space-y-3">
       ${cuentaBarRes}
+      ${renderStripEstadoUsuariosHTML()}
       <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface border border-white/10">
         <button type="button" data-inicio-subtab="resumen" class="btn-inicio-subtab min-h-[40px] px-2 rounded-lg text-[11px] sm:text-xs font-semibold truncate transition-colors ${inicioSubtab === 'resumen' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'}">Resumen</button>
         <button type="button" data-inicio-subtab="pretemporada_vivo" class="btn-inicio-subtab min-h-[40px] px-2 rounded-lg text-[11px] sm:text-xs font-semibold truncate transition-colors ${inicioSubtab === 'pretemporada_vivo' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'}">Pretemp. / Vivo${badgePreVivo ? ` (${badgePreVivo})` : ''}</button>
@@ -30141,13 +31090,18 @@ function renderCompeticiones() {
             <h3 class="font-display text-xl font-bold text-white">Salón de la Fama · FutCel</h3>
             <p class="text-[11px] text-slate-400">Leyendas históricas de cada club y récords absolutos de la liga.</p>
           </div>
-          <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-panel border border-white/10">
-            <button type="button" data-hall-sub="club" class="btn-hall-sub min-h-[40px] px-3 rounded-lg text-xs font-semibold ${hallModo === 'club' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
-              Leyendas del Club
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" id="btn-ver-ultimo-cierre" class="min-h-[40px] px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-xs font-bold shrink-0">
+              Ver último cierre
             </button>
-            <button type="button" data-hall-sub="competicion" class="btn-hall-sub min-h-[40px] px-3 rounded-lg text-xs font-semibold ${hallModo === 'competicion' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
-              Récords de Liga
-            </button>
+            <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-panel border border-white/10">
+              <button type="button" data-hall-sub="club" class="btn-hall-sub min-h-[40px] px-3 rounded-lg text-xs font-semibold ${hallModo === 'club' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
+                Leyendas del Club
+              </button>
+              <button type="button" data-hall-sub="competicion" class="btn-hall-sub min-h-[40px] px-3 rounded-lg text-xs font-semibold ${hallModo === 'competicion' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
+                Récords de Liga
+              </button>
+            </div>
           </div>
         </div>
 
@@ -30908,6 +31862,11 @@ function renderCompeticiones() {
       renderCompeticiones();
     };
   });
+
+  const btnUltCierre = document.getElementById('btn-ver-ultimo-cierre');
+  if (btnUltCierre) {
+    btnUltCierre.onclick = () => abrirModalUltimoCierre();
+  }
 
   const selHallClub = document.getElementById('sel-hall-club');
   if (selHallClub) {
@@ -33731,6 +34690,10 @@ function renderClub() {
     const desbloqueoManual = tempCargo >= 2;
     const tipoSol = state.solicitudAfiliadoTipo === 'MECENAS' ? 'MECENAS' : 'FILIAL';
     const recsAfil = generarRecomendacionesAfiliados(club, tipoSol);
+    const cuposAf = contarCuposAfiliadosClub(club);
+    const cupoLlenoSol =
+      (tipoSol === 'FILIAL' && cuposAf.filiales >= MAX_FILIALES_CLUB) ||
+      (tipoSol === 'MECENAS' && cuposAf.mecenas >= MAX_MECENAS_CLUB);
     const catalogoSugerencias = [
       ...(state.clubes || [])
         .filter((c) => c && c.id !== club.id)
@@ -33742,6 +34705,7 @@ function renderClub() {
           liga: c.liga || 'Liga Local',
           reputacion: calcularReputacionClub(c),
           es_extranjero: (c.pais || 'Argentina') !== (club.pais || 'Argentina'),
+          es_humano: Boolean(c.es_humano),
         })),
       ...(Array.isArray(state.catalogo?.clubes) ? state.catalogo.clubes : []).slice(0, 60).map((cc) => ({
         key: `cat::${cc.codigo || cc.nombre}`,
@@ -33751,6 +34715,7 @@ function renderClub() {
         liga: cc.liga || 'Liga Internacional',
         reputacion: Number(cc.reputacion || cc.ranking || 70),
         es_extranjero: (cc.pais || 'Internacional') !== (club.pais || 'Argentina'),
+        es_humano: false,
       })),
     ];
 
@@ -33776,13 +34741,17 @@ function renderClub() {
             dTab === 'afiliados'
               ? `<div class="space-y-4">
                   <div class="space-y-2">
-                    <div class="flex items-center justify-between text-xs">
+                    <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <h4 class="font-bold text-white">Acuerdos Vigentes</h4>
-                      <span class="font-mono text-slate-400">Temporadas en el cargo: <strong class="${desbloqueoManual ? 'text-emerald-300' : 'text-amber-300'}">${tempCargo} / 2</strong></span>
+                      <div class="flex flex-wrap items-center gap-1.5 font-mono tabular-nums text-[11px]">
+                        <span class="px-2 py-0.5 rounded-lg ${cuposAf.filiales >= MAX_FILIALES_CLUB ? 'bg-rose-950/60 border border-rose-500/40 text-rose-200' : 'bg-panel border border-white/10 text-amber-200'}">Filiales ${cuposAf.filiales}/${MAX_FILIALES_CLUB}</span>
+                        <span class="px-2 py-0.5 rounded-lg ${cuposAf.mecenas >= MAX_MECENAS_CLUB ? 'bg-rose-950/60 border border-rose-500/40 text-rose-200' : 'bg-panel border border-white/10 text-emerald-200'}">Mecenas ${cuposAf.mecenas}/${MAX_MECENAS_CLUB}</span>
+                        <span class="text-slate-400">Temp: <strong class="text-emerald-300">${tempCargo}</strong></span>
+                      </div>
                     </div>
                     ${
                       acuerdosAct.length === 0
-                        ? `<p class="p-3.5 rounded-xl bg-panel/50 border border-white/10 text-xs text-slate-400">Aún no tienes convenios de Filial ni Mecenas. Solicita uno a la directiva abajo.</p>`
+                        ? `<p class="p-3.5 rounded-xl bg-panel/50 border border-white/10 text-xs text-slate-400">Aún no tienes convenios de Filial ni Mecenas. Solicita o negocia uno abajo.</p>`
                         : `<div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                             ${acuerdosAct
                               .map((a) => `
@@ -33795,16 +34764,17 @@ function renderClub() {
                                   <p class="text-[11px] text-slate-300 tabular-nums">
                                     ${
                                       a.tipo === 'MECENAS'
-                                        ? `Recibes <strong class="text-emerald-300">+${formatoDinero(a.cuota_anual)}/año</strong> + amistoso <strong class="text-emerald-300">+${formatoDinero(a.amistoso_anual_rec || 0)}</strong>`
-                                        : `Pagas <strong class="text-rose-300">-${formatoDinero(a.cuota_anual)}/año</strong> · 1ª opción de compra`
+                                        ? `Recibes <strong class="text-emerald-300">+${formatoDinero(a.cuota_anual)}/año</strong>${Number(a.amistoso_anual_rec || 0) > 0 ? ` + amistoso <strong class="text-emerald-300">+${formatoDinero(a.amistoso_anual_rec)}</strong>` : ''}`
+                                        : `Cuota <strong class="text-rose-300">-${formatoDinero(a.cuota_anual)}/año</strong>${Number(a.amistoso_anual_rec || 0) > 0 ? ` · amistoso +${formatoDinero(a.amistoso_anual_rec)}` : ''}`
                                     }
                                   </p>
                                   <p class="text-[10px] text-slate-400">
-                                    ${
-                                      a.tipo === 'MECENAS'
-                                        ? `Cesiones sin cargo${a.comparte_ojeo ? ' · Ojeo compartido' : ''}${a.mejora_entrenamiento ? ' · Mejora entrenamiento' : ''}`
-                                        : `Cesiones con repesca${a.es_extranjero ? ' · Liga ext. flexible (730d = doble nac.)' : ''}`
-                                    }
+                                    ${[
+                                      a.permite_cesiones !== false ? 'Cesiones habilitadas' : 'Sin cesiones',
+                                      a.primera_opcion_compra ? '1ª opción de compra' : '',
+                                      a.comparte_ojeo ? 'Ojeo compartido' : '',
+                                      a.es_extranjero ? 'Ext. (730d = doble nac.)' : '',
+                                    ].filter(Boolean).join(' · ')}
                                   </p>
                                 </div>`)
                               .join('')}
@@ -33815,23 +34785,26 @@ function renderClub() {
                   <div class="p-3.5 rounded-xl bg-panel/60 border border-white/10 space-y-3">
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       <button type="button" data-tipo-sol="FILIAL" class="btn-sol-af-tipo min-h-[44px] px-3 rounded-xl text-xs font-bold ${tipoSol === 'FILIAL' ? 'bg-amber-500 text-slate-950' : 'bg-canvas border border-white/10 text-slate-200'}">
-                        Pedir nuevo Filial (abajo)
+                        Filiales (abajo) · ${cuposAf.filiales}/${MAX_FILIALES_CLUB}
                       </button>
                       <button type="button" data-tipo-sol="MECENAS" class="btn-sol-af-tipo min-h-[44px] px-3 rounded-xl text-xs font-bold ${tipoSol === 'MECENAS' ? 'bg-emerald-600 text-white' : 'bg-canvas border border-white/10 text-slate-200'}">
-                        Pedir nuevo Mecenas (arriba)
+                        Mecenas (arriba) · ${cuposAf.mecenas}/${MAX_MECENAS_CLUB}
                       </button>
                     </div>
                     <p class="text-[11px] text-slate-400">
                       ${
                         tipoSol === 'FILIAL'
-                          ? 'Recomendaciones de la directiva para ceder juveniles, asegurar primera opción de compra y sumar residencia extranjera.'
-                          : 'Recomendaciones de clubes superiores para recibir cedidos a costo cero, cobrar cuota anual + amistoso y compartir ojeo.'
+                          ? 'Recomendaciones de la directiva para ceder juveniles, primera opción de compra y residencia extranjera. Máximo 3 filiales.'
+                          : 'Recomendaciones de clubes superiores para cesiones, cuota anual + amistoso y ojeo compartido. Máximo 2 mecenas.'
                       }
                     </p>
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       ${recsAfil
-                        .map((cand, idx) => `
-                          <div class="p-3 rounded-xl bg-canvas/85 border border-white/10 space-y-2 text-xs">
+                        .map((cand, idx) => {
+                          const bloqueo = obtenerConvenioHumanoExistente(cand.club_id, club.id);
+                          const disabledRec = Boolean(bloqueo || cupoLlenoSol);
+                          return `
+                          <div class="p-3 rounded-xl bg-canvas/85 border ${bloqueo ? 'border-rose-500/35' : 'border-white/10'} space-y-2 text-xs">
                             <div class="flex items-start justify-between gap-2">
                               <div class="min-w-0">
                                 <p class="font-bold text-white truncate">${esc(cand.club_nombre)}</p>
@@ -33846,30 +34819,47 @@ function renderClub() {
                                   : `Cuota -${formatoDinero(cand.cuota_anual)}/año${cand.es_extranjero ? ' · Residencia 730d' : ''}`
                               }
                             </p>
-                            <button type="button" data-firmar-idx="${idx}" class="btn-firmar-af-rec w-full min-h-[38px] rounded-lg ${cand.tipo === 'MECENAS' ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} text-xs font-bold">
-                              Firmar convenio
-                            </button>
-                          </div>`)
+                            ${
+                              bloqueo
+                                ? `<p class="text-[10px] text-rose-300 font-semibold">No disponible: ya tiene convenio vigente con ${esc(bloqueo.club_humano_nombre)}</p>`
+                                : cupoLlenoSol
+                                ? `<p class="text-[10px] text-amber-300 font-semibold">Cupo completo (${tipoSol === 'FILIAL' ? `${cuposAf.filiales}/${MAX_FILIALES_CLUB}` : `${cuposAf.mecenas}/${MAX_MECENAS_CLUB}`})</p>`
+                                : ''
+                            }
+                            <div class="grid grid-cols-2 gap-1.5">
+                              <button type="button" data-neg-idx="${idx}" ${disabledRec ? 'disabled' : ''} class="btn-neg-af-rec min-h-[38px] rounded-lg bg-sky-600/25 hover:bg-sky-600/40 border border-sky-500/40 text-sky-200 disabled:opacity-40 text-xs font-bold">
+                                Negociar
+                              </button>
+                              <button type="button" data-firmar-idx="${idx}" ${disabledRec ? 'disabled' : ''} class="btn-firmar-af-rec min-h-[38px] rounded-lg ${cand.tipo === 'MECENAS' ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-amber-500 hover:bg-amber-400 text-slate-950'} disabled:opacity-40 text-xs font-bold">
+                                Firmar
+                              </button>
+                            </div>
+                          </div>`;
+                        })
                         .join('')}
                     </div>
 
                     <div class="pt-3 border-t border-white/10 space-y-2">
-                      <div class="flex items-center justify-between gap-2 text-xs">
-                        <span class="font-semibold text-white">Sugerir un club específico</span>
-                        <span class="text-[11px] ${desbloqueoManual ? 'text-emerald-300' : 'text-amber-300'}">
-                          ${desbloqueoManual ? 'Desbloqueado' : `Requiere 2 temporadas (${tempCargo}/2)`}
-                        </span>
+                      <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span class="font-semibold text-white">Negociación abierta con cualquier club (CPU o Humano)</span>
+                        <span class="text-[11px] text-emerald-300">Disponible</span>
                       </div>
                       <div class="flex flex-col sm:flex-row gap-2">
-                        <select id="sel-afiliado-manual" ${desbloqueoManual ? '' : 'disabled'} class="flex-1 min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white disabled:opacity-45">
+                        <select id="sel-afiliado-manual" class="flex-1 min-h-[42px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
                           ${catalogoSugerencias
-                            .map((s) => `<option value="${esc(s.key)}">${esc(s.club_nombre)} (${esc(s.pais)} · Rep ${s.reputacion})</option>`)
+                            .map((s) => {
+                              const bloq = obtenerConvenioHumanoExistente(s.club_id, club.id);
+                              const tagHum = s.es_humano ? ' · Humano' : '';
+                              const tagBloq = bloq ? ` [No disponible: convenio con ${bloq.club_humano_nombre}]` : '';
+                              return `<option value="${esc(s.key)}" ${bloq ? 'disabled' : ''}>${esc(s.club_nombre)} (${esc(s.pais)} · Rep ${s.reputacion}${tagHum})${esc(tagBloq)}</option>`;
+                            })
                             .join('')}
                         </select>
-                        <button id="btn-sugerir-af-manual" type="button" ${desbloqueoManual ? '' : 'disabled'} class="min-h-[42px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-bold shrink-0">
-                          Sugerir club específico
+                        <button id="btn-sugerir-af-manual" type="button" ${cupoLlenoSol ? 'disabled' : ''} class="min-h-[42px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-bold shrink-0">
+                          Negociar convenio
                         </button>
                       </div>
+                      <p id="aviso-afiliado-manual-bloq" class="hidden text-[11px] text-rose-300 font-semibold"></p>
                     </div>
                   </div>
                 </div>`
@@ -33923,11 +34913,20 @@ function renderClub() {
           renderClub();
         };
       });
+      host.querySelectorAll('.btn-neg-af-rec').forEach((b) => {
+        b.onclick = () => {
+          const cand = recsAfil[Number(b.dataset.negIdx)];
+          if (cand) abrirModalNegociarAfiliado(club, cand);
+        };
+      });
       host.querySelectorAll('.btn-firmar-af-rec').forEach((b) => {
         b.onclick = async () => {
           b.disabled = true;
           const cand = recsAfil[Number(b.dataset.firmarIdx)];
-          if (cand) await firmarAcuerdoAfiliado(club, cand);
+          if (cand) {
+            const ok = await firmarAcuerdoAfiliado(club, cand);
+            if (!ok) b.disabled = false;
+          }
         };
       });
       host.querySelectorAll('.btn-rescindir-af').forEach((b) => {
@@ -33936,15 +34935,32 @@ function renderClub() {
           await rescindirAcuerdoAfiliado(club, b.dataset.rescindirAf);
         };
       });
+      const selAfMan = document.getElementById('sel-afiliado-manual');
       const btnSugMan = document.getElementById('btn-sugerir-af-manual');
+      const avisoAfMan = document.getElementById('aviso-afiliado-manual-bloq');
+      const actualizarEstadoSelectorManual = () => {
+        if (!selAfMan || !btnSugMan) return;
+        const obj = catalogoSugerencias.find((x) => x.key === selAfMan.value);
+        const bloq = obj ? obtenerConvenioHumanoExistente(obj.club_id, club.id) : null;
+        if (avisoAfMan) {
+          if (bloq) {
+            avisoAfMan.classList.remove('hidden');
+            avisoAfMan.textContent = `No disponible: ya tiene convenio vigente con ${bloq.club_humano_nombre}.`;
+          } else {
+            avisoAfMan.classList.add('hidden');
+          }
+        }
+        btnSugMan.disabled = Boolean(!obj || bloq || cupoLlenoSol);
+      };
+      if (selAfMan) selAfMan.onchange = actualizarEstadoSelectorManual;
+      actualizarEstadoSelectorManual();
       if (btnSugMan) {
-        btnSugMan.onclick = async () => {
-          const selVal = document.getElementById('sel-afiliado-manual')?.value;
+        btnSugMan.onclick = () => {
+          const selVal = selAfMan?.value;
           const obj = catalogoSugerencias.find((x) => x.key === selVal);
           if (!obj) return;
-          btnSugMan.disabled = true;
           const repMia = calcularReputacionClub(club);
-          await firmarAcuerdoAfiliado(club, {
+          abrirModalNegociarAfiliado(club, {
             ...obj,
             tipo: tipoSol,
             cuota_anual: tipoSol === 'MECENAS' ? 220000 : 95000,
@@ -33953,9 +34969,7 @@ function renderClub() {
             primera_opcion_compra: tipoSol === 'FILIAL',
             comparte_ojeo: tipoSol === 'MECENAS',
             mejora_entrenamiento: tipoSol === 'MECENAS' && obj.reputacion >= repMia + 10,
-            _sugeridoManual: true,
           });
-          btnSugMan.disabled = false;
         };
       }
     }
