@@ -3456,6 +3456,7 @@ const state = {
   chatSalaId: null,
   misPartidas: [],
   vivoTimerId: null,
+  vivoAutoAbiertaId: null,
   vivoPartidoIdx: 0,
   vivoSubTab: 'relato',
   vivoMapaFiltro: 'AMBOS',
@@ -9425,7 +9426,7 @@ function abrirModalCopropiedadJugador(jugadorId, { modo = 'COMPRAR_PCT' } = {}) 
 // ============================================================================
 function isTransmisionEnVivoActiva(sala = state.sala) {
   const tv = sala?.config_competiciones?.transmision_vivo;
-  if (!tv) return false;
+  if (!tv || tv.activa === false) return false;
   const inicioMs = Number(tv.inicio_ms || tv.iniciada_en_ms || 0);
   const tienePartidos =
     (tv.es_pretemporada && Array.isArray(tv.pretemporada_partidos) && tv.pretemporada_partidos.length > 0) ||
@@ -9436,14 +9437,37 @@ function isTransmisionEnVivoActiva(sala = state.sala) {
   return Date.now() - inicioMs < dur;
 }
 
+function obtenerIdTransmisionEnVivo(sala = state.sala) {
+  const tv = sala?.config_competiciones?.transmision_vivo;
+  if (!tv) return '';
+  const baseMs = tv.inicio_ms || tv.iniciada_en_ms || 0;
+  return String(tv.id || `${tv.es_pretemporada ? 'pre' : 'ofi'}_T${tv.temporada || 1}_J${tv.jornada || 1}_${baseMs}`);
+}
+
 function obtenerMinutoEnVivo(sala = state.sala) {
   const tv = sala?.config_competiciones?.transmision_vivo;
   const inicioMs = Number(tv?.inicio_ms || tv?.iniciada_en_ms || 0);
   if (!tv || !inicioMs) return 90;
   const elapsed = Math.max(0, Date.now() - inicioMs);
   const dur = Math.max(1000, Number(tv.duracion_ms || 90000));
-  const min = Math.floor((elapsed / dur) * 90) + 1;
-  return clampNum(min, 1, 90);
+  const min = Math.floor((elapsed / dur) * 90);
+  return clampNum(min, 0, 90);
+}
+
+function activarVistaYModalTransmisionEnVivo({ forzarApertura = false } = {}) {
+  if (!state.sala || !isTransmisionEnVivoActiva(state.sala)) return false;
+  const tvId = obtenerIdTransmisionEnVivo(state.sala);
+  const modalAbierto = Boolean(document.getElementById('modal-root') && !document.getElementById('modal-root').classList.contains('hidden'));
+  if (tvId && state.vivoAutoAbiertaId === tvId) {
+    if (!forzarApertura || modalAbierto) return false;
+  }
+  state.vivoAutoAbiertaId = tvId || `vivo_${Date.now()}`;
+  state.tab = 'resumen';
+  state.inicioSubtab = 'pretemporada_vivo';
+  state.vivoSubTab = 'relato';
+  renderizarTodo();
+  abrirModalTransmisionEnVivo();
+  return true;
 }
 
 function calcularMarcadorEnVivo(partido, minutoActual) {
@@ -10169,7 +10193,7 @@ async function finalizarTransmisionEnVivo() {
   await generarYGuardarCierresDesdeTransmision(tvSnap);
   await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
     if (cfg.transmision_vivo) {
-      cfg.transmision_vivo = { ...cfg.transmision_vivo, duracion_ms: 0 };
+      cfg.transmision_vivo = { ...cfg.transmision_vivo, activa: false, duracion_ms: 0 };
     }
     return cfg;
   });
@@ -10614,7 +10638,6 @@ async function verificarInicioAutomaticoFecha() {
 
   if (todosListos || (horaVencida && esCreadorOAdmin)) {
     state.autoSimEnCurso = true;
-    state.jornadaEnCursoLock = true;
     try {
       if (enPre) {
         if (preEst.fase_pretemporada !== 'EN_CURSO') {
@@ -10624,8 +10647,10 @@ async function verificarInicioAutomaticoFecha() {
       } else {
         await jugarProximaJornada(true);
       }
+      if (isTransmisionEnVivoActiva(state.sala)) {
+        activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+      }
     } finally {
-      state.jornadaEnCursoLock = false;
       state.autoSimEnCurso = false;
     }
   }
@@ -11977,7 +12002,7 @@ async function elegirInvitacionPretemporada(opcionId, { autoIniciarFase = true }
 async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
   if (!state.sala) return;
   if (isTransmisionEnVivoActiva(state.sala)) {
-    abrirModalTransmisionEnVivo();
+    activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     toast('Hay una transmisión en vivo en curso hasta el minuto 90.', 'error');
     return;
   }
@@ -12310,12 +12335,16 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
         elecciones: preMundo.elecciones || {},
         simulada_club_ids: terminoPretemporada ? humanosMundo.map((h) => h.id) : [],
       };
+      const nowMsPre = Date.now();
       cfg.transmision_vivo = {
+        id: uuid(),
         activa: true,
         es_pretemporada: true,
         temporada: tempAct,
         jornada: jPre,
-        iniciada_en_ms: Date.now(),
+        minuto_inicial: 0,
+        inicio_ms: nowMsPre,
+        iniciada_en_ms: nowMsPre,
         duracion_ms: 90000,
         pretemporada_partidos: partidosEnVivoPre,
       };
@@ -12329,7 +12358,7 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
         : `Pretemporada Jornada ${jPre}/5 en vivo (90 minutos en 90 segundos)`
     );
     if (isTransmisionEnVivoActiva(state.sala)) {
-      abrirModalTransmisionEnVivo();
+      activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     }
   } finally {
     state.autoSimEnCurso = false;
@@ -14676,6 +14705,10 @@ async function abrirSala(salaId) {
     if (alertasCarpeta.length > 0) {
       toast(`Carpeta de Deseados: ${alertasCarpeta.length} alerta(s) (${alertasCarpeta[0].detalle})`);
     }
+  }
+  // Si hay una transmisión en vivo nueva (disparo manual o por horario pactado), abrir Inicio → Pretemp. / Vivo y el cuadro desde minuto 0
+  if (isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90) {
+    activarVistaYModalTransmisionEnVivo();
   }
   // Verificar si hay un cierre de competición o duelo humano pendiente (solo si ya pasó el min 90)
   verificarYMostrarCierresPendientes();
@@ -19644,11 +19677,16 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   if (recargarUI) {
     const jornadaJugada = partidosASimular[0]?.jornada || mundoPost.sala.jornada_actual || 1;
     cfgSalaAct.horario_proxima_fecha = null;
+    const nowMsOfi = Date.now();
     cfgSalaAct.transmision_vivo = {
       id: uuid(),
+      activa: true,
+      es_pretemporada: false,
       temporada: mundoPost.sala.temporada_actual,
       jornada: jornadaJugada,
-      inicio_ms: Date.now(),
+      minuto_inicial: 0,
+      inicio_ms: nowMsOfi,
+      iniciada_en_ms: nowMsOfi,
       duracion_ms: 90000,
       partido_ids: actualizadosPartidos.map((p) => p.id),
     };
@@ -19725,7 +19763,7 @@ async function jugarProximaJornada(forzadoPorRegla = false) {
   if (!state.sala) return;
   if (state.jornadaEnCursoLock) return;
   if (isTransmisionEnVivoActiva(state.sala)) {
-    abrirModalTransmisionEnVivo();
+    activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     toast('Hay una jornada en vivo en curso hasta el minuto 90.', 'error');
     return;
   }
@@ -19769,7 +19807,7 @@ async function jugarProximaJornada(forzadoPorRegla = false) {
     await simularPartidosLote(deJornada, true);
     toast(`Jornada ${minJ} en vivo (90 minutos en 90 segundos)`);
     if (isTransmisionEnVivoActiva(state.sala)) {
-      abrirModalTransmisionEnVivo();
+      activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     }
   } finally {
     state.jornadaEnCursoLock = false;
