@@ -388,6 +388,76 @@ export interface ResumenCesionJugador {
   liga_chica?: boolean;
 }
 
+export interface CierreCompeticionResumenHumano {
+  club_id: string;
+  club_nombre: string;
+  puesto: number;
+  instancia: string;
+  pj: number;
+  pg: number;
+  pe: number;
+  pp: number;
+  gf: number;
+  gc: number;
+  xg_total: number;
+  goleador_club: string;
+  premio_cobrado: number;
+  delta_socios: number;
+  delta_moral: number;
+  tono: 'CAMPEON' | 'ASCENSO' | 'SUPERADO' | 'EQUILIBRADO' | 'CARGADA';
+  mensaje: string;
+}
+
+export interface CierreCompeticionActa {
+  id_cierre: string;
+  competicion_id: string;
+  competicion_nombre: string;
+  temporada: number;
+  campeon_id: string | null;
+  campeon_nombre: string;
+  subcampeon_id: string | null;
+  subcampeon_nombre: string;
+  mvp?: MvpPartido | null;
+  resumen_humanos: CierreCompeticionResumenHumano[];
+  creado_en: string;
+}
+
+export interface CierreDueloActa {
+  id_cierre: string;
+  partido_id: string;
+  competicion_id?: string | null;
+  competicion_nombre: string;
+  temporada: number;
+  jornada: number;
+  fase: string;
+  local_id: string;
+  local_nombre: string;
+  visitante_id: string;
+  visitante_nombre: string;
+  goles_local: number;
+  goles_visitante: number;
+  penales_local?: number | null;
+  penales_visitante?: number | null;
+  xg_local: number;
+  xg_visitante: number;
+  mvp?: MvpPartido | null;
+  es_clasico: boolean;
+  rivalidad_etiqueta?: string;
+  ganador_id?: string | null;
+  frase_ganador: string;
+  frase_perdedor: string;
+  frase_empate: string;
+  creado_en: string;
+}
+
+export interface PresenciaUsuarioSala {
+  club_id: string;
+  club_nombre: string;
+  online: boolean;
+  listo: boolean;
+  modo_auto?: boolean;
+}
+
 export interface ResumenInicioDatos {
   club_nombre?: string | null;
   proximo_partido?: ResumenInicioPartido | null;
@@ -397,6 +467,10 @@ export interface ResumenInicioDatos {
   xg_ultimo_partido?: ResumenXgPartido | null;
   horario_pactado?: string | null;
   asistencia_sala?: { listos?: number | null; total?: number | null } | null;
+  presencia_usuarios?: PresenciaUsuarioSala[] | null;
+  cierres_competiciones?: CierreCompeticionActa[] | null;
+  cierres_duelos?: CierreDueloActa[] | null;
+  afiliados_cupos?: { filiales_max: 3; mecenas_max: 2 } | null;
   pretemporada?: ResumenInicioPretemporada | null;
   patrocinio?: PatrocinioClub | null;
   correos_vestuario?: CorreoVestuarioDT[] | null;
