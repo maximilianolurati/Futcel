@@ -458,6 +458,20 @@ export interface PresenciaUsuarioSala {
   modo_auto?: boolean;
 }
 
+export interface TransmisionVivoConfig {
+  id?: string;
+  activa: boolean;
+  es_pretemporada: boolean;
+  temporada: number;
+  jornada: number;
+  minuto_inicial?: number;
+  inicio_ms: number;
+  iniciada_en_ms?: number;
+  duracion_ms: number;
+  partido_ids?: string[];
+  pretemporada_partidos?: Array<{ id: string }>;
+}
+
 export interface ResumenInicioDatos {
   club_nombre?: string | null;
   proximo_partido?: ResumenInicioPartido | null;
@@ -466,6 +480,7 @@ export interface ResumenInicioDatos {
   estadio_vivo?: ResumenInicioEstadioVivo | null;
   xg_ultimo_partido?: ResumenXgPartido | null;
   horario_pactado?: string | null;
+  transmision_vivo?: TransmisionVivoConfig | null;
   asistencia_sala?: { listos?: number | null; total?: number | null } | null;
   presencia_usuarios?: PresenciaUsuarioSala[] | null;
   cierres_competiciones?: CierreCompeticionActa[] | null;
@@ -592,8 +607,39 @@ export function PanelInicioSeguro({
   const eventos = Array.isArray(safe?.eventos) ? safe.eventos : [];
   const boletin = [...noticias, ...eventos].filter(Boolean);
 
+  const transmisionVivo = safe?.transmision_vivo || null;
+  const vivoActivoPanel = Boolean(
+    transmisionVivo &&
+      transmisionVivo.activa !== false &&
+      Number(transmisionVivo.duracion_ms || 0) > 0 &&
+      Number(transmisionVivo.inicio_ms || transmisionVivo.iniciada_en_ms || 0) > 0
+  );
+  const minVivoPanel = vivoActivoPanel
+    ? Math.max(
+        0,
+        Math.min(
+          90,
+          Math.floor(
+            (Math.max(0, Date.now() - Number(transmisionVivo?.inicio_ms || transmisionVivo?.iniciada_en_ms || 0)) /
+              Math.max(1000, Number(transmisionVivo?.duracion_ms || 90000))) *
+              90
+          )
+        )
+      )
+    : 0;
+
   return (
     <div className="space-y-4" data-admin-aprobado={usuarioEsAdminAprobado ? 'true' : 'false'}>
+      {vivoActivoPanel && minVivoPanel < 90 ? (
+        <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-500/45 space-y-1">
+          <p className="text-xs text-rose-300 font-bold uppercase tracking-wider">
+            En Vivo · {transmisionVivo?.es_pretemporada ? `Pretemporada J${transmisionVivo?.jornada || 1}/5` : `Jornada ${transmisionVivo?.jornada || 1}`} · {minVivoPanel}&apos; / 90&apos;
+          </p>
+          <p className="text-xs text-slate-300">
+            Transmisión en curso desde el minuto 0. El marcador final y la tabla definitiva se revelan al llegar al minuto 90.
+          </p>
+        </div>
+      ) : null}
       {pretemporada?.en_pretemporada ? (
         <div className="p-4 rounded-2xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5">
           <p className="text-xs text-emerald-300 font-semibold">
