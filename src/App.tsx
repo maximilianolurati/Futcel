@@ -201,16 +201,152 @@ export interface ResumenInicioPretemporada {
   pendientes_eleccion?: string[] | null;
 }
 
+export type PersonalidadClave =
+  | 'LIDER_NATO'
+  | 'PROFESIONAL'
+  | 'COMPETITIVO'
+  | 'TEMPERAMENTAL'
+  | 'AMBICIOSO'
+  | 'INDIVIDUALISTA';
+
+export const MOVIMIENTOS_PREFERIDOS = [
+  { clave: 'LLEGA_AREA_ATRAS', nombre: 'Llega al área desde atrás' },
+  { clave: 'PASES_FILTRADOS', nombre: 'Intenta pases filtrados' },
+  { clave: 'RECORTA_ADENTRO', nombre: 'Recorta hacia adentro' },
+  { clave: 'DISPARA_LEJOS', nombre: 'Dispara desde lejos' },
+  { clave: 'JUEGA_PRIMERA', nombre: 'Juega de primera' },
+  { clave: 'EVITA_PIERNA_INHABIL', nombre: 'Evita la pierna inhábil' },
+] as const;
+
+export interface ResumenXgPartido {
+  xg_local: number;
+  xg_visitante: number;
+  tiros_claros_local: number;
+  tiros_claros_vis: number;
+  tiros_forzados_local: number;
+  tiros_forzados_vis: number;
+}
+
+export interface CondicionesPublicacion {
+  tipo_operacion: 'VENTA' | 'PRESTAMO';
+  precio_solicitado: number;
+  pct_sueldo_receptor: number;
+  opcion_compra_monto: number;
+  obligacion_compra_tipo: 'NINGUNA' | 'PARTIDOS' | 'GOLES';
+  obligacion_compra_meta: number;
+  copropiedad_pct: number;
+  copropiedad_modo: 'VENDER_PCT' | 'RETENER_PCT';
+  clausula_repesca: boolean;
+  clausula_recompra_monto: number;
+}
+
+export interface AcuerdoAfiliado {
+  id: string;
+  tipo: 'FILIAL' | 'MECENAS';
+  club_id: string;
+  club_nombre: string;
+  pais: string;
+  liga: string;
+  reputacion: number;
+  es_extranjero: boolean;
+  cuota_anual: number;
+  amistoso_anual_rec: number;
+  permite_cesiones: boolean;
+  primera_opcion_compra: boolean;
+  comparte_ojeo: boolean;
+  mejora_entrenamiento: boolean;
+  temporada_inicio: number;
+  ultimo_pago_temp?: number;
+}
+
+export interface ResumenAfiliadosClub {
+  temporadas_en_cargo: number;
+  desbloqueo_sugerencia_manual: boolean;
+  acuerdos: AcuerdoAfiliado[];
+}
+
+export interface PublicacionMercadoItem {
+  id: string;
+  jugador_id: string;
+  jugador_nombre: string;
+  club_id: string;
+  club_nombre: string;
+  posicion: string;
+  edad: number;
+  media: number;
+  personalidad: PersonalidadClave;
+  modo: 'VENTA' | 'PRESTAMO';
+  precio_solicitado: number;
+  condiciones_publicacion?: CondicionesPublicacion | null;
+  jornada_publicado: number;
+  sin_interesados_cpu?: boolean;
+  interesados_humanos?: Array<{
+    club_id: string;
+    club_nombre: string;
+    monto?: number | null;
+    condiciones?: Partial<CondicionesPublicacion> | null;
+  }>;
+}
+
+export type AccionCorreoVestuarioDT = 'SATISFECHO' | 'ANIMAR' | 'EXIGIR_MAS' | 'CHARLA_PRIVADA';
+
+export interface CorreoVestuarioDT {
+  id: string;
+  fecha_jornada: number;
+  dt_nombre: string;
+  dt_estilo: string;
+  jugador_id: string;
+  jugador_nombre: string;
+  jugador_personalidad: PersonalidadClave;
+  asunto: string;
+  mensaje: string;
+  sugerencia: AccionCorreoVestuarioDT;
+  respondido: boolean;
+  respuesta?: string | null;
+  efecto_resumen?: string | null;
+}
+
+export interface ParteMedicoJugador {
+  jugador_id: string;
+  nombre: string;
+  riesgo: 'BAJO' | 'MODERADO' | 'ALTO';
+  score: number;
+  forma: number;
+  carga_minutos_recientes: number;
+  historial_lesiones_count: number;
+  recomendacion: string;
+}
+
+export interface OpinionAficionDesglose {
+  total: number;
+  etiqueta: string;
+  rubros: Array<{
+    clave: 'estilo' | 'entradas' | 'idolos' | 'clasicos' | 'juveniles';
+    titulo: string;
+    puntaje: number;
+    detalle: string;
+  }>;
+}
+
 export interface ResumenInicioDatos {
   club_nombre?: string | null;
   proximo_partido?: ResumenInicioPartido | null;
   rivales?: string[] | null;
   tabla_resumida?: ResumenInicioFilaTabla[] | null;
   estadio_vivo?: ResumenInicioEstadioVivo | null;
+  xg_ultimo_partido?: ResumenXgPartido | null;
   horario_pactado?: string | null;
   asistencia_sala?: { listos?: number | null; total?: number | null } | null;
   pretemporada?: ResumenInicioPretemporada | null;
   patrocinio?: PatrocinioClub | null;
+  correos_vestuario?: CorreoVestuarioDT[] | null;
+  opinion_aficion?: OpinionAficionDesglose | null;
+  publicados_mercado?: PublicacionMercadoItem[] | null;
+  parte_medico_riesgo?: ParteMedicoJugador[] | null;
+  afiliados_acuerdos?: AcuerdoAfiliado[] | null;
+  temporadas_en_cargo?: number | null;
+  dias_residencia_extranjera?: number | null;
+  doble_nacionalidad?: boolean | null;
   noticias?: ResumenInicioEvento[] | null;
   eventos?: ResumenInicioEvento[] | null;
 }
@@ -311,6 +447,9 @@ export function PanelInicioSeguro({
   const pendientesPre = Array.isArray(pretemporada?.pendientes_eleccion) ? pretemporada.pendientes_eleccion : [];
   const sponsorActivo = safe?.patrocinio?.activo || null;
   const sponsorOfertas = Array.isArray(safe?.patrocinio?.ofertas) ? safe.patrocinio.ofertas : [];
+  const correosVestuario = Array.isArray(safe?.correos_vestuario) ? safe.correos_vestuario.filter(Boolean) : [];
+  const correoPendiente = correosVestuario.find((c) => !c?.respondido) || correosVestuario[0] || null;
+  const xgUltimo = safe?.xg_ultimo_partido || null;
   const noticias = Array.isArray(safe?.noticias) ? safe.noticias : [];
   const eventos = Array.isArray(safe?.eventos) ? safe.eventos : [];
   const boletin = [...noticias, ...eventos].filter(Boolean);
@@ -378,6 +517,36 @@ export function PanelInicioSeguro({
               <span>{row?.pts ?? 0} pts ({row?.pj ?? 0} PJ)</span>
             </div>
           ))}
+        </div>
+      ) : null}
+
+      {correoPendiente ? (
+        <div className="p-4 rounded-2xl bg-[#141d2b] border border-sky-500/35 space-y-1.5 text-xs">
+          <p className="font-semibold text-sky-300">
+            Correo de vestuario (DT {correoPendiente?.dt_nombre || 'DT'}): {correoPendiente?.asunto || 'Informe'}
+          </p>
+          <p className="text-slate-300">{correoPendiente?.mensaje || 'Sin novedades.'}</p>
+        </div>
+      ) : null}
+
+      {xgUltimo ? (
+        <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 text-xs text-slate-300">
+          xG: {(xgUltimo?.xg_local ?? 0).toFixed(2)} vs {(xgUltimo?.xg_visitante ?? 0).toFixed(2)} · Tiros claros:{' '}
+          {xgUltimo?.tiros_claros_local ?? 0} vs {xgUltimo?.tiros_claros_vis ?? 0}
+        </div>
+      ) : null}
+
+      {Array.isArray(safe?.afiliados_acuerdos) && safe.afiliados_acuerdos.length > 0 ? (
+        <div className="p-4 rounded-2xl bg-[#141d2b] border border-amber-500/30 space-y-1 text-xs text-amber-100">
+          <p className="font-semibold text-amber-300">
+            Convenios activos ({safe.afiliados_acuerdos.length}) · Temporadas en cargo: {safe?.temporadas_en_cargo ?? 1}
+          </p>
+          <p className="text-slate-300">
+            {safe.afiliados_acuerdos
+              .filter(Boolean)
+              .map((a) => `${a?.club_nombre || 'Club'} (${a?.tipo === 'MECENAS' ? 'Mecenas' : 'Filial'})`)
+              .join(' · ')}
+          </p>
         </div>
       ) : null}
 
