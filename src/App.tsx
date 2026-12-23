@@ -179,6 +179,8 @@ export interface ResumenInicioFilaTabla {
   nombre?: string | null;
   pj?: number | null;
   pts?: number | null;
+  libre_en_jornada?: boolean;
+  descenso_zona_roja?: boolean;
 }
 
 export interface ResumenInicioEstadioVivo {
@@ -188,7 +190,29 @@ export interface ResumenInicioEstadioVivo {
   ocupacion_pct?: number | null;
   recaudacion?: number | null;
   cesped_estado_pct?: number | null;
+  es_estadio_neutral?: boolean;
+  reparto_neutral_50_50?: boolean;
 }
+
+export const COPA_ARGENTINA_PREMIOS_2026 = {
+  BASE_PRIMERA: 12_100_000,
+  BASE_ASCENSO: 9_400_000,
+  TREINTAIDOSAVOS: 18_200_000,
+  DIECISEISAVOS: 39_900_000,
+  OCTAVOS: 53_300_000,
+  CUARTOS: 66_600_000,
+  SEMIFINAL: 106_500_000,
+  CAMPEON: 200_000_000,
+} as const;
+
+export const PRIMERA_NACIONAL_FORMATO_2026 = {
+  zonas: 2,
+  clubes_por_zona: 18,
+  primer_ascenso: 'Final única 1.º Zona A vs 1.º Zona B (penales si empatan)',
+  segundo_ascenso: 'Reducido 2.º a 9.º de cada zona (+ perdedor de la Final en ronda siguiente)',
+  descensos_por_zona: 2,
+  descensos_totales: 4,
+} as const;
 
 export interface ResumenInicioPretemporada {
   en_pretemporada?: boolean;
@@ -729,8 +753,18 @@ export function PanelInicioSeguro({
             </p>
           ) : null}
           {tabla.map((row, idx) => (
-            <div key={row?.club_id || `fila-${idx}`} className="flex justify-between text-slate-200">
-              <span>{row?.nombre || 'Por definir'}</span>
+            <div
+              key={row?.club_id || `fila-${idx}`}
+              className={`flex justify-between ${row?.descenso_zona_roja ? 'text-rose-300' : 'text-slate-200'}`}
+            >
+              <span>
+                {row?.nombre || 'Por definir'}
+                {row?.libre_en_jornada ? (
+                  <span className="ml-1.5 px-1 py-0.5 rounded bg-slate-700/70 text-[9px] text-slate-300 font-semibold">
+                    Libre
+                  </span>
+                ) : null}
+              </span>
               <span>{row?.pts ?? 0} pts ({row?.pj ?? 0} PJ)</span>
             </div>
           ))}
