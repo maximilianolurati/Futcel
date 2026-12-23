@@ -220,6 +220,18 @@ export const MOVIMIENTOS_PREFERIDOS = [
 ] as const;
 
 export type PlantelSubtab = 'equipo' | 'tactica' | 'entrenamiento' | 'parte_medico' | 'promesas';
+export type PlantelListaFiltroPos = 'TODOS' | 'POR' | 'DEF' | 'MED' | 'DEL';
+export type PlantelListaFiltroEdad = 'TODAS' | 'SUB20' | 'PRIME' | 'VET';
+export type PlantelListaOrden =
+  | 'default'
+  | 'media_desc'
+  | 'media_asc'
+  | 'edad_asc'
+  | 'edad_desc'
+  | 'salario_desc'
+  | 'salario_asc'
+  | 'valor_desc'
+  | 'valor_asc';
 
 export type BloqueSemanalDTClave =
   | 'EQUILIBRADO'
@@ -255,6 +267,7 @@ export interface CondicionesPublicacion {
   tipo_operacion: 'VENTA' | 'PRESTAMO';
   precio_solicitado: number;
   pct_sueldo_receptor: number;
+  minutos_min_partido?: number;
   opcion_compra_monto: number;
   obligacion_compra_tipo: 'NINGUNA' | 'PARTIDOS' | 'GOLES';
   obligacion_compra_meta: number;
@@ -305,10 +318,12 @@ export interface PublicacionMercadoItem {
   media: number;
   personalidad: PersonalidadClave;
   modo: 'VENTA' | 'PRESTAMO';
+  publicado_mercado?: 'VENTA' | 'PRESTAMO' | null;
   precio_solicitado: number;
   condiciones_publicacion?: CondicionesPublicacion | null;
   jornada_publicado: number;
   sin_interesados_cpu?: boolean;
+  ultimo_cpu?: string | null;
   interesados_humanos?: Array<{
     club_id: string;
     club_nombre: string;
