@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Component, type ErrorInfo, type ReactNode, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useEffect, useRef, useState } from 'react';
 
 export const NOMBRES_COMPETICIONES_CANONICOS = {
   TORNEO_APERTURA: 'Torneo Apertura',
@@ -566,7 +566,21 @@ export interface TransmisionVivoConfig {
   pretemporada_partidos?: Array<{ id: string }>;
 }
 
+export interface CompromisoCalendarioUnificado {
+  id: string;
+  fecha_virtual: string;
+  hora_real_ar: string;
+  tipo: 'COPA' | 'LIGA' | 'PRETEMPORADA';
+  comp_nombre: string;
+  jornada: number;
+  rival_nombre: string;
+  condicion: string;
+  estado: 'PENDIENTE' | 'EN_VIVO' | 'FINAL';
+  marcador?: string | null;
+}
+
 export interface ResumenInicioDatos {
+  club_id?: string | null;
   club_nombre?: string | null;
   temporada_actual?: number | null;
   jornada_actual?: number | null;
@@ -579,6 +593,7 @@ export interface ResumenInicioDatos {
   xg_ultimo_partido?: ResumenXgPartido | null;
   horario_pactado?: string | null;
   calendario?: CalendarioHibridoEstado | null;
+  mi_calendario?: CompromisoCalendarioUnificado[] | null;
   presencia_diaria?: PresenciaDiariaEstado | null;
   transmision_vivo?: TransmisionVivoConfig | null;
   asistencia_sala?: { listos?: number | null; total?: number | null } | null;
@@ -679,6 +694,44 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
     return this.props.children;
   }
+}
+
+function formatearRestanteSegundos(iso?: string | null): string {
+  if (!iso) return '--:--:--';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '--:--:--';
+  const diff = Math.max(0, ts - Date.now());
+  if (diff <= 0) return '00:00:00';
+  const h = Math.floor(diff / 3600000);
+  const m = Math.floor((diff % 3600000) / 60000);
+  const s = Math.floor((diff % 60000) / 1000);
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function RelojCalendarioRegresivo({
+  proximoTickIso,
+  pausado = false,
+}: {
+  proximoTickIso?: string | null;
+  pausado?: boolean;
+}) {
+  const [texto, setTexto] = useState<string>(() =>
+    pausado ? 'Pausado' : formatearRestanteSegundos(proximoTickIso)
+  );
+
+  useEffect(() => {
+    if (pausado) {
+      setTexto('Pausado');
+      return;
+    }
+    setTexto(formatearRestanteSegundos(proximoTickIso));
+    const id = window.setInterval(() => {
+      setTexto(formatearRestanteSegundos(proximoTickIso));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [proximoTickIso, pausado]);
+
+  return <strong className="font-mono text-slate-200 tabular-nums">{texto}</strong>;
 }
 
 export function PanelInicioSeguro({
@@ -788,8 +841,42 @@ export function PanelInicioSeguro({
           <p className="text-[11px] text-slate-300">
             Intervalo: <strong className="text-white">{intervaloCalLabel}</strong>
             {cal.redistribuido ? ' (redistribuido)' : ''} · Próximo salto (GMT-3):{' '}
-            <strong className="text-amber-300">{proximoSaltoAr}</strong>
+            <strong className="text-amber-300">{proximoSaltoAr}</strong> ·{' '}
+            <RelojCalendarioRegresivo
+              proximoTickIso={cal.proximo_tick_en}
+              pausado={Boolean(cal.pausado_inactividad)}
+            />
           </p>
+        </div>
+      ) : null}
+      {Array.isArray(safe?.mi_calendario) && safe.mi_calendario.length > 0 ? (
+        <div className="p-3 rounded-2xl bg-[#141d2b] border border-white/10 space-y-2">
+          <p className="text-xs font-bold text-white">Mi Calendario</p>
+          <div className="space-y-1.5">
+            {safe.mi_calendario.slice(0, 6).map((item) => (
+              <div
+                key={item.id}
+                className="px-2.5 py-1.5 rounded-xl bg-black/25 border border-white/5 flex items-center justify-between gap-2 text-[11px]"
+              >
+                <div className="min-w-0">
+                  <p className="text-slate-200 truncate">
+                    <strong className="text-amber-300">{item.fecha_virtual}</strong> ·{' '}
+                    <span className="font-mono text-slate-400">{item.hora_real_ar}</span>
+                  </p>
+                  <p className="text-white truncate">
+                    {item.comp_nombre} · vs <strong>{item.rival_nombre}</strong> ({item.condicion})
+                  </p>
+                </div>
+                <span className="text-[10px] font-semibold text-emerald-300 shrink-0">
+                  {item.estado === 'FINAL' && item.marcador
+                    ? item.marcador
+                    : item.estado === 'EN_VIVO'
+                    ? 'En vivo'
+                    : 'Pendiente'}
+                </span>
+              </div>
+            ))}
+          </div>
         </div>
       ) : null}
       {vivoActivoPanel && minVivoPanel < 90 ? (
@@ -952,7 +1039,31 @@ export function PanelInicioSeguro({
 export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGateProps) {
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
+  const [toastPresencia, setToastPresencia] = useState<string | null>(null);
+  const presenciaVerificadaRef = useRef<Set<string>>(new Set());
   const usuarioEsAdminAprobado = Boolean(perfil?.es_admin ?? false);
+
+  useEffect(() => {
+    const pd = inicioDatos?.presencia_diaria;
+    const clubId = inicioDatos?.club_id || inicioDatos?.club_nombre || '';
+    if (!pd?.presente_hoy || !clubId) return;
+    const arNow = new Date(Date.now() - 3 * 3600000);
+    const fechaAr = pd.ultima_fecha_ar || arNow.toISOString().slice(0, 10);
+    const key = `futcel_presencia_vista_${clubId}_${fechaAr}`;
+    if (presenciaVerificadaRef.current.has(key)) return;
+    presenciaVerificadaRef.current.add(key);
+    try {
+      if (window.localStorage.getItem(key) === '1') return;
+      window.localStorage.setItem(key, '1');
+    } catch {
+      // ignorar si localStorage no está disponible
+    }
+    setToastPresencia(
+      `Presidente presente hoy (${fechaAr}, GMT-3): +1 Confianza / Afición (tope +4/sem).`
+    );
+    const tId = window.setTimeout(() => setToastPresencia(null), 4000);
+    return () => window.clearTimeout(tId);
+  }, [inicioDatos?.club_id, inicioDatos?.club_nombre, inicioDatos?.presencia_diaria?.ultima_fecha_ar, inicioDatos?.presencia_diaria?.presente_hoy]);
 
   if (perfil && !perfil.aprobado) {
     return (
@@ -989,6 +1100,15 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       <button type="button" onClick={() => setModo(modo === 'login' ? 'signup' : 'login')}>
         FutCel Auth
       </button>
+      {toastPresencia ? (
+        <div
+          role="status"
+          onClick={() => setToastPresencia(null)}
+          className="fixed bottom-20 right-4 z-50 max-w-xs cursor-pointer rounded-xl border border-emerald-500/45 bg-[#141d2b]/95 px-3.5 py-2.5 text-xs font-medium text-slate-100 shadow-xl backdrop-blur-md"
+        >
+          {toastPresencia}
+        </div>
+      ) : null}
     </div>
   );
 }
