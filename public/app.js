@@ -3071,6 +3071,8 @@ async function responderCorreoVestuarioDT(correoId, accion) {
   const jugRaw = state.jugadores.find((j) => j.id === correo.jugador_id);
   const jug = jugRaw ? normalizarAtributosJugador(jugRaw) : null;
   const pers = jug?.personalidad || correo.jugador_personalidad || 'PROFESIONAL';
+  const jornadaAct = Number(state.sala?.jornada_actual || 1);
+  const enDiaVirtual = Math.abs(jornadaAct - Number(correo.fecha_jornada || jornadaAct)) <= 1;
   let deltaAnimo = 0;
   let deltaArmonia = 0;
   let deltaEnojoDt = 0;
@@ -3080,21 +3082,21 @@ async function responderCorreoVestuarioDT(correoId, accion) {
   if (accion === 'SATISFECHO') {
     etiqueta = '«Satisfecho»';
     deltaAnimo = pers === 'AMBICIOSO' ? 0 : 1;
-    deltaArmonia = 2;
+    deltaArmonia = enDiaVirtual ? 3 : 2;
     deltaEnojoDt = -1;
-    efectoTxt = 'El DT valoró tu respaldo (+2 Armonía' + (deltaAnimo ? ', +1 Ánimo' : '') + ').';
+    efectoTxt = `El DT valoró tu respaldo (+${deltaArmonia} Armonía${deltaAnimo ? ', +1 Ánimo' : ''}${enDiaVirtual ? ' · en el día' : ''}).`;
   } else if (accion === 'ANIMAR') {
     etiqueta = '«Animar»';
     deltaAnimo = pers === 'INDIVIDUALISTA' ? 1 : 2;
-    deltaArmonia = 3;
+    deltaArmonia = enDiaVirtual ? 4 : 3;
     deltaEnojoDt = -1;
-    efectoTxt = `Mensaje de apoyo bien recibido por el plantel (+${deltaAnimo} Ánimo, +3 Armonía).`;
+    efectoTxt = `Mensaje de apoyo bien recibido por el plantel (+${deltaAnimo} Ánimo, +${deltaArmonia} Armonía${enDiaVirtual ? ' · en el día' : ''}).`;
   } else if (accion === 'EXIGIR_MAS') {
     etiqueta = '«Exigir más»';
     if (pers === 'PROFESIONAL' || pers === 'COMPETITIVO' || pers === 'LIDER_NATO') {
       deltaAnimo = 1;
-      deltaArmonia = 1;
-      efectoTxt = `${jug?.nombre || 'El jugador'} respondió bien a la exigencia (+1 Ánimo, +1 Armonía).`;
+      deltaArmonia = enDiaVirtual ? 3 : 1;
+      efectoTxt = `${jug?.nombre || 'El jugador'} respondió bien a la exigencia (+1 Ánimo, +${deltaArmonia} Armonía).`;
     } else {
       deltaAnimo = -1;
       deltaArmonia = -3;
@@ -3104,7 +3106,7 @@ async function responderCorreoVestuarioDT(correoId, accion) {
   } else if (accion === 'CHARLA_PRIVADA') {
     etiqueta = '«Charla privada»';
     deltaAnimo = pers === 'TEMPERAMENTAL' || pers === 'INDIVIDUALISTA' ? 2 : 1;
-    deltaArmonia = correo.sugerencia === 'CHARLA_PRIVADA' ? 4 : 2;
+    deltaArmonia = correo.sugerencia === 'CHARLA_PRIVADA' ? (enDiaVirtual ? 5 : 4) : (enDiaVirtual ? 4 : 2);
     deltaEnojoDt = -1;
     efectoTxt = `Conversación mano a mano efectiva (+${deltaAnimo} Ánimo, +${deltaArmonia} Armonía, relación DT mejorada).`;
   }
@@ -3112,7 +3114,7 @@ async function responderCorreoVestuarioDT(correoId, accion) {
   const dir = obtenerDirectivaPresidente(miClub);
   const correosUpd = correosActuales.map((c) =>
     c.id === correoId
-      ? { ...c, respondido: true, respuesta: etiqueta, efecto_resumen: efectoTxt }
+      ? { ...c, respondido: true, respuesta: etiqueta, efecto_resumen: efectoTxt, respondido_en_dia: enDiaVirtual }
       : c
   );
   const nuevoEnojo = clampNum(Number(dir.enojo_dt || 0) + deltaEnojoDt, 0, 5);
@@ -3173,39 +3175,73 @@ function calcularOpinionAficionDesglose(club) {
   const juvMin = juveniles.filter((j) => j.titular || Number(j.minutos_temporada || 0) >= 90).length;
   const scoreJuveniles = clampNum(52 + juvMin * 12, 20, 96);
 
+  const dirClub = obtenerDirectivaPresidente(club);
+  const pdClub = obtenerPresenciaDiariaClub(club);
+  const bonusPresAf = clampNum(Number(pdClub.bonus_aficion_semana || 0), 0, 4);
   const total = clampNum(
-    Math.round(moralBase * 0.35 + scoreEstilo * 0.12 + scoreEntradas * 0.18 + scoreIdolos * 0.15 + scoreClasicos * 0.1 + scoreJuveniles * 0.1),
+    Math.round(moralBase * 0.35 + scoreEstilo * 0.12 + scoreEntradas * 0.18 + scoreIdolos * 0.15 + scoreClasicos * 0.1 + scoreJuveniles * 0.1) +
+      bonusPresAf,
     10,
     100
   );
   const desc = (s) => (s >= 75 ? { e: 'Muy positiva', c: 'text-emerald-300' } : s >= 55 ? { e: 'Estable', c: 'text-sky-300' } : s >= 40 ? { e: 'Inquieta', c: 'text-amber-300' } : { e: 'Crítica', c: 'text-rose-300' });
   const dTot = desc(total);
+  const rubros = [
+    { clave: 'estilo', titulo: 'Estilo de juego', puntaje: scoreEstilo, ...desc(scoreEstilo), detalle: `Propuesta actual: ${estilo.replace(/_/g, ' ')}` },
+    { clave: 'entradas', titulo: 'Precio de entradas', puntaje: scoreEntradas, ...desc(scoreEntradas), detalle: `Entrada general fijada en ${formatoDinero(precioEnt)}` },
+    { clave: 'idolos', titulo: 'Ídolos y resistidos', puntaje: scoreIdolos, ...desc(scoreIdolos), detalle: `${idolosTit} ídolo(s) en el XI · ${resistTit} resistido(s) titular(es)` },
+    { clave: 'clasicos', titulo: 'Clásicos y derbies', puntaje: scoreClasicos, ...desc(scoreClasicos), detalle: `${clasicosG} ganado(s) · ${clasicosP} perdido(s) en la temporada` },
+    { clave: 'juveniles', titulo: 'Apuesta por juveniles', puntaje: scoreJuveniles, ...desc(scoreJuveniles), detalle: `${juvMin} juvenil(es) Sub-21 con rodaje activo` },
+  ];
+  if (bonusPresAf > 0 || dirClub?.presencia_diaria?.total_dias > 0) {
+    rubros.push({
+      clave: 'presencia',
+      titulo: 'Presidente presente en el día a día',
+      puntaje: clampNum(70 + bonusPresAf * 6, 65, 96),
+      ...desc(clampNum(70 + bonusPresAf * 6, 65, 96)),
+      detalle: `+${bonusPresAf}/4 pts esta semana (${Number(pdClub.dias_semana || 0)} día(s) real(es) GMT-3)`,
+    });
+  }
 
   return {
     total,
     etiqueta: dTot.e,
     color: dTot.c,
-    rubros: [
-      { clave: 'estilo', titulo: 'Estilo de juego', puntaje: scoreEstilo, ...desc(scoreEstilo), detalle: `Propuesta actual: ${estilo.replace(/_/g, ' ')}` },
-      { clave: 'entradas', titulo: 'Precio de entradas', puntaje: scoreEntradas, ...desc(scoreEntradas), detalle: `Entrada general fijada en ${formatoDinero(precioEnt)}` },
-      { clave: 'idolos', titulo: 'Ídolos y resistidos', puntaje: scoreIdolos, ...desc(scoreIdolos), detalle: `${idolosTit} ídolo(s) en el XI · ${resistTit} resistido(s) titular(es)` },
-      { clave: 'clasicos', titulo: 'Clásicos y derbies', puntaje: scoreClasicos, ...desc(scoreClasicos), detalle: `${clasicosG} ganado(s) · ${clasicosP} perdido(s) en la temporada` },
-      { clave: 'juveniles', titulo: 'Apuesta por juveniles', puntaje: scoreJuveniles, ...desc(scoreJuveniles), detalle: `${juvMin} juvenil(es) Sub-21 con rodaje activo` },
-    ],
+    bonus_presencia_semana: bonusPresAf,
+    rubros,
   };
 }
 
 function calcularConfianzaDirectivaClub(club) {
   if (!club) return { score: 65, estado: 'Estable', color: 'text-slate-300', items: [] };
   const dir = obtenerDirectivaPresidente(club);
+  const pd = obtenerPresenciaDiariaClub(club);
+  const bonusPresConf = clampNum(Number(pd.bonus_confianza_semana || 0), 0, 4);
   const armonia = calcularArmoniaVestuario(club);
   const aficion = calcularOpinionAficionDesglose(club);
   const cajaScore = club.presupuesto >= 1500000 ? 90 : club.presupuesto >= 200000 ? 72 : club.presupuesto >= 0 ? 55 : 28;
   const enojoDt = clampNum(Number(dir.enojo_dt || 0), 0, 5);
   const dtScore = clampNum(92 - enojoDt * 15, 18, 95);
-  const score = clampNum(Math.round(aficion.total * 0.32 + armonia.score * 0.25 + cajaScore * 0.23 + dtScore * 0.2), 10, 100);
+  const score = clampNum(
+    Math.round(aficion.total * 0.32 + armonia.score * 0.25 + cajaScore * 0.23 + dtScore * 0.2) + bonusPresConf,
+    10,
+    100
+  );
   const estado = score >= 75 ? 'Sólida' : score >= 55 ? 'Estable' : score >= 38 ? 'Bajo revisión' : 'En riesgo';
   const color = score >= 75 ? 'text-emerald-300' : score >= 55 ? 'text-sky-300' : score >= 38 ? 'text-amber-300' : 'text-rose-300';
+  const items = [
+    { titulo: 'Respaldo económico', score: cajaScore, detalle: `Caja actual: ${formatoDinero(club.presupuesto || 0)}` },
+    { titulo: 'Armonía de vestuario', score: armonia.score, detalle: `${armonia.estado} (${armonia.score}/100)` },
+    { titulo: 'Relación con el DT', score: dtScore, detalle: enojoDt === 0 ? 'Excelente sintonía con el cuerpo técnico' : `Tensión con DT: nivel ${enojoDt}/5` },
+    { titulo: 'Clima en la tribuna', score: aficion.total, detalle: `${aficion.etiqueta} (${aficion.total}/100)` },
+  ];
+  if (bonusPresConf > 0 || pd.total_dias > 0) {
+    items.push({
+      titulo: 'Presidente presente en el día a día',
+      score: clampNum(72 + bonusPresConf * 6, 70, 96),
+      detalle: `Plus diario GMT-3: +${bonusPresConf}/4 esta semana (${pd.dias_semana} día(s) activo(s))`,
+    });
+  }
   return {
     score,
     estado,
@@ -3213,12 +3249,8 @@ function calcularConfianzaDirectivaClub(club) {
     enojoDt,
     aficion,
     armonia,
-    items: [
-      { titulo: 'Respaldo económico', score: cajaScore, detalle: `Caja actual: ${formatoDinero(club.presupuesto || 0)}` },
-      { titulo: 'Armonía de vestuario', score: armonia.score, detalle: `${armonia.estado} (${armonia.score}/100)` },
-      { titulo: 'Relación con el DT', score: dtScore, detalle: enojoDt === 0 ? 'Excelente sintonía con el cuerpo técnico' : `Tensión con DT: nivel ${enojoDt}/5` },
-      { titulo: 'Clima en la tribuna', score: aficion.total, detalle: `${aficion.etiqueta} (${aficion.total}/100)` },
-    ],
+    bonus_presencia_semana: bonusPresConf,
+    items,
   };
 }
 
@@ -3366,6 +3398,7 @@ function calcularMapaCalorVivo(partido, eventosHastaMin, minAct, filtroLado = 'A
       else esForzado = true;
     }
     if (evXg > 0) {
+      evXg = clampNum(evXg + Number(ev.xg_adj || 0), 0.02, 0.92);
       if (lado === 'L') {
         xgLocal += evXg;
         if (esClaro) tcLocal += 1;
@@ -3413,9 +3446,11 @@ function calcularMapaCalorVivo(partido, eventosHastaMin, minAct, filtroLado = 'A
     // Invertir eje horizontal si el evento lo genera el equipo visitante
     const col = lado === 'L' ? tercioAtk : 2 - tercioAtk;
 
-    // Determinar carril (0: Izquierdo, 1: Centro, 2: Derecho)
+    // Determinar carril (0: Izquierdo, 1: Centro, 2: Derecho) respetando ajustes del llamado al DT
     let row = 1;
-    if (sub === 'PENAL') {
+    if (ev.zona_ajuste === 0 || ev.zona_ajuste === 1 || ev.zona_ajuste === 2) {
+      row = ev.zona_ajuste;
+    } else if (sub === 'PENAL') {
       row = 1;
     } else if (sub === 'CORNER') {
       row = hLane < 0.5 ? 0 : 2;
@@ -8458,6 +8493,13 @@ function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null
     };
   }
 
+  if (ev?.tipo === 'LLAMADO_DT') {
+    return {
+      titulo: `📞 Llamado del Presidente al DT (${clubEv})`,
+      texto: esc(ev.texto || `Orden desde el palco: ${ev.resumen_corto || 'ajuste táctico en cancha'}.`),
+    };
+  }
+
   if (ev?.tipo === 'BALON_PARADO') {
     const j = esc(ev.j || 'El ejecutante');
     const p = esc(ev.p || 'el arquero');
@@ -10302,6 +10344,12 @@ function calcularResumenDueloHumano(p) {
       ? `${perdedorNombre} lo peleó hasta la última ejecución: duele, pero la revancha ya se está cocinando.`
       : `${perdedorNombre} se vuelve con las manos vacías y apuntando todo al próximo cruce.`
     : '';
+  const llamadosLoc = obtenerLlamadosPartidoClub(p, loc.id, state.sala);
+  const llamadosVis = obtenerLlamadosPartidoClub(p, vis.id, state.sala);
+  const llamados_dt = {
+    [String(loc.id)]: llamadosLoc,
+    [String(vis.id)]: llamadosVis,
+  };
   return {
     id_cierre: `duelo_${p.id}`,
     partido_id: p.id,
@@ -10326,6 +10374,7 @@ function calcularResumenDueloHumano(p) {
     es_clasico: Boolean(riv.es_clasico),
     rivalidad_etiqueta: riv.etiqueta || '',
     ganador_id: ganaLocal ? loc.id : ganaVis ? vis.id : null,
+    llamados_dt,
     frase_ganador: fraseGanador,
     frase_perdedor: frasePerdedor,
     frase_empate: 'Reparto de puntos en un cruce eléctrico entre presidentes. Nadie cedió un centímetro.',
@@ -10786,24 +10835,30 @@ function abrirModalCierreDuelo(duelo) {
 
       ${duelo.es_clasico ? `<div class="inline-flex px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[11px] font-bold">🔥 ${esc(duelo.rivalidad_etiqueta || 'Clásico')}</div>` : ''}
 
-      <div class="p-4 rounded-2xl bg-panel/80 border border-white/10 flex items-center justify-between gap-3">
-        <div class="flex items-center gap-2.5 flex-1 min-w-0">
-          ${renderEscudoHTML(locClub, 'w-10 h-10 shrink-0')}
-          <div class="min-w-0">
-            <p class="font-bold text-white text-sm truncate">${esc(duelo.local_nombre)}</p>
-            <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_local || 0).toFixed(2)}</p>
+      <div class="p-4 rounded-2xl bg-panel/80 border border-white/10 space-y-2.5">
+        <div class="flex items-center justify-between gap-3">
+          <div class="flex items-center gap-2.5 flex-1 min-w-0">
+            ${renderEscudoHTML(locClub, 'w-10 h-10 shrink-0')}
+            <div class="min-w-0">
+              <p class="font-bold text-white text-sm truncate">${esc(duelo.local_nombre)}</p>
+              <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_local || 0).toFixed(2)}</p>
+            </div>
+          </div>
+          <div class="px-4 py-2 rounded-xl bg-canvas border border-emerald-500/40 text-center shrink-0 tabular-nums">
+            <p class="font-mono text-2xl font-bold text-emerald-400">${Number(duelo.goles_local ?? 0)} - ${Number(duelo.goles_visitante ?? 0)}</p>
+            ${duelo.penales_local != null ? `<p class="text-[10px] font-mono text-amber-300">(${duelo.penales_local}-${duelo.penales_visitante} pen)</p>` : `<p class="text-[10px] font-mono text-slate-400">FINAL</p>`}
+          </div>
+          <div class="flex items-center justify-end gap-2.5 flex-1 min-w-0 text-right">
+            <div class="min-w-0">
+              <p class="font-bold text-white text-sm truncate">${esc(duelo.visitante_nombre)}</p>
+              <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_visitante || 0).toFixed(2)}</p>
+            </div>
+            ${renderEscudoHTML(visClub, 'w-10 h-10 shrink-0')}
           </div>
         </div>
-        <div class="px-4 py-2 rounded-xl bg-canvas border border-emerald-500/40 text-center shrink-0 tabular-nums">
-          <p class="font-mono text-2xl font-bold text-emerald-400">${Number(duelo.goles_local ?? 0)} - ${Number(duelo.goles_visitante ?? 0)}</p>
-          ${duelo.penales_local != null ? `<p class="text-[10px] font-mono text-amber-300">(${duelo.penales_local}-${duelo.penales_visitante} pen)</p>` : `<p class="text-[10px] font-mono text-slate-400">FINAL</p>`}
-        </div>
-        <div class="flex items-center justify-end gap-2.5 flex-1 min-w-0 text-right">
-          <div class="min-w-0">
-            <p class="font-bold text-white text-sm truncate">${esc(duelo.visitante_nombre)}</p>
-            <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_visitante || 0).toFixed(2)}</p>
-          </div>
-          ${renderEscudoHTML(visClub, 'w-10 h-10 shrink-0')}
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 border-t border-white/10 text-[11px]">
+          <p class="text-slate-300 truncate"><strong class="text-white">${esc(duelo.local_nombre)}:</strong> ${esc(formatearResumenLlamadosClub(duelo.llamados_dt?.[String(duelo.local_id)] || []))}</p>
+          <p class="text-slate-300 truncate sm:text-right"><strong class="text-white">${esc(duelo.visitante_nombre)}:</strong> ${esc(formatearResumenLlamadosClub(duelo.llamados_dt?.[String(duelo.visitante_id)] || []))}</p>
         </div>
       </div>
 
@@ -10914,6 +10969,367 @@ async function finalizarTransmisionEnVivo() {
   } finally {
     state.finalizandoVivoLock = false;
   }
+}
+
+// ============================================================================
+// LLAMADO DEL PRESIDENTE AL DT EN VIVO (2 VENTANAS POR PARTIDO)
+// ============================================================================
+const LLAMADO_DT_VENTANAS = [
+  { num: 1, minIni: 40, minFin: 55, etiqueta: "40'–55'" },
+  { num: 2, minIni: 60, minFin: 78, etiqueta: "60'–78'" },
+];
+
+const LLAMADO_DT_SECTORES = {
+  CERRAR_IZQ: { label: 'Cerrar banda izq.', corto: 'cerró banda izq.' },
+  CERRAR_DER: { label: 'Cerrar banda der.', corto: 'cerró banda der.' },
+  POBLAR_MEDIO: { label: 'Poblar el medio', corto: 'pobló el medio' },
+};
+
+const LLAMADO_DT_PLANES = {
+  PRESION_ALTA: { label: 'Presión alta', corto: 'presión alta' },
+  CONTRAATAQUE: { label: 'Contraataque', corto: 'contraataque' },
+  POSESION_CORTA: { label: 'Posesión corta', corto: 'posesión corta' },
+};
+
+const LLAMADO_DT_TONOS = {
+  MOTIVAR: { label: 'Motivar', corto: 'motivó al plantel' },
+  CALMAR: { label: 'Calmar', corto: 'calmó los ánimos' },
+  PEDIR_LLEGADA: { label: 'Pedir llegada', corto: 'pidió llegada' },
+};
+
+function obtenerVentanaLlamadoDT(minAct) {
+  const m = Number(minAct || 0);
+  return LLAMADO_DT_VENTANAS.find((w) => m >= w.minIni && m <= w.minFin) || null;
+}
+
+function obtenerLlamadosPartidoClub(partido, clubId, sala = state.sala) {
+  if (!partido || !clubId) return [];
+  const cid = String(clubId);
+  const pid = String(partido.id || '');
+  const porVentana = new Map();
+
+  const cron = Array.isArray(partido?.cronica) ? partido.cronica : [];
+  for (const ev of cron) {
+    if (ev?.tipo === 'LLAMADO_DT' && String(ev.club_id || '') === cid) {
+      const vKey = String(ev.ventana || ev.min || porVentana.size + 1);
+      porVentana.set(vKey, {
+        min: Number(ev.min || 0),
+        ventana: Number(ev.ventana || 1),
+        sector: ev.sector || 'POBLAR_MEDIO',
+        plan: ev.plan || 'POSESION_CORTA',
+        tono: ev.tono || 'MOTIVAR',
+        cambio: ev.cambio || null,
+        resumen_corto: ev.resumen_corto || `${LLAMADO_DT_SECTORES[ev.sector]?.corto || 'ajustó el sector'} (${ev.min}')`,
+      });
+    }
+  }
+  const tvLlam = sala?.config_competiciones?.transmision_vivo?.llamados_dt?.[pid]?.[cid];
+  if (Array.isArray(tvLlam)) {
+    for (const it of tvLlam) {
+      if (!it) continue;
+      const vKey = String(it.ventana || it.min || porVentana.size + 1);
+      if (!porVentana.has(vKey)) {
+        porVentana.set(vKey, {
+          min: Number(it.min || 0),
+          ventana: Number(it.ventana || 1),
+          sector: it.sector || 'POBLAR_MEDIO',
+          plan: it.plan || 'POSESION_CORTA',
+          tono: it.tono || 'MOTIVAR',
+          cambio: it.cambio || null,
+          resumen_corto: it.resumen_corto || `${LLAMADO_DT_SECTORES[it.sector]?.corto || 'ajustó el sector'} (${it.min}')`,
+        });
+      }
+    }
+  }
+  return Array.from(porVentana.values()).sort((a, b) => a.min - b.min).slice(0, 2);
+}
+
+function formatearResumenLlamadosClub(llamados) {
+  const arr = Array.isArray(llamados) ? llamados.filter(Boolean) : [];
+  if (arr.length === 0) return 'Condujo el DT virtual sin llamados.';
+  const partes = arr.map((l) => l.resumen_corto || `${LLAMADO_DT_SECTORES[l.sector]?.corto || 'ajuste táctico'} (${l.min}')`);
+  return `Llamó al DT (${arr.length}/2): ${partes.join(' y ')}.`;
+}
+
+function construirEstadoCanchaLlamadoDT(partido, clubId, miLado, eventosHastaMin, minAct) {
+  const cid = String(clubId || '');
+  const plantilla = (Array.isArray(state.jugadores) ? state.jugadores : [])
+    .filter((j) => String(j.club_id) === cid && !j.retirado)
+    .map(normalizarAtributosJugador);
+  const club = (state.clubes || []).find((c) => String(c.id) === cid);
+  const cargaMap = obtenerDirectivaPresidente(club)?.carga_minutos_jugadores || {};
+
+  const amonestados = new Set();
+  const expulsados = new Set();
+  const salieron = new Set();
+  const entraron = new Set();
+  let cambiosUsados = 0;
+
+  for (const ev of Array.isArray(eventosHastaMin) ? eventosHastaMin : []) {
+    if (!ev || Number(ev.min || 0) > minAct) continue;
+    const mismoLado = ev.lado === miLado || (ev.club_id && String(ev.club_id) === cid);
+    if (!mismoLado) continue;
+    if (ev.tipo === 'TARJETA') {
+      if (ev.jugador) {
+        if (ev.tarjeta === 'ROJA') expulsados.add(ev.jugador);
+        else amonestados.add(ev.jugador);
+      }
+    } else if (ev.tipo === 'CAMBIO') {
+      cambiosUsados += 1;
+      if (ev.sale) salieron.add(ev.sale);
+      if (ev.entra) entraron.add(ev.entra);
+    }
+  }
+
+  const titulares = plantilla.filter((j) => j.titular && !salieron.has(j.nombre) && !expulsados.has(j.nombre));
+  const ingresados = plantilla.filter((j) => entraron.has(j.nombre) && !expulsados.has(j.nombre));
+  const enCanchaMap = new Map();
+  for (const j of [...titulares, ...ingresados]) {
+    enCanchaMap.set(j.id, {
+      ...j,
+      amonestado: amonestados.has(j.nombre),
+      fatigado: Number(j.forma ?? 4) <= 3 || Number(cargaMap[j.id] ?? 0) >= 240,
+    });
+  }
+  const enCancha = Array.from(enCanchaMap.values()).sort((a, b) => {
+    if (a.amonestado !== b.amonestado) return a.amonestado ? -1 : 1;
+    if (a.fatigado !== b.fatigado) return a.fatigado ? -1 : 1;
+    return Number(b.media || 0) - Number(a.media || 0);
+  });
+  const suplentes = plantilla
+    .filter((j) => !enCanchaMap.has(j.id) && !salieron.has(j.nombre) && !expulsados.has(j.nombre))
+    .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
+
+  return {
+    enCancha,
+    suplentes,
+    cambiosRestantes: Math.max(0, 5 - cambiosUsados),
+    amonestados: Array.from(amonestados),
+  };
+}
+
+async function aplicarLlamadoPresidenteDT({
+  partido,
+  esPre,
+  miClub,
+  miLado,
+  minAct,
+  ventana,
+  sector,
+  plan,
+  tono,
+  cambioSaleId,
+  cambioEntraId,
+}) {
+  if (!state.sala || !partido || !miClub) return false;
+  const cid = String(miClub.id);
+  const rivalLado = miLado === 'L' ? 'V' : 'L';
+  const cronBase = Array.isArray(partido.cronica) ? partido.cronica.map((ev) => ({ ...ev })) : [];
+
+  const usados = obtenerLlamadosPartidoClub(partido, cid, state.sala);
+  if (usados.length >= 2 || usados.some((u) => Number(u.ventana) === Number(ventana))) {
+    toast('Ya utilizaste el llamado de esta ventana.', 'error');
+    return false;
+  }
+
+  let cambioObj = null;
+  let saleAmonestado = false;
+  let nombreSale = '';
+  let nombreEntra = '';
+  if (cambioSaleId && cambioEntraId && cambioSaleId !== cambioEntraId) {
+    const jSale = (state.jugadores || []).find((j) => String(j.id) === String(cambioSaleId));
+    const jEntra = (state.jugadores || []).find((j) => String(j.id) === String(cambioEntraId));
+    if (jSale && jEntra) {
+      nombreSale = jSale.nombre;
+      nombreEntra = jEntra.nombre;
+      saleAmonestado = cronBase.some(
+        (ev) => ev?.tipo === 'TARJETA' && ev.tarjeta !== 'ROJA' && ev.jugador === jSale.nombre && Number(ev.min || 0) <= minAct
+      );
+      cambioObj = { sale: jSale.nombre, entra: jEntra.nombre, sale_id: jSale.id, entra_id: jEntra.id };
+      cronBase.push({
+        tipo: 'CAMBIO',
+        min: minAct,
+        lado: miLado,
+        club_id: cid,
+        sale: jSale.nombre,
+        entra: jEntra.nombre,
+        motivo: 'Cambio dirigido por el Presidente en el llamado al DT.',
+      });
+    }
+  }
+
+  // Ajuste realista y acotado únicamente sobre el tramo restante (min > minAct)
+  const deltaXgPropio =
+    (plan === 'PRESION_ALTA' ? 0.03 : plan === 'CONTRAATAQUE' ? 0.025 : 0.015) +
+    (tono === 'PEDIR_LLEGADA' ? 0.03 : tono === 'MOTIVAR' ? 0.015 : 0) +
+    (cambioObj ? 0.015 : 0);
+  const deltaXgRival =
+    (plan === 'PRESION_ALTA' ? 0.02 : plan === 'CONTRAATAQUE' ? -0.02 : -0.015) +
+    (tono === 'PEDIR_LLEGADA' ? 0.015 : tono === 'CALMAR' ? -0.015 : 0);
+  const zonaForzada = sector === 'CERRAR_IZQ' ? 2 : sector === 'CERRAR_DER' ? 0 : 1;
+  const reducirRiesgoRoja = tono === 'CALMAR' || saleAmonestado;
+  let glNuevo = Number(partido.goles_local || 0);
+  let gvNuevo = Number(partido.goles_visitante || 0);
+
+  for (let i = 0; i < cronBase.length; i++) {
+    const ev = cronBase[i];
+    if (!ev || ev.tipo === 'VALORACIONES' || ev.tipo === 'META_ESTADIO' || ev.tipo === 'META_XG') continue;
+    if (Number(ev.min || 0) <= minAct) continue;
+
+    if (ev.tipo === 'OCASION' || ev.tipo === 'BALON_PARADO' || ev.tipo === 'GOL') {
+      const esPropio = ev.lado === miLado;
+      ev.xg_adj = Math.round(((ev.xg_adj || 0) + (esPropio ? deltaXgPropio : deltaXgRival)) * 100) / 100;
+      if (sector === 'CERRAR_IZQ' && !esPropio) ev.zona_ajuste = 1;
+      else if (sector === 'CERRAR_DER' && !esPropio) ev.zona_ajuste = 1;
+      else if (sector === 'POBLAR_MEDIO') ev.zona_ajuste = 1;
+      else if (esPropio) ev.zona_ajuste = zonaForzada;
+    }
+
+    // Si se calmó al plantel o salió el amonestado, bajar riesgo de segunda amarilla/roja restante
+    if (reducirRiesgoRoja && ev.tipo === 'TARJETA' && ev.lado === miLado) {
+      const afectaSale = saleAmonestado && nombreSale && ev.jugador === nombreSale;
+      if (afectaSale || (tono === 'CALMAR' && ev.tarjeta === 'ROJA')) {
+        cronBase[i] = {
+          tipo: 'OCASION',
+          min: ev.min,
+          lado: rivalLado,
+          sub: 'CLIMA',
+          zona_ajuste: 1,
+        };
+      }
+    }
+  }
+
+  // Probabilidad acotada de generar una ocasión adicional (y muy ocasionalmente gol) si quedan >= 12 min
+  const quedanMin = Math.max(0, 90 - minAct);
+  if (quedanMin >= 12 && (plan === 'PRESION_ALTA' || plan === 'CONTRAATAQUE' || tono === 'PEDIR_LLEGADA')) {
+    const minExtra = clampNum(minAct + Math.floor(quedanMin * 0.45), minAct + 3, 88);
+    const seedExtra = hashTextoUnidad(`${partido.id}|${cid}|${ventana}|${sector}|${plan}|${tono}|${minAct}`);
+    const jAtk = (state.jugadores || []).find((j) => String(j.club_id) === cid && !j.retirado && j.titular && j.posicion === 'DEL') ||
+      (state.jugadores || []).find((j) => String(j.club_id) === cid && !j.retirado && j.titular);
+    const convierteGol = (tono === 'PEDIR_LLEGADA' && plan === 'PRESION_ALTA' ? 0.24 : 0.16) > seedExtra;
+    if (convierteGol && jAtk) {
+      cronBase.push({
+        tipo: 'GOL',
+        min: minExtra,
+        lado: miLado,
+        club_id: cid,
+        jugador: jAtk.nombre,
+        zona_ajuste: zonaForzada,
+        xg_adj: 0.04,
+      });
+      if (miLado === 'L') glNuevo += 1;
+      else gvNuevo += 1;
+    } else {
+      cronBase.push({
+        tipo: 'OCASION',
+        min: minExtra,
+        lado: miLado,
+        club_id: cid,
+        j: nombreEntra || jAtk?.nombre || 'El atacante',
+        p: 'el arquero rival',
+        sub: 'ATAJADA',
+        zona_ajuste: zonaForzada,
+        xg_adj: 0.05,
+      });
+    }
+  }
+
+  const sectorInfo = LLAMADO_DT_SECTORES[sector] || LLAMADO_DT_SECTORES.POBLAR_MEDIO;
+  const planInfo = LLAMADO_DT_PLANES[plan] || LLAMADO_DT_PLANES.POSESION_CORTA;
+  const tonoInfo = LLAMADO_DT_TONOS[tono] || LLAMADO_DT_TONOS.MOTIVAR;
+  const resumenCorto =
+    ventana === 1
+      ? `${sectorInfo.corto} (${minAct}')`
+      : `pasó a ${planInfo.corto}${cambioObj ? ` y puso a ${cambioObj.entra}` : ''} (${minAct}')`;
+  const textoRelato = `Orden desde el palco (${minAct}'): ${sectorInfo.label}, plan ${planInfo.label} y tono ${tonoInfo.label}${cambioObj ? `. Cambio dirigido: entra ${cambioObj.entra} por ${cambioObj.sale}` : ''}.${reducirRiesgoRoja ? ' Menor riesgo de segunda amarilla.' : ''}`;
+
+  const registroLlamado = {
+    min: minAct,
+    ventana,
+    sector,
+    plan,
+    tono,
+    cambio: cambioObj,
+    resumen_corto: resumenCorto,
+    texto: textoRelato,
+  };
+
+  cronBase.push({
+    tipo: 'LLAMADO_DT',
+    min: minAct,
+    lado: miLado,
+    club_id: cid,
+    ...registroLlamado,
+  });
+
+  // Recalcular META_XG acumulado real para el final
+  const mapaFinal = calcularMapaCalorVivo(partido, cronBase, 95, 'AMBOS', miLado);
+  const idxMetaXg = cronBase.findIndex((ev) => ev?.tipo === 'META_XG');
+  const nuevaMetaXg = {
+    tipo: 'META_XG',
+    min: 0,
+    lado: 'SYS',
+    xg_local: Math.round(mapaFinal.xgLocal * 100) / 100,
+    xg_visitante: Math.round(mapaFinal.xgVis * 100) / 100,
+    tiros_claros_local: mapaFinal.tcLocal,
+    tiros_claros_vis: mapaFinal.tcVis,
+    tiros_forzados_local: mapaFinal.tfLocal,
+    tiros_forzados_vis: mapaFinal.tfVis,
+  };
+  if (idxMetaXg >= 0) cronBase[idxMetaXg] = nuevaMetaXg;
+  else cronBase.push(nuevaMetaXg);
+
+  cronBase.sort((a, b) => Number(a.min || 0) - Number(b.min || 0));
+
+  partido.cronica = cronBase;
+  partido.goles_local = glNuevo;
+  partido.goles_visitante = gvNuevo;
+
+  if (!esPre && partido.id) {
+    await db.actualizarPorId('partidos', partido.id, {
+      cronica: cronBase,
+      goles_local: glNuevo,
+      goles_visitante: gvNuevo,
+    });
+    const idxP = (state.partidos || []).findIndex((x) => String(x.id) === String(partido.id));
+    if (idxP >= 0) {
+      state.partidos[idxP] = { ...state.partidos[idxP], cronica: cronBase, goles_local: glNuevo, goles_visitante: gvNuevo };
+    }
+  }
+
+  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+    const tv = cfg.transmision_vivo && typeof cfg.transmision_vivo === 'object' ? { ...cfg.transmision_vivo } : {};
+    const llamMap = tv.llamados_dt && typeof tv.llamados_dt === 'object' ? { ...tv.llamados_dt } : {};
+    const pid = String(partido.id);
+    const porClub = llamMap[pid] && typeof llamMap[pid] === 'object' ? { ...llamMap[pid] } : {};
+    const listaPrev = Array.isArray(porClub[cid]) ? porClub[cid].filter((x) => Number(x?.ventana) !== Number(ventana)) : [];
+    listaPrev.push(registroLlamado);
+    porClub[cid] = listaPrev.sort((a, b) => a.min - b.min).slice(0, 2);
+    llamMap[pid] = porClub;
+    tv.llamados_dt = llamMap;
+    if (esPre && Array.isArray(tv.pretemporada_partidos)) {
+      tv.pretemporada_partidos = tv.pretemporada_partidos.map((mp) =>
+        String(mp.id) === pid ? { ...mp, cronica: cronBase, goles_local: glNuevo, goles_visitante: gvNuevo } : mp
+      );
+    }
+    cfg.transmision_vivo = tv;
+    return cfg;
+  });
+
+  if (state.sala?.config_competiciones?.transmision_vivo) {
+    const tvLocal = state.sala.config_competiciones.transmision_vivo;
+    tvLocal.llamados_dt = tvLocal.llamados_dt || {};
+    tvLocal.llamados_dt[String(partido.id)] = tvLocal.llamados_dt[String(partido.id)] || {};
+    const prev = Array.isArray(tvLocal.llamados_dt[String(partido.id)][cid])
+      ? tvLocal.llamados_dt[String(partido.id)][cid].filter((x) => Number(x?.ventana) !== Number(ventana))
+      : [];
+    prev.push(registroLlamado);
+    tvLocal.llamados_dt[String(partido.id)][cid] = prev.sort((a, b) => a.min - b.min).slice(0, 2);
+  }
+
+  toast(`Orden transmitida al DT (${minAct}'): ${sectorInfo.label} · ${planInfo.label}`);
+  return true;
 }
 
 function abrirModalTransmisionEnVivo() {
@@ -11054,7 +11470,7 @@ function abrirModalTransmisionEnVivo() {
               ${terminado ? 'FINAL' : 'EN VIVO'}
             </span>
             <div class="min-w-0">
-              <p class="text-xs font-semibold text-emerald-400 truncate">${esPre ? `Pretemporada J${tv.jornada}/5` : `Jornada ${tv.jornada}`} · ${minAct}' / 90' · ${climaVivo.icono} ${esc(climaVivo.nombre)}</p>
+              <p class="text-xs font-semibold text-emerald-400 truncate">${esPre ? `Pretemporada J${tv.jornada}/5` : `Jornada ${tv.jornada}`} · <span id="lbl-vivo-min-top">${minAct}' / 90'</span> · ${climaVivo.icono} ${esc(climaVivo.nombre)}</p>
               <h3 class="font-display text-xl font-bold text-white truncate">${esc(tituloComp)}</h3>
             </div>
           </div>
@@ -11063,7 +11479,7 @@ function abrirModalTransmisionEnVivo() {
 
         <!-- Barra de progreso 90 minutos -->
         <div class="w-full h-2 rounded-full bg-canvas overflow-hidden border border-white/10">
-          <div class="h-full bg-emerald-500 transition-all duration-500" style="width: ${Math.round((minAct / 90) * 100)}%"></div>
+          <div id="bar-vivo-progress" class="h-full bg-emerald-500 transition-all duration-500" style="width: ${Math.round((minAct / 90) * 100)}%"></div>
         </div>
 
         <!-- Carrusel horizontal de partidos simultáneos -->
@@ -11173,6 +11589,139 @@ function abrirModalTransmisionEnVivo() {
         })()}
 
         ${(() => {
+          const esMiMatchVivo = Boolean(state.miClubId && (String(m.local_id) === String(state.miClubId) || String(m.visitante_id) === String(state.miClubId)));
+          if (!esMiMatchVivo) return '';
+          const miLadoLlam = String(m.visitante_id) === String(state.miClubId) ? 'V' : 'L';
+          const usadosLlam = obtenerLlamadosPartidoClub(m, state.miClubId, state.sala);
+          const disponibles = Math.max(0, 2 - usadosLlam.length);
+          const ventAct = obtenerVentanaLlamadoDT(minAct);
+          const ventYaUsada = ventAct ? usadosLlam.some((u) => Number(u.ventana) === ventAct.num) : false;
+          const puedeLlamar = !terminado && disponibles > 0 && Boolean(ventAct) && !ventYaUsada;
+          const mapaResumenLlam = calcularMapaCalorVivo(m, eventos, minAct, 'AMBOS', miLadoLlam);
+          const xgMioStr = (miLadoLlam === 'L' ? mapaResumenLlam.xgLocal : mapaResumenLlam.xgVis).toFixed(2);
+          const xgRivStr = (miLadoLlam === 'L' ? mapaResumenLlam.xgVis : mapaResumenLlam.xgLocal).toFixed(2);
+
+          if (!state.vivoLlamadoAbierto) {
+            const subHint = terminado
+              ? `${usadosLlam.length}/2 llamados realizados`
+              : disponibles === 0
+              ? 'Ya usaste tus 2 llamados en este partido'
+              : ventAct && !ventYaUsada
+              ? `Ventana ${ventAct.num} abierta (${ventAct.etiqueta})`
+              : ventYaUsada
+              ? `Ventana ${ventAct.num} usada · ${ventAct.num === 1 ? "Próx: 60'–78'" : 'Sin más ventanas'}`
+              : minAct < 40
+              ? "Ventanas: 40'–55' y 60'–78'"
+              : minAct < 60
+              ? "Próxima ventana: 60'–78'"
+              : 'Ventanas cerradas';
+            return `<div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface border border-white/10">
+              <div class="min-w-0">
+                <p class="text-[11px] font-semibold text-white">Línea directa con el DT</p>
+                <p class="text-[10px] text-slate-400 truncate">${esc(subHint)}${usadosLlam.length > 0 ? ` · ${esc(usadosLlam.map((u) => u.resumen_corto).join(' · '))}` : ''}</p>
+              </div>
+              <button id="btn-vivo-abrir-llamado" type="button" ${puedeLlamar ? '' : 'disabled'} class="min-h-[38px] px-3 rounded-xl text-xs font-bold shrink-0 transition-colors ${
+                puedeLlamar
+                  ? 'bg-sky-600 hover:bg-sky-500 text-white'
+                  : 'bg-panel border border-white/10 text-slate-400 cursor-not-allowed'
+              }">
+                Llamar al DT (${disponibles} disponible${disponibles === 1 ? '' : 's'})
+              </button>
+            </div>`;
+          }
+
+          const form = state.vivoLlamadoForm || {
+            sector: 'POBLAR_MEDIO',
+            plan: 'CONTRAATAQUE',
+            tono: 'MOTIVAR',
+            cambioSaleId: '',
+            cambioEntraId: '',
+          };
+          const estCancha = construirEstadoCanchaLlamadoDT(m, state.miClubId, miLadoLlam, eventos, minAct);
+          const amonTxt = estCancha.amonestados.length > 0 ? ` · Amonestados: ${estCancha.amonestados.join(', ')}` : '';
+          return `<div class="p-3.5 rounded-2xl bg-sky-950/35 border border-sky-400/45 space-y-3 text-xs">
+            <div class="flex items-start justify-between gap-2">
+              <div>
+                <p class="text-[10px] font-bold uppercase tracking-wider text-sky-300">Llamado al DT · Ventana ${ventAct?.num || 1} (${minAct}')</p>
+                <p class="text-[11px] text-slate-200 mt-0.5">Resumen del DT hasta el ${minAct}': carril más cargado <strong>${esc(mapaResumenLlam.bandaDominante)}</strong> · xG <strong>${xgMioStr} vs ${xgRivStr}</strong>${esc(amonTxt)}.</p>
+              </div>
+              <button id="btn-vivo-llamado-cerrar-x" type="button" class="min-w-[30px] min-h-[30px] rounded-lg bg-panel text-slate-300">✕</button>
+            </div>
+
+            <div class="space-y-1">
+              <p class="text-[10px] font-bold uppercase text-slate-400">Ajuste de sector</p>
+              <div class="grid grid-cols-3 gap-1.5">
+                ${Object.entries(LLAMADO_DT_SECTORES)
+                  .map(
+                    ([k, info]) => `<button type="button" data-llam-sector="${k}" class="btn-llam-sector min-h-[36px] px-2 rounded-xl border text-[11px] font-semibold leading-tight ${
+                      form.sector === k ? 'bg-sky-600 border-sky-400 text-white' : 'bg-panel border-white/10 text-slate-300'
+                    }">${esc(info.label)}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="space-y-1">
+              <p class="text-[10px] font-bold uppercase text-slate-400">Plan de juego</p>
+              <div class="grid grid-cols-3 gap-1.5">
+                ${Object.entries(LLAMADO_DT_PLANES)
+                  .map(
+                    ([k, info]) => `<button type="button" data-llam-plan="${k}" class="btn-llam-plan min-h-[36px] px-2 rounded-xl border text-[11px] font-semibold leading-tight ${
+                      form.plan === k ? 'bg-emerald-600 border-emerald-400 text-white' : 'bg-panel border-white/10 text-slate-300'
+                    }">${esc(info.label)}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            <div class="space-y-1">
+              <p class="text-[10px] font-bold uppercase text-slate-400">Tono al plantel</p>
+              <div class="grid grid-cols-3 gap-1.5">
+                ${Object.entries(LLAMADO_DT_TONOS)
+                  .map(
+                    ([k, info]) => `<button type="button" data-llam-tono="${k}" class="btn-llam-tono min-h-[36px] px-2 rounded-xl border text-[11px] font-semibold leading-tight ${
+                      form.tono === k ? 'bg-amber-500 border-amber-300 text-slate-950 font-bold' : 'bg-panel border-white/10 text-slate-300'
+                    }">${esc(info.label)}</button>`
+                  )
+                  .join('')}
+              </div>
+            </div>
+
+            ${
+              estCancha.cambiosRestantes > 0 && estCancha.enCancha.length > 0 && estCancha.suplentes.length > 0
+                ? `<div class="space-y-1.5 pt-1 border-t border-white/10">
+                    <p class="text-[10px] font-bold uppercase text-slate-400">Cambio dirigido opcional (${estCancha.cambiosRestantes} cupo(s) disp.)</p>
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                      <select id="sel-llam-sale" class="min-h-[38px] px-2.5 rounded-xl bg-canvas border border-white/15 text-[11px] text-white">
+                        <option value="">Sale: Sin cambio</option>
+                        ${estCancha.enCancha
+                          .map((j) => {
+                            const flags = [j.amonestado ? '🟨 Amon.' : '', j.fatigado ? '😓 Fatig.' : ''].filter(Boolean).join(' ');
+                            return `<option value="${esc(j.id)}" ${String(form.cambioSaleId) === String(j.id) ? 'selected' : ''}>${esc(j.nombre)} (${j.posicion} · ${j.media})${flags ? ` · ${flags}` : ''}</option>`;
+                          })
+                          .join('')}
+                      </select>
+                      <select id="sel-llam-entra" class="min-h-[38px] px-2.5 rounded-xl bg-canvas border border-white/15 text-[11px] text-white">
+                        <option value="">Entra: Elegir reemplazo</option>
+                        ${estCancha.suplentes
+                          .map(
+                            (j) => `<option value="${esc(j.id)}" ${String(form.cambioEntraId) === String(j.id) ? 'selected' : ''}>${esc(j.nombre)} (${j.posicion} · ${j.media})</option>`
+                          )
+                          .join('')}
+                      </select>
+                    </div>
+                  </div>`
+                : ''
+            }
+
+            <div class="grid grid-cols-2 gap-2 pt-1">
+              <button id="btn-vivo-llamado-dejar" type="button" class="min-h-[40px] rounded-xl bg-panel border border-white/10 text-slate-200 text-xs font-semibold">Dejar al DT</button>
+              <button id="btn-vivo-llamado-enviar" type="button" class="min-h-[40px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">Transmitir orden</button>
+            </div>
+          </div>`;
+        })()}
+
+        ${(() => {
           if (!terminado) return '';
           const valEv = cronicaAll.find((ev) => ev?.tipo === 'VALORACIONES');
           const mvp = valEv?.mvp || (Array.isArray(valEv?.datos) ? valEv.datos.slice().sort((a, b) => Number(b.nota || 0) - Number(a.nota || 0))[0] : null);
@@ -11257,19 +11806,25 @@ function abrirModalTransmisionEnVivo() {
     `;
 
     abrirModal(html, 'wide');
-    document.getElementById('cerrar-modal-vivo').onclick = cerrarModal;
+    document.getElementById('cerrar-modal-vivo').onclick = () => {
+      state.vivoLlamadoAbierto = false;
+      cerrarModal();
+    };
     document.getElementById('btn-vivo-tab-relato').onclick = () => { state.vivoSubTab = 'relato'; renderVivo(); };
     document.getElementById('btn-vivo-tab-tabla').onclick = () => { state.vivoSubTab = 'tabla'; renderVivo(); };
     document.getElementById('btn-vivo-prev').onclick = () => {
+      state.vivoLlamadoAbierto = false;
       state.vivoPartidoIdx = (state.vivoPartidoIdx - 1 + partidosTv.length) % partidosTv.length;
       renderVivo();
     };
     document.getElementById('btn-vivo-next').onclick = () => {
+      state.vivoLlamadoAbierto = false;
       state.vivoPartidoIdx = (state.vivoPartidoIdx + 1) % partidosTv.length;
       renderVivo();
     };
     document.querySelectorAll('.btn-vivo-pick').forEach((b) => {
       b.onclick = () => {
+        state.vivoLlamadoAbierto = false;
         state.vivoPartidoIdx = Number(b.dataset.vivoIdx || 0);
         renderVivo();
       };
@@ -11280,8 +11835,95 @@ function abrirModalTransmisionEnVivo() {
         renderVivo();
       };
     });
+
+    const btnAbrirLlam = document.getElementById('btn-vivo-abrir-llamado');
+    if (btnAbrirLlam) {
+      btnAbrirLlam.onclick = () => {
+        state.vivoLlamadoAbierto = true;
+        state.vivoLlamadoForm = {
+          sector: 'POBLAR_MEDIO',
+          plan: 'CONTRAATAQUE',
+          tono: 'MOTIVAR',
+          cambioSaleId: '',
+          cambioEntraId: '',
+        };
+        renderVivo();
+      };
+    }
+    const cerrarLlam = () => {
+      state.vivoLlamadoAbierto = false;
+      renderVivo();
+    };
+    const btnCerrarLlamX = document.getElementById('btn-vivo-llamado-cerrar-x');
+    if (btnCerrarLlamX) btnCerrarLlamX.onclick = cerrarLlam;
+    const btnDejarDt = document.getElementById('btn-vivo-llamado-dejar');
+    if (btnDejarDt) btnDejarDt.onclick = cerrarLlam;
+
+    document.querySelectorAll('.btn-llam-sector').forEach((b) => {
+      b.onclick = () => {
+        state.vivoLlamadoForm = { ...(state.vivoLlamadoForm || {}), sector: b.dataset.llamSector };
+        renderVivo();
+      };
+    });
+    document.querySelectorAll('.btn-llam-plan').forEach((b) => {
+      b.onclick = () => {
+        state.vivoLlamadoForm = { ...(state.vivoLlamadoForm || {}), plan: b.dataset.llamPlan };
+        renderVivo();
+      };
+    });
+    document.querySelectorAll('.btn-llam-tono').forEach((b) => {
+      b.onclick = () => {
+        state.vivoLlamadoForm = { ...(state.vivoLlamadoForm || {}), tono: b.dataset.llamTono };
+        renderVivo();
+      };
+    });
+    const selSale = document.getElementById('sel-llam-sale');
+    if (selSale) {
+      selSale.onchange = () => {
+        state.vivoLlamadoForm = { ...(state.vivoLlamadoForm || {}), cambioSaleId: selSale.value };
+      };
+    }
+    const selEntra = document.getElementById('sel-llam-entra');
+    if (selEntra) {
+      selEntra.onchange = () => {
+        state.vivoLlamadoForm = { ...(state.vivoLlamadoForm || {}), cambioEntraId: selEntra.value };
+      };
+    }
+    const btnEnviarLlam = document.getElementById('btn-vivo-llamado-enviar');
+    if (btnEnviarLlam) {
+      btnEnviarLlam.onclick = async () => {
+        btnEnviarLlam.disabled = true;
+        const mNow = partidosTv[state.vivoPartidoIdx] || partidosTv[0];
+        const minNow = obtenerMinutoEnVivo();
+        const ventNow = obtenerVentanaLlamadoDT(minNow);
+        const miClubNow = clubMap.get(state.miClubId);
+        if (!ventNow || !miClubNow || !mNow) {
+          state.vivoLlamadoAbierto = false;
+          renderVivo();
+          return;
+        }
+        const formNow = state.vivoLlamadoForm || {};
+        await aplicarLlamadoPresidenteDT({
+          partido: mNow,
+          esPre,
+          miClub: miClubNow,
+          miLado: String(mNow.visitante_id) === String(miClubNow.id) ? 'V' : 'L',
+          minAct: minNow,
+          ventana: ventNow.num,
+          sector: formNow.sector || 'POBLAR_MEDIO',
+          plan: formNow.plan || 'CONTRAATAQUE',
+          tono: formNow.tono || 'MOTIVAR',
+          cambioSaleId: formNow.cambioSaleId || '',
+          cambioEntraId: formNow.cambioEntraId || '',
+        });
+        state.vivoLlamadoAbierto = false;
+        renderVivo();
+      };
+    }
+
     document.getElementById('btn-vivo-saltar').onclick = async (e) => {
       e.currentTarget.disabled = true;
+      state.vivoLlamadoAbierto = false;
       await finalizarTransmisionEnVivo();
     };
   };
@@ -11293,9 +11935,20 @@ function abrirModalTransmisionEnVivo() {
     if (!rootModal || rootModal.classList.contains('hidden')) {
       clearInterval(state.vivoTimerId);
       state.vivoTimerId = null;
+      state.vivoLlamadoAbierto = false;
       return;
     }
     const minNow = obtenerMinutoEnVivo();
+    if (state.vivoLlamadoAbierto && minNow < 90 && obtenerVentanaLlamadoDT(minNow)) {
+      const topLbl = document.getElementById('lbl-vivo-min-top');
+      if (topLbl) topLbl.textContent = `${minNow}' / 90'`;
+      const bar = document.getElementById('bar-vivo-progress');
+      if (bar) bar.style.width = `${Math.round((minNow / 90) * 100)}%`;
+      return;
+    }
+    if (state.vivoLlamadoAbierto && !obtenerVentanaLlamadoDT(minNow)) {
+      state.vivoLlamadoAbierto = false;
+    }
     renderVivo();
     if (minNow >= 90 && state.vivoTimerId) {
       clearInterval(state.vivoTimerId);
@@ -11305,6 +11958,617 @@ function abrirModalTransmisionEnVivo() {
       });
     }
   }, 1000);
+}
+
+// ============================================================================
+// SISTEMA DE CALENDARIO HÍBRIDO CON REDISTRIBUCIÓN DINÁMICA (GMT-3)
+// ============================================================================
+const CALENDARIO_TZ_AR = 'America/Argentina/Buenos_Aires';
+const CALENDARIO_DIAS_CORTOS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
+const CALENDARIO_MESES_CORTOS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+const CALENDARIO_INTERVALO_BASE_MIN = 120; // 2 h reales por día virtual (ritmo base: 7 días / 16 h activas ≈ 1 sem/día)
+const CALENDARIO_INTERVALO_MIN = 15; // mínimo 15 min reales por día virtual al redistribuir
+const CODIGOS_COPAS_CALENDARIO = new Set([
+  'COPA_LIBERTADORES',
+  'COPA_SUDAMERICANA',
+  'COPA_ARGENTINA',
+  'RECOPA_DE_CAMPEONES',
+  'RECOPA_SUDAMERICANA',
+  'SUPERCOPA_ARGENTINA',
+  'SUPERCOPA_INTERNACIONAL',
+  'TROFEO_DE_CAMPEONES',
+  'MUNDIAL_DE_CLUBES',
+]);
+
+function esCompeticionCopaCalendario(comp) {
+  if (!comp) return false;
+  const cod = obtenerCodigoCompeticion(comp);
+  if (CODIGOS_COPAS_CALENDARIO.has(cod)) return true;
+  if (comp.tipo === 'COPA_INTERNACIONAL' || comp.tipo === 'COPA_NACIONAL') return true;
+  if (comp.formato === 'ELIMINATORIA') return true;
+  return false;
+}
+
+function obtenerPartesHoraArgentina(ms = Date.now()) {
+  const dt = new Date(Number.isFinite(ms) ? ms : Date.now());
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: CALENDARIO_TZ_AR,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).formatToParts(dt);
+  const map = {};
+  for (const p of parts) map[p.type] = p.value;
+  const hourRaw = Number(map.hour || 0);
+  const hour = hourRaw === 24 ? 0 : hourRaw;
+  const year = Number(map.year || 2026);
+  const month = Number(map.month || 1);
+  const day = Number(map.day || 1);
+  const minute = Number(map.minute || 0);
+  const second = Number(map.second || 0);
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    second,
+    ymd: `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+  };
+}
+
+function construirMsEnArgentina(ymd, hour = 0, minute = 0, second = 0) {
+  const [y, m, d] = String(ymd || '2026-04-13').split('-').map(Number);
+  // America/Argentina/Buenos_Aires es UTC-03:00 fijo sin horario de verano
+  return Date.UTC(y || 2026, (m || 1) - 1, d || 1, (hour || 0) + 3, minute || 0, second || 0);
+}
+
+function sumarDiasFechaYMD(ymd, deltaDias = 1) {
+  const [y, m, d] = String(ymd || '2026-04-13').split('-').map(Number);
+  const dt = new Date(Date.UTC(y || 2026, (m || 1) - 1, (d || 1) + Number(deltaDias || 0)));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(dt.getUTCDate()).padStart(2, '0')}`;
+}
+
+function estaEnPausaNocturnaAR(ms = Date.now()) {
+  const { hour } = obtenerPartesHoraArgentina(ms);
+  return hour >= 0 && hour < 8;
+}
+
+function minutosHastaMedianocheAR(ms = Date.now()) {
+  const p = obtenerPartesHoraArgentina(ms);
+  if (p.hour >= 0 && p.hour < 8) return 0;
+  const mananaYmd = sumarDiasFechaYMD(p.ymd, 1);
+  const medianocheMs = construirMsEnArgentina(mananaYmd, 0, 0, 0);
+  return Math.max(0, Math.floor((medianocheMs - ms) / 60000));
+}
+
+function calcularSiguienteTickEnFranja(ahoraMs = Date.now(), intervaloMin = CALENDARIO_INTERVALO_BASE_MIN) {
+  const p = obtenerPartesHoraArgentina(ahoraMs);
+  // Si estamos en pausa nocturna (00:00–07:59 GMT-3), el próximo salto se programa a las 08:00 de hoy con ritmo base 2 h
+  if (p.hour >= 0 && p.hour < 8) {
+    return {
+      iso: new Date(construirMsEnArgentina(p.ymd, 8, 0, 0)).toISOString(),
+      intervalo_min: CALENDARIO_INTERVALO_BASE_MIN,
+      en_pausa_nocturna: true,
+    };
+  }
+  const intSafe = clampNum(Math.round(Number(intervaloMin || CALENDARIO_INTERVALO_BASE_MIN)), CALENDARIO_INTERVALO_MIN, CALENDARIO_INTERVALO_BASE_MIN);
+  const candMs = ahoraMs + intSafe * 60000;
+  const mananaYmd = sumarDiasFechaYMD(p.ymd, 1);
+  const medianocheMs = construirMsEnArgentina(mananaYmd, 0, 0, 0);
+  if (candMs >= medianocheMs) {
+    // Lo pendiente al llegar a 00:00 se reanuda a las 08:00 con ritmo base de 2 h
+    return {
+      iso: new Date(construirMsEnArgentina(mananaYmd, 8, 0, 0)).toISOString(),
+      intervalo_min: CALENDARIO_INTERVALO_BASE_MIN,
+      en_pausa_nocturna: false,
+    };
+  }
+  return {
+    iso: new Date(candMs).toISOString(),
+    intervalo_min: intSafe,
+    en_pausa_nocturna: false,
+  };
+}
+
+function determinarTipoDiaVirtual(diaSemanaIdx) {
+  // Mié (2) = Copa · Sáb (5) o Dom (6) = Liga · Resto = Entreno / Recuperación
+  if (diaSemanaIdx === 2) return 'COPA';
+  if (diaSemanaIdx === 6 || diaSemanaIdx === 5) return 'LIGA';
+  return 'ENTRENO';
+}
+
+function obtenerPartidosDelDiaVirtual(cal, sala = state.sala, partidos = state.partidos, competiciones = state.competiciones) {
+  if (!sala) return { tipo: 'ENTRENO', partidos: [], jornadaRef: null, esPretemporada: false };
+  const enPre = esEtapaPretemporadaActiva(sala, partidos);
+  const diaIdx = Number(cal?.dia_semana_idx ?? 0);
+  const esDiaCopa = diaIdx === 2;
+  const esDiaLiga = diaIdx === 6 || diaIdx === 5;
+  if (enPre) {
+    const preEst = obtenerEstadoPretemporadaSala(sala);
+    if (esDiaLiga || esDiaCopa) {
+      return { tipo: 'LIGA', partidos: [], jornadaRef: Number(preEst?.jornada_pre || 1), esPretemporada: true };
+    }
+    return { tipo: 'ENTRENO', partidos: [], jornadaRef: Number(preEst?.jornada_pre || 1), esPretemporada: true };
+  }
+  const compMap = new Map((competiciones || []).map((c) => [c.id, c]));
+  const temp = Number(sala.temporada_actual || 1);
+  const pendientes = (partidos || []).filter((p) => p && Number(p.temporada || 1) === temp && !p.jugado);
+  if (pendientes.length === 0) return { tipo: 'ENTRENO', partidos: [], jornadaRef: null, esPretemporada: false };
+
+  const deCopa = pendientes.filter((p) => esCompeticionCopaCalendario(compMap.get(p.competicion_id)));
+  const deLiga = pendientes.filter((p) => !esCompeticionCopaCalendario(compMap.get(p.competicion_id)));
+
+  if (esDiaCopa && deCopa.length > 0) {
+    const minJ = Math.min(...deCopa.map((p) => Number(p.jornada || 1)));
+    return {
+      tipo: 'COPA',
+      partidos: deCopa.filter((p) => Number(p.jornada || 1) === minJ),
+      jornadaRef: minJ,
+      esPretemporada: false,
+    };
+  }
+  if (esDiaLiga && deLiga.length > 0) {
+    const minJ = Math.min(...deLiga.map((p) => Number(p.jornada || 1)));
+    return {
+      tipo: 'LIGA',
+      partidos: deLiga.filter((p) => Number(p.jornada || 1) === minJ),
+      jornadaRef: minJ,
+      esPretemporada: false,
+    };
+  }
+  // Si es Dom y no quedan fechas de liga pero sí de copa pendiente, no forzar hasta Mié salvo que no haya liga nunca más
+  if (diaIdx === 6 && deLiga.length === 0 && deCopa.length > 0) {
+    const minJ = Math.min(...deCopa.map((p) => Number(p.jornada || 1)));
+    return {
+      tipo: 'COPA',
+      partidos: deCopa.filter((p) => Number(p.jornada || 1) === minJ),
+      jornadaRef: minJ,
+      esPretemporada: false,
+    };
+  }
+  return { tipo: 'ENTRENO', partidos: [], jornadaRef: null, esPretemporada: false };
+}
+
+function normalizarCalendarioSala(sala = state.sala, competiciones = state.competiciones, partidos = state.partidos) {
+  const ahoraMs = Date.now();
+  const raw = sala?.config_competiciones?.calendario;
+  const base = raw && typeof raw === 'object' ? { ...raw } : {};
+  const diaIdx = clampNum(Math.round(Number.isFinite(Number(base.dia_semana_idx)) ? Number(base.dia_semana_idx) : 2), 0, 6);
+  const fechaYmd = typeof base.fecha_virtual_iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(base.fecha_virtual_iso)
+    ? base.fecha_virtual_iso
+    : '2026-04-15'; // Mié 15 Abr inicial
+  const semanaVirtual = Math.max(1, Math.round(Number(base.semana_virtual || 1)));
+  const horasMax = clampNum(Math.round(Number(base.horas_inactividad_max || 48)), 48, 72);
+  const intervaloMin = clampNum(
+    Math.round(Number(base.intervalo_min || CALENDARIO_INTERVALO_BASE_MIN)),
+    CALENDARIO_INTERVALO_MIN,
+    CALENDARIO_INTERVALO_BASE_MIN
+  );
+  const ultAct = typeof base.ultima_actividad_humana === 'string' && Number.isFinite(Date.parse(base.ultima_actividad_humana))
+    ? base.ultima_actividad_humana
+    : new Date(ahoraMs).toISOString();
+  const sigDef = calcularSiguienteTickEnFranja(ahoraMs, intervaloMin);
+  const proximoTick = typeof base.proximo_tick_en === 'string' && Number.isFinite(Date.parse(base.proximo_tick_en))
+    ? base.proximo_tick_en
+    : sigDef.iso;
+  const enPausaNocturna = estaEnPausaNocturnaAR(ahoraMs);
+  const diffInactMs = ahoraMs - Date.parse(ultAct);
+  const pausadoInact = Boolean(base.pausado_inactividad) || diffInactMs > horasMax * 3600000;
+
+  const cal = {
+    dia_semana_idx: diaIdx,
+    fecha_virtual_iso: fechaYmd,
+    semana_virtual: semanaVirtual,
+    intervalo_min: enPausaNocturna ? CALENDARIO_INTERVALO_BASE_MIN : intervaloMin,
+    proximo_tick_en: proximoTick,
+    pausado_inactividad: pausadoInact,
+    horas_inactividad_max: horasMax,
+    ultima_actividad_humana: ultAct,
+    en_pausa_nocturna: enPausaNocturna,
+    redistribuido_en_dia: base.redistribuido_en_dia || null,
+    redistribuido: Boolean(base.redistribuido),
+    tipo_dia: determinarTipoDiaVirtual(diaIdx),
+  };
+  const infoDia = obtenerPartidosDelDiaVirtual(cal, sala, partidos, competiciones);
+  cal.tipo_dia = infoDia.tipo;
+  cal.jornada_dia = infoDia.jornadaRef;
+  cal.partidos_hoy_count = infoDia.partidos.length;
+  return cal;
+}
+
+function obtenerHumanosRequeridosHoy(cal = null, sala = state.sala, clubes = state.clubes, partidos = state.partidos, competiciones = state.competiciones) {
+  const humanos = (Array.isArray(clubes) ? clubes : []).filter((c) => Boolean(c?.es_humano));
+  if (humanos.length === 0) return { requeridos: [], descansando: [], infoDia: { tipo: 'ENTRENO', partidos: [], esPretemporada: false } };
+  const calAct = cal || normalizarCalendarioSala(sala, competiciones, partidos);
+  const infoDia = obtenerPartidosDelDiaVirtual(calAct, sala, partidos, competiciones);
+
+  if (infoDia.tipo === 'COPA' && !infoDia.esPretemporada && infoDia.partidos.length > 0) {
+    const idsJuegan = new Set();
+    for (const p of infoDia.partidos) {
+      if (p.local_id) idsJuegan.add(String(p.local_id));
+      if (p.visitante_id) idsJuegan.add(String(p.visitante_id));
+    }
+    const requeridos = humanos.filter((h) => idsJuegan.has(String(h.id)));
+    const descansando = humanos.filter((h) => !idsJuegan.has(String(h.id)));
+    return { requeridos, descansando, infoDia };
+  }
+  return { requeridos: humanos, descansando: [], infoDia };
+}
+
+function redistribuirCalendarioAlAdelantar(calActual, ahoraMs = Date.now(), { diasAvanzados = 1 } = {}) {
+  const cal = { ...calActual };
+  const dAdv = Math.max(0, Math.round(Number(diasAvanzados || 0)));
+  if (dAdv > 0) {
+    const rawIdx = Number(cal.dia_semana_idx || 0) + dAdv;
+    const semExtras = Math.floor(rawIdx / 7);
+    cal.dia_semana_idx = rawIdx % 7;
+    cal.semana_virtual = Math.max(1, Number(cal.semana_virtual || 1) + semExtras);
+    cal.fecha_virtual_iso = sumarDiasFechaYMD(cal.fecha_virtual_iso || '2026-04-15', dAdv);
+  }
+  const pAr = obtenerPartesHoraArgentina(ahoraMs);
+  if (pAr.hour >= 0 && pAr.hour < 8) {
+    // En pausa nocturna, reanuda a las 08:00 con ritmo base de 2 h
+    const sig = calcularSiguienteTickEnFranja(ahoraMs, CALENDARIO_INTERVALO_BASE_MIN);
+    cal.intervalo_min = CALENDARIO_INTERVALO_BASE_MIN;
+    cal.proximo_tick_en = sig.iso;
+    cal.en_pausa_nocturna = true;
+    cal.redistribuido = false;
+  } else {
+    const minutos_restantes = minutosHastaMedianocheAR(ahoraMs);
+    // Si recién terminó Dom (dia_semana_idx ahora es 0 = Lun), usar 7 para la semana nueva
+    const dias_restantes_semana = cal.dia_semana_idx === 0 ? 7 : Math.max(1, 7 - cal.dia_semana_idx);
+    const intervalo = Math.max(CALENDARIO_INTERVALO_MIN, Math.floor(minutos_restantes / dias_restantes_semana));
+    const sig = calcularSiguienteTickEnFranja(ahoraMs, intervalo);
+    cal.intervalo_min = sig.intervalo_min;
+    cal.proximo_tick_en = sig.iso;
+    cal.en_pausa_nocturna = false;
+    cal.redistribuido = sig.intervalo_min < CALENDARIO_INTERVALO_BASE_MIN;
+    cal.redistribuido_en_dia = pAr.ymd;
+  }
+  cal.tipo_dia = determinarTipoDiaVirtual(cal.dia_semana_idx);
+  return cal;
+}
+
+function formatearFechaVirtualAR(cal) {
+  const idx = clampNum(Number(cal?.dia_semana_idx ?? 0), 0, 6);
+  const diaNom = CALENDARIO_DIAS_CORTOS[idx] || 'Lun';
+  const [, mm, dd] = String(cal?.fecha_virtual_iso || '2026-04-15').split('-').map(Number);
+  const mesNom = CALENDARIO_MESES_CORTOS[Math.max(0, (mm || 1) - 1)] || 'Ene';
+  const etiTipo = cal?.tipo_dia === 'COPA' ? 'Copa' : cal?.tipo_dia === 'LIGA' ? 'Liga' : 'Entreno';
+  return `${diaNom} ${dd || 1} ${mesNom} · ${etiTipo}`;
+}
+
+function formatearHoraRealAR(iso) {
+  if (!iso) return '--:--';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '--:--';
+  const p = obtenerPartesHoraArgentina(ts);
+  return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+function formatearIntervaloMin(min) {
+  const m = Math.max(1, Math.round(Number(min || CALENDARIO_INTERVALO_BASE_MIN)));
+  if (m % 60 === 0) return `${m / 60} h / día virtual`;
+  if (m > 60) {
+    const h = Math.floor(m / 60);
+    const r = m % 60;
+    return `${h} h ${r} min / día virtual`;
+  }
+  return `${m} min / día virtual`;
+}
+
+function obtenerClaveSemanaArgentina(ymd) {
+  const [yy, mm, dd] = String(ymd || '2026-04-15').split('-').map(Number);
+  const dt = new Date(Date.UTC(yy || 2026, (mm || 1) - 1, dd || 1));
+  const day = dt.getUTCDay() || 7;
+  dt.setUTCDate(dt.getUTCDate() + 4 - day);
+  const yearStart = new Date(Date.UTC(dt.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((dt.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${dt.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+}
+
+function obtenerPresenciaDiariaClub(club) {
+  const raw = obtenerDirectivaPresidente(club)?.presencia_diaria;
+  const p = raw && typeof raw === 'object' ? raw : {};
+  const hoyAr = obtenerPartesHoraArgentina(Date.now()).ymd;
+  const semAr = obtenerClaveSemanaArgentina(hoyAr);
+  const mismaSemana = p.semana_ar === semAr;
+  return {
+    ultima_fecha_ar: p.ultima_fecha_ar || null,
+    semana_ar: semAr,
+    presente_hoy: p.ultima_fecha_ar === hoyAr,
+    dias_semana: mismaSemana ? Math.max(0, Number(p.dias_semana || 0)) : 0,
+    bonus_confianza_semana: mismaSemana ? clampNum(Number(p.bonus_confianza_semana || 0), 0, 4) : 0,
+    bonus_aficion_semana: mismaSemana ? clampNum(Number(p.bonus_aficion_semana || 0), 0, 4) : 0,
+    total_dias: Math.max(0, Number(p.total_dias || 0)),
+    ultimo_ingreso_en: p.ultimo_ingreso_en || null,
+  };
+}
+
+async function registrarPresenciaDiariaClub(salaId) {
+  if (!salaId || !state.miClubId) return false;
+  const miClub = (state.clubes || []).find((c) => String(c.id) === String(state.miClubId));
+  if (!miClub || !miClub.es_humano) return false;
+  const ahoraMs = Date.now();
+  const hoyAr = obtenerPartesHoraArgentina(ahoraMs).ymd;
+  const semAr = obtenerClaveSemanaArgentina(hoyAr);
+  const dir = obtenerDirectivaPresidente(miClub);
+  const prev = dir?.presencia_diaria && typeof dir.presencia_diaria === 'object' ? dir.presencia_diaria : {};
+  // Tope estricto: 1 vez por día real GMT-3 (no premia recargas repetidas)
+  if (prev.ultima_fecha_ar === hoyAr) return false;
+
+  const mismaSemana = prev.semana_ar === semAr;
+  const diasSem = (mismaSemana ? Number(prev.dias_semana || 0) : 0) + 1;
+  const bonusConfSem = clampNum((mismaSemana ? Number(prev.bonus_confianza_semana || 0) : 0) + 1, 0, 4);
+  const bonusAfSem = clampNum((mismaSemana ? Number(prev.bonus_aficion_semana || 0) : 0) + 1, 0, 4);
+  const nuevoPd = {
+    ultima_fecha_ar: hoyAr,
+    semana_ar: semAr,
+    dias_semana: Math.min(7, diasSem),
+    bonus_confianza_semana: bonusConfSem,
+    bonus_aficion_semana: bonusAfSem,
+    total_dias: Math.max(0, Number(prev.total_dias || 0)) + 1,
+    ultimo_ingreso_en: new Date(ahoraMs).toISOString(),
+  };
+  await db.actualizarPorId('clubes', miClub.id, {
+    directiva_presidente: {
+      ...dir,
+      presencia_diaria: nuevoPd,
+    },
+  });
+  miClub.directiva_presidente = { ...dir, presencia_diaria: nuevoPd };
+  toast(`Presidente presente hoy (${hoyAr}, GMT-3): +1 Confianza / Afición (tope +4/sem).`);
+  return true;
+}
+
+async function registrarActividadHumanaCalendario(salaId) {
+  if (!salaId || !state.sala || state.sala.id !== salaId) return;
+  if (!obtenerUsuarioAuthId() && !state.miClubId) return;
+  await registrarPresenciaDiariaClub(salaId).catch(() => {});
+  const calRaw = state.sala?.config_competiciones?.calendario;
+  const ahoraMs = Date.now();
+  const prevTs = calRaw?.ultima_actividad_humana ? Date.parse(calRaw.ultima_actividad_humana) : 0;
+  const estabaPausado = Boolean(calRaw?.pausado_inactividad);
+  // Throttle: actualizar si pasaron >= 5 min, no existe el objeto calendario o estaba pausado por inactividad
+  if (calRaw && !estabaPausado && Number.isFinite(prevTs) && ahoraMs - prevTs < 300000) return;
+
+  const calNorm = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const sig = estabaPausado
+    ? calcularSiguienteTickEnFranja(ahoraMs, CALENDARIO_INTERVALO_BASE_MIN)
+    : { iso: calNorm.proximo_tick_en, intervalo_min: calNorm.intervalo_min, en_pausa_nocturna: estaEnPausaNocturnaAR(ahoraMs) };
+  const nuevoCal = {
+    ...calNorm,
+    ultima_actividad_humana: new Date(ahoraMs).toISOString(),
+    pausado_inactividad: false,
+    intervalo_min: sig.intervalo_min,
+    proximo_tick_en: sig.iso,
+    en_pausa_nocturna: sig.en_pausa_nocturna,
+  };
+  await guardarConfigCompeticionesSala(salaId, (cfg) => {
+    cfg.calendario = nuevoCal;
+    return cfg;
+  });
+  if (state.sala.config_competiciones) state.sala.config_competiciones.calendario = nuevoCal;
+}
+
+async function aplicarRecuperacionDiaEntreno(clubIdsExcluidos = new Set()) {
+  const clubesObjetivo = (state.clubes || []).filter((c) => c?.es_humano && !clubIdsExcluidos.has(String(c.id)));
+  if (clubesObjetivo.length === 0) return;
+  const updatesJug = [];
+  for (const c of clubesObjetivo) {
+    for (const j of state.jugadores || []) {
+      if (j.club_id === c.id && !j.retirado) {
+        const nuevaForma = clampNum(Number(j.forma ?? 3) + (Number(j.forma ?? 3) < 4 ? 1 : 0), 1, 5);
+        if (nuevaForma !== Number(j.forma ?? 3)) {
+          updatesJug.push({ id: j.id, forma: nuevaForma });
+        }
+      }
+    }
+  }
+  if (updatesJug.length > 0) {
+    try {
+      await db.actualizarLote('jugadores', updatesJug, state.sala?.id);
+    } catch {
+      // no bloquear avance de día virtual
+    }
+  }
+}
+
+async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVencimiento = false, motivo = '' } = {}) {
+  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.jornadaEnCursoLock) return false;
+  if (isTransmisionEnVivoActiva(state.sala)) {
+    activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+    return false;
+  }
+  const ahoraMs = Date.now();
+  const calAct = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  if (calAct.pausado_inactividad && porVencimiento) {
+    return false;
+  }
+  if (estaEnPausaNocturnaAR(ahoraMs) && porVencimiento) {
+    return false;
+  }
+
+  const infoHoy = obtenerPartidosDelDiaVirtual(calAct, state.sala, state.partidos, state.competiciones);
+  const { requeridos, descansando } = obtenerHumanosRequeridosHoy(calAct);
+  const hayPartidosHoy = infoHoy.esPretemporada || infoHoy.partidos.length > 0;
+
+  if (hayPartidosHoy) {
+    // Si venció el horario sin confirmación, el DT virtual elige el mejor once disponible para los clubes humanos sin Listo
+    const clubsDtVirtual = new Set();
+    if (porVencimiento) {
+      for (const h of requeridos) {
+        const esAuto = Boolean(obtenerDirectivaPresidente(h).modo_vacaciones);
+        if (!h.listo_siguiente_jornada && !esAuto) {
+          clubsDtVirtual.add(String(h.id));
+        }
+      }
+    }
+    state.dtVirtualClubIds = clubsDtVirtual;
+    state.calendarioAvanceRedistribuir = Boolean(usarRedistribucion);
+
+    // Los clubes que descansan en día de Copa recuperan físico/entrenamiento automáticamente
+    if (descansando.length > 0) {
+      const jugaronIds = new Set(requeridos.map((r) => String(r.id)));
+      await aplicarRecuperacionDiaEntreno(jugaronIds);
+    }
+
+    try {
+      state.jornadaEnCursoLock = true;
+      if (infoHoy.esPretemporada) {
+        const preEst = obtenerEstadoPretemporadaSala(state.sala);
+        if (preEst.fase_pretemporada !== 'EN_CURSO') {
+          await sincronizarYActivarPretemporadaParaSala(state.sala.id);
+        }
+        await ejecutarJornadaPretemporada(true);
+      } else {
+        await simularPartidosLote(infoHoy.partidos, true);
+      }
+
+      // Avanzar 1 día virtual en el calendario híbrido y redistribuir si fue adelanto
+      const calNuevo = usarRedistribucion
+        ? redistribuirCalendarioAlAdelantar(calAct, Date.now(), { diasAvanzados: 1 })
+        : (() => {
+            const rawIdx = Number(calAct.dia_semana_idx || 0) + 1;
+            const sig = calcularSiguienteTickEnFranja(Date.now(), CALENDARIO_INTERVALO_BASE_MIN);
+            return {
+              ...calAct,
+              dia_semana_idx: rawIdx % 7,
+              semana_virtual: Math.max(1, Number(calAct.semana_virtual || 1) + Math.floor(rawIdx / 7)),
+              fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, 1),
+              intervalo_min: sig.intervalo_min,
+              proximo_tick_en: sig.iso,
+              en_pausa_nocturna: sig.en_pausa_nocturna,
+              redistribuido: false,
+            };
+          })();
+      calNuevo.tipo_dia = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones).tipo;
+      await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+        cfg.calendario = calNuevo;
+        return cfg;
+      });
+      if (state.sala.config_competiciones) state.sala.config_competiciones.calendario = calNuevo;
+
+      if (clubsDtVirtual.size > 0) {
+        const nombres = Array.from(clubsDtVirtual)
+          .map((cid) => state.clubes.find((c) => String(c.id) === cid)?.nombre)
+          .filter(Boolean);
+        if (nombres.length > 0) {
+          await publicarNoticiaChat(
+            state.sala.id,
+            null,
+            'DT Virtual · Calendario',
+            `⏱️ Venció el horario sin confirmación: el DT virtual armó el mejor once disponible (cuidando cansancio, lesiones y suspensiones) para ${nombres.join(', ')}.`,
+            'MENSAJE'
+          );
+        }
+      }
+      if (motivo) toast(motivo);
+      if (isTransmisionEnVivoActiva(state.sala)) {
+        activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+      }
+      return true;
+    } finally {
+      state.jornadaEnCursoLock = false;
+      state.dtVirtualClubIds = null;
+      state.calendarioAvanceRedistribuir = false;
+    }
+  }
+
+  // Día de entrenamiento / recuperación (sin partidos hoy)
+  await aplicarRecuperacionDiaEntreno();
+  const calNuevo = usarRedistribucion
+    ? redistribuirCalendarioAlAdelantar(calAct, ahoraMs, { diasAvanzados: 1 })
+    : (() => {
+        const rawIdx = Number(calAct.dia_semana_idx || 0) + 1;
+        const sig = calcularSiguienteTickEnFranja(ahoraMs, CALENDARIO_INTERVALO_BASE_MIN);
+        return {
+          ...calAct,
+          dia_semana_idx: rawIdx % 7,
+          semana_virtual: Math.max(1, Number(calAct.semana_virtual || 1) + Math.floor(rawIdx / 7)),
+          fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, 1),
+          intervalo_min: sig.intervalo_min,
+          proximo_tick_en: sig.iso,
+          en_pausa_nocturna: sig.en_pausa_nocturna,
+          redistribuido: false,
+        };
+      })();
+  calNuevo.tipo_dia = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones).tipo;
+  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+    cfg.calendario = calNuevo;
+    return cfg;
+  });
+  await abrirSala(state.sala.id);
+  toast(motivo || `Avanzaste a ${formatearFechaVirtualAR(calNuevo)} (${formatearIntervaloMin(calNuevo.intervalo_min)}).`);
+  return true;
+}
+
+async function saltarAlProximoPartidoAdmin() {
+  if (!state.sala || state.jornadaEnCursoLock) return;
+  if (isTransmisionEnVivoActiva(state.sala)) {
+    activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+    return;
+  }
+  let cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  let pasos = 0;
+  while (pasos < 7) {
+    const info = obtenerPartidosDelDiaVirtual(cal, state.sala, state.partidos, state.competiciones);
+    if (info.esPretemporada || info.partidos.length > 0) break;
+    cal = redistribuirCalendarioAlAdelantar(cal, Date.now(), { diasAvanzados: 1 });
+    pasos += 1;
+  }
+  if (pasos > 0) {
+    await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+      cfg.calendario = cal;
+      return cfg;
+    });
+    if (state.sala.config_competiciones) state.sala.config_competiciones.calendario = cal;
+  }
+  await avanzarDiaVirtualCalendario({
+    usarRedistribucion: true,
+    porVencimiento: false,
+    motivo: `Saltaste al próximo partido (${formatearFechaVirtualAR(cal)}).`,
+  });
+}
+
+async function reanudarRelojInactividadAdmin() {
+  if (!state.sala) return;
+  const ahoraMs = Date.now();
+  const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const sig = calcularSiguienteTickEnFranja(ahoraMs, CALENDARIO_INTERVALO_BASE_MIN);
+  const nuevoCal = {
+    ...cal,
+    pausado_inactividad: false,
+    ultima_actividad_humana: new Date(ahoraMs).toISOString(),
+    intervalo_min: sig.intervalo_min,
+    proximo_tick_en: sig.iso,
+    en_pausa_nocturna: sig.en_pausa_nocturna,
+    redistribuido: false,
+  };
+  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+    cfg.calendario = nuevoCal;
+    return cfg;
+  });
+  await abrirSala(state.sala.id);
+  toast(`Reloj reanudado. Próximo salto: ${formatearHoraRealAR(nuevoCal.proximo_tick_en)} (GMT-3).`);
+}
+
+async function guardarUmbralInactividadAdmin(horas) {
+  if (!state.sala) return;
+  const hSafe = clampNum(Math.round(Number(horas || 48)), 48, 72);
+  const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const nuevoCal = { ...cal, horas_inactividad_max: hSafe };
+  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+    cfg.calendario = nuevoCal;
+    return cfg;
+  });
+  await abrirSala(state.sala.id);
+  toast(`Freno automático por inactividad configurado en ${hSafe} h reales.`);
 }
 
 function formatearRestanteHorario(horarioIso) {
@@ -11323,43 +12587,47 @@ async function verificarInicioAutomaticoFecha() {
   if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.autoSimEnCurso || state.jornadaEnCursoLock) return;
   if (isTransmisionEnVivoActiva(state.sala)) return;
 
-  const enPre = esEtapaPretemporadaActiva(state.sala, state.partidos);
-  const preEst = obtenerEstadoPretemporadaSala(state.sala);
-  if (!enPre) {
-    const pendientes = (Array.isArray(state.partidos) ? state.partidos : []).filter(
-      (p) => p && Number(p.temporada || 1) === Number(state.sala.temporada_actual || 1) && !p.jugado
-    );
-    if (pendientes.length === 0) return;
-  }
-
-  const humanos = (Array.isArray(state.clubes) ? state.clubes : []).filter((c) => c?.es_humano);
+  const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const ahoraMs = Date.now();
+  const { requeridos } = obtenerHumanosRequeridosHoy(cal);
   const todosListos =
-    humanos.length >= 1 &&
-    humanos.every((c) => Boolean(c.listo_siguiente_jornada || obtenerDirectivaPresidente(c).modo_vacaciones));
+    requeridos.length >= 1 &&
+    requeridos.every((c) => Boolean(c.listo_siguiente_jornada || obtenerDirectivaPresidente(c).modo_vacaciones));
 
-  const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
-  const tsHorario = horarioIso ? Date.parse(horarioIso) : NaN;
-  const horaVencida = Number.isFinite(tsHorario) && Date.now() >= tsHorario;
+  const humanosAll = (Array.isArray(state.clubes) ? state.clubes : []).filter((c) => c?.es_humano);
   const esCreadorOAdmin =
     !state.sala?.config_competiciones?.creador_token ||
     state.sala.config_competiciones.creador_token === MANAGER_TOKEN ||
     usuarioEsAdminAprobado() ||
-    humanos[0]?.id === state.miClubId;
+    humanosAll[0]?.id === state.miClubId;
 
-  if (todosListos || (horaVencida && esCreadorOAdmin)) {
+  // 1. Consenso de Listo ✓ / Auto: ON (solo clubes requeridos en días de Copa) -> adelanta y redistribuye intervalo
+  if (todosListos) {
     state.autoSimEnCurso = true;
     try {
-      if (enPre) {
-        if (preEst.fase_pretemporada !== 'EN_CURSO') {
-          await sincronizarYActivarPretemporadaParaSala(state.sala.id);
-        }
-        await ejecutarJornadaPretemporada(true);
-      } else {
-        await jugarProximaJornada(true);
-      }
-      if (isTransmisionEnVivoActiva(state.sala)) {
-        activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
-      }
+      await avanzarDiaVirtualCalendario({ usarRedistribucion: true, porVencimiento: false });
+    } finally {
+      state.autoSimEnCurso = false;
+    }
+    return;
+  }
+
+  // 2. Si está pausado por inactividad (48–72 h sin ingresos humanos) o en pausa nocturna (00:00–08:00 GMT-3), no avanzar automáticamente
+  if (cal.pausado_inactividad || estaEnPausaNocturnaAR(ahoraMs)) return;
+
+  const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
+  const tsHorario = horarioIso ? Date.parse(horarioIso) : NaN;
+  const horaPactadaVencida = Number.isFinite(tsHorario) && ahoraMs >= tsHorario;
+  const tsTick = cal.proximo_tick_en ? Date.parse(cal.proximo_tick_en) : NaN;
+  const tickVencido = Number.isFinite(tsTick) && ahoraMs >= tsTick;
+
+  if ((horaPactadaVencida || tickVencido) && esCreadorOAdmin) {
+    state.autoSimEnCurso = true;
+    try {
+      await avanzarDiaVirtualCalendario({
+        usarRedistribucion: false,
+        porVencimiento: true,
+      });
     } finally {
       state.autoSimEnCurso = false;
     }
@@ -11374,11 +12642,16 @@ function iniciarRelojSala() {
   if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
   state.relojSalaTimerId = setInterval(() => {
     if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
+    const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
     const lblRest = document.getElementById('lbl-horario-restante');
     const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
     const tsHorario = horarioIso ? Date.parse(horarioIso) : NaN;
     if (lblRest && horarioIso && Number.isFinite(tsHorario)) {
       lblRest.textContent = formatearRestanteHorario(horarioIso);
+    }
+    const lblCalRest = document.getElementById('lbl-calendario-restante');
+    if (lblCalRest && !cal.pausado_inactividad) {
+      lblCalRest.textContent = formatearRestanteHorario(cal.proximo_tick_en);
     }
     const lblVivo = document.getElementById('lbl-en-vivo-min');
     if (lblVivo && isTransmisionEnVivoActiva(state.sala)) {
@@ -11386,7 +12659,13 @@ function iniciarRelojSala() {
     } else if (lblVivo && !isTransmisionEnVivoActiva(state.sala)) {
       renderResumen();
     }
-    if (horarioIso && Number.isFinite(tsHorario) && Date.now() >= tsHorario) {
+    const tsTick = cal.proximo_tick_en ? Date.parse(cal.proximo_tick_en) : NaN;
+    if (
+      !cal.pausado_inactividad &&
+      !estaEnPausaNocturnaAR(Date.now()) &&
+      ((horarioIso && Number.isFinite(tsHorario) && Date.now() >= tsHorario) ||
+        (Number.isFinite(tsTick) && Date.now() >= tsTick))
+    ) {
       verificarInicioAutomaticoFecha();
     }
   }, 1000);
@@ -15536,6 +16815,14 @@ async function abrirSala(salaId) {
   if (isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90) {
     activarVistaYModalTransmisionEnVivo();
   }
+  // Registrar ingreso humano para el freno automático por inactividad (48–72 h reales)
+  if (state.sala.fase_estado !== 'LOBBY') {
+    try {
+      await registrarActividadHumanaCalendario(salaId);
+    } catch {
+      // no bloquear apertura de sala
+    }
+  }
   // Backfill idempotente de duelos humano vs humano ya cerrados (p. ej. J8) sin spoilear partidos en vivo
   if (state.sala.fase_estado !== 'LOBBY') {
     try {
@@ -15569,10 +16856,14 @@ function usuarioClubEstaOnline(club) {
 function renderStripEstadoUsuariosHTML() {
   const humanos = (Array.isArray(state.clubes) ? state.clubes : []).filter((c) => c && c.es_humano);
   if (humanos.length === 0) return '';
+  const calStrip = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const { descansando: descStrip } = obtenerHumanosRequeridosHoy(calStrip, state.sala, state.clubes, state.partidos, state.competiciones);
+  const descIdsSet = new Set(descStrip.map((d) => String(d.id)));
   const items = humanos
     .map((c) => {
       const esMio = state.miClubId && String(c.id) === String(state.miClubId);
       const online = usuarioClubEstaOnline(c);
+      const sinPartidoHoy = descIdsSet.has(String(c.id));
       const esAuto = Boolean(obtenerDirectivaPresidente(c).modo_vacaciones);
       const listo = Boolean(c.listo_siguiente_jornada || esAuto);
       return `<div class="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border ${esMio ? 'bg-emerald-950/30 border-emerald-500/35' : 'bg-panel/75 border-white/10'} text-[11px] shrink-0">
@@ -15581,7 +16872,9 @@ function renderStripEstadoUsuariosHTML() {
         <span class="text-[10px] font-medium ${online ? 'text-emerald-300' : 'text-slate-400'}">${online ? 'Online' : 'Desc.'}</span>
         <span class="text-slate-600">|</span>
         ${
-          listo
+          sinPartidoHoy
+            ? `<span class="text-[10px] font-semibold text-sky-300" title="Recupera físico y entrenamiento automáticamente">Sin partido hoy ✓</span>`
+            : listo
             ? `<span class="text-[10px] font-bold text-emerald-300">${esAuto ? '✓ Auto' : '✓ Listo'}</span>`
             : `<span class="text-[10px] font-semibold text-amber-300">◷ Pend.</span>`
         }
@@ -16353,6 +17646,59 @@ function obtenerLesionJugador(jugId, sala = state.sala) {
     fechas: Math.max(1, Math.round(Number(info.fechas))),
     tipo: info.tipo || 'Lesión muscular',
   };
+}
+
+function obtenerSuspensionesSala(sala = state.sala) {
+  const raw = sala?.config_competiciones?.suspensiones_activas;
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+function obtenerSuspensionJugador(jugId, sala = state.sala) {
+  if (!jugId) return null;
+  const info = obtenerSuspensionesSala(sala)[jugId];
+  if (!info || Number(info.fechas || 0) <= 0) return null;
+  return {
+    fechas: Math.max(1, Math.round(Number(info.fechas))),
+    motivo: info.motivo || 'Expulsión (roja)',
+  };
+}
+
+function elegirMejorOnceDT(club, plantilla, sala = state.sala) {
+  const disponibles = (plantilla || []).filter(
+    (j) => j && !j.retirado && !obtenerLesionJugador(j.id, sala) && !obtenerSuspensionJugador(j.id, sala)
+  );
+  const pool = disponibles.length >= 11 ? disponibles : (plantilla || []).filter((j) => j && !j.retirado);
+  const puntuar = (j) => {
+    const forma = Number(j.forma ?? 3);
+    const cargaRec = Number(j.minutos_recientes || j.carga_minutos || 0);
+    const penCansancio = forma <= 2 ? (3 - forma) * 5 : 0;
+    const penCarga = cargaRec >= 240 ? 4 : 0;
+    return Number(j.media || 60) + (forma - 3) * 2.5 - penCansancio - penCarga;
+  };
+  const elegidos = [];
+  const ids = new Set();
+  const tomarPorPos = (pos, cantidad) => {
+    const cands = pool
+      .filter((j) => !ids.has(j.id) && j.posicion === pos)
+      .sort((a, b) => puntuar(b) - puntuar(a));
+    for (const c of cands.slice(0, cantidad)) {
+      elegidos.push(c);
+      ids.add(c.id);
+    }
+  };
+  tomarPorPos('POR', 1);
+  tomarPorPos('DEF', 4);
+  tomarPorPos('MED', 4);
+  tomarPorPos('DEL', 2);
+  if (elegidos.length < 11) {
+    const resto = pool.filter((j) => !ids.has(j.id)).sort((a, b) => puntuar(b) - puntuar(a));
+    for (const r of resto) {
+      if (elegidos.length >= 11) break;
+      elegidos.push(r);
+      ids.add(r.id);
+    }
+  }
+  return elegidos;
 }
 
 function obtenerProgresoJugador(jugId, sala = state.sala) {
@@ -17613,23 +18959,29 @@ function calcularBalanceLineas(clubId) {
   let ratingFallback = 64;
 
   if (plantilla.length > 0) {
-    const sanos = plantilla.filter((j) => !obtenerLesionJugador(j.id));
-    const pool = sanos.length >= 11 ? sanos : plantilla;
-    const titularesSanos = pool.filter((j) => j.titular).slice(0, 11);
-    const idsTit = new Set(titularesSanos.map((j) => j.id));
-    if (titularesSanos.length < 11) {
-      const rellenos = pool
-        .filter((j) => !idsTit.has(j.id))
-        .sort((a, b) => b.media - a.media);
-      for (const r of rellenos) {
-        if (titularesSanos.length >= 11) break;
-        titularesSanos.push(r);
-        idsTit.add(r.id);
+    const usarDtVirtual = Boolean(state.dtVirtualClubIds && state.dtVirtualClubIds.has(String(clubId)));
+    const aptos = plantilla.filter((j) => !obtenerLesionJugador(j.id) && !obtenerSuspensionJugador(j.id));
+    const pool = aptos.length >= 11 ? aptos : plantilla.filter((j) => !obtenerLesionJugador(j.id));
+    const poolFinal = pool.length >= 11 ? pool : plantilla;
+    if (usarDtVirtual) {
+      base = elegirMejorOnceDT(club, plantilla, state.sala);
+    } else {
+      const titularesSanos = poolFinal.filter((j) => j.titular).slice(0, 11);
+      const idsTit = new Set(titularesSanos.map((j) => j.id));
+      if (titularesSanos.length < 11) {
+        const rellenos = poolFinal
+          .filter((j) => !idsTit.has(j.id))
+          .sort((a, b) => b.media - a.media);
+        for (const r of rellenos) {
+          if (titularesSanos.length >= 11) break;
+          titularesSanos.push(r);
+          idsTit.add(r.id);
+        }
       }
+      base = titularesSanos.length >= 7 ? titularesSanos : poolFinal.slice(0, 11);
     }
-    base = titularesSanos.length >= 7 ? titularesSanos : pool.slice(0, 11);
     const idsBase = new Set(base.map((j) => j.id));
-    suplentes = sanos.filter((j) => !idsBase.has(j.id));
+    suplentes = poolFinal.filter((j) => !idsBase.has(j.id));
   } else if (club) {
     const catClub = catalogoClubPorCodigo(club.codigo_externo);
     const { fichados, vendidos } = obtenerConfigSalaCatalogo();
@@ -20645,6 +21997,24 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     const correosH = Array.isArray(dirH.correos_vestuario) ? [...dirH.correos_vestuario] : [];
     let huboCambioH = false;
 
+    // Si resuelve el DT virtual (o venció la fecha del correo), se cierra con efecto neutro (0)
+    const bajoDtVirtual = Boolean(state.dtVirtualClubIds?.has(String(clH.id)));
+    const jornadaCorteCorreo = Number(state.sala?.jornada_actual || 1);
+    for (let ci = 0; ci < correosH.length; ci++) {
+      const cItem = correosH[ci];
+      if (!cItem || cItem.respondido) continue;
+      if (bajoDtVirtual || Number(cItem.fecha_jornada || 1) < jornadaCorteCorreo) {
+        correosH[ci] = {
+          ...cItem,
+          respondido: true,
+          respuesta: '«Resuelto por DT virtual»',
+          efecto_resumen: 'Efecto neutro (0): sin bonus de moral ni armonía.',
+          resuelto_dt_virtual: true,
+        };
+        huboCambioH = true;
+      }
+    }
+
     const plantelH = mundoPost.jugadores.filter((j) => j.club_id === clH.id && !j.retirado);
     for (const jh of plantelH) {
       const mGan = Number(minutosRealesPorJugador.get(jh.id) || 0);
@@ -20832,6 +22202,39 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     mundoPost.sala.config_competiciones = cfgSalaAct;
   }
 
+  // Actualizar suspensiones por tarjeta roja (1 fecha de sanción automática)
+  const suspAct = {
+    ...(cfgSalaAct.suspensiones_activas && typeof cfgSalaAct.suspensiones_activas === 'object'
+      ? cfgSalaAct.suspensiones_activas
+      : {}),
+  };
+  let cambioSusp = false;
+  for (const [jid, infoSusp] of Object.entries(suspAct)) {
+    const rem = Number(infoSusp?.fechas || 0) - 1;
+    if (rem <= 0) {
+      delete suspAct[jid];
+    } else {
+      suspAct[jid] = { ...infoSusp, fechas: rem };
+    }
+    cambioSusp = true;
+  }
+  for (const mAct of actualizadosPartidos) {
+    for (const ev of Array.isArray(mAct.cronica) ? mAct.cronica : []) {
+      if (ev?.tipo === 'TARJETA' && ev.tarjeta === 'ROJA' && ev.jugador_id) {
+        suspAct[ev.jugador_id] = {
+          fechas: 1,
+          motivo: ev.motivo || 'Expulsión (roja)',
+          desde_jornada: mAct.jornada || mundoPost.sala.jornada_actual || 1,
+        };
+        cambioSusp = true;
+      }
+    }
+  }
+  if (cambioSusp) {
+    cfgSalaAct.suspensiones_activas = suspAct;
+    mundoPost.sala.config_competiciones = cfgSalaAct;
+  }
+
   let cambioRivalidades = false;
   for (const rEv of rivalidadesLote) {
     if (registrarRivalidadEnCfg(cfgSalaAct, rEv.a, rEv.b, rEv.motivo, rEv.intensidad, mundoPost.sala.temporada_actual)) {
@@ -20868,7 +22271,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
 
   const hayCambiosConfigSala =
-    cambioLesiones || cambioConfigVivo || cambioSalonFama || cambioPrestamosLote || cambioRivalidades || cambioCampeonLiga;
+    cambioLesiones || cambioSusp || cambioConfigVivo || cambioSalonFama || cambioPrestamosLote || cambioRivalidades || cambioCampeonLiga;
 
   if (partidosPendientesTotales.length === 0) {
     await db.actualizarPorId('salas', mundoPost.sala.id, {
@@ -20957,10 +22360,11 @@ async function jugarProximaJornada(forzadoPorRegla = false) {
     await abrirModalPretemporada();
     return;
   }
-  const humanos = state.clubes.filter((c) => c.es_humano);
+  const calJ = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const { requeridos: humanosReq } = obtenerHumanosRequeridosHoy(calJ, state.sala, state.clubes, state.partidos, state.competiciones);
   const todosListos =
-    humanos.length >= 1 &&
-    humanos.every((c) => Boolean(c.listo_siguiente_jornada || obtenerDirectivaPresidente(c).modo_vacaciones));
+    humanosReq.length >= 1 &&
+    humanosReq.every((c) => Boolean(c.listo_siguiente_jornada || obtenerDirectivaPresidente(c).modo_vacaciones));
   const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
   const tsHorario = horarioIso ? Date.parse(horarioIso) : NaN;
   const horaVencida = Number.isFinite(tsHorario) && Date.now() >= tsHorario;
@@ -20974,17 +22378,11 @@ async function jugarProximaJornada(forzadoPorRegla = false) {
     return;
   }
   const minJ = Math.min(...pendientes.map((p) => Number(p.jornada || 1)));
-  const deJornada = pendientes.filter((p) => Number(p.jornada || 1) === minJ);
-  state.jornadaEnCursoLock = true;
-  try {
-    await simularPartidosLote(deJornada, true);
-    toast(`Jornada ${minJ} en vivo (90 minutos en 90 segundos)`);
-    if (isTransmisionEnVivoActiva(state.sala)) {
-      activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
-    }
-  } finally {
-    state.jornadaEnCursoLock = false;
-  }
+  await avanzarDiaVirtualCalendario({
+    usarRedistribucion: Boolean(todosListos && !horaVencida),
+    porVencimiento: Boolean(!todosListos && horaVencida),
+    motivo: `Jornada ${minJ} en vivo (90 minutos en 90 segundos)`,
+  });
 }
 
 async function simularTemporadaCompleta() {
@@ -29092,8 +30490,17 @@ function renderResumen() {
   const votacionesActivas = (obtenerVotacionesPresidenciaSala() || []).filter((v) => v && v.estado === 'ACTIVA');
 
   const humanosSala = clubesArr.filter((c) => Boolean(c?.es_humano));
-  const listosCount = humanosSala.filter((c) => Boolean(c?.listo_siguiente_jornada || obtenerDirectivaPresidente(c)?.modo_vacaciones)).length;
-  const todosListos = humanosSala.length >= 1 && listosCount === humanosSala.length;
+  const calRes = normalizarCalendarioSala(state.sala, competicionesArr, partidosArr);
+  const { requeridos: reqRes, descansando: descRes } = obtenerHumanosRequeridosHoy(
+    calRes,
+    state.sala,
+    clubesArr,
+    partidosArr,
+    competicionesArr
+  );
+  const listosCount = reqRes.filter((c) => Boolean(c?.listo_siguiente_jornada || obtenerDirectivaPresidente(c)?.modo_vacaciones)).length;
+  const todosListos = reqRes.length >= 1 && listosCount === reqRes.length;
+  const miSinPartidoHoy = Boolean(miClub && descRes.some((d) => String(d.id) === String(miClub.id)));
   const miListo = Boolean(miClub?.listo_siguiente_jornada);
   const miVacaciones = Boolean(dirMiClub?.modo_vacaciones);
   const soyCreadorSala =
@@ -29126,7 +30533,7 @@ function renderResumen() {
             <span class="text-xs font-semibold text-rose-200 tabular-nums">Jornada ${tvCfg?.jornada || jornadaActRes} · <strong id="lbl-en-vivo-min">${minVivo}' / 90'</strong></span>
           </div>
           <h3 class="font-display text-xl font-bold text-white">Relato Minuto a Minuto en Simultáneo</h3>
-          <p class="text-xs text-slate-300">Sigue todos los partidos en carrusel con goles, cambios del DT y tabla en vivo.</p>
+          <p class="text-xs text-slate-300">Seguí el Mapa de Calor, xG y llamá al DT en las ventanas 40'–55' y 60'–78'.</p>
         </div>
         <button id="btn-ver-vivo-resumen" type="button" class="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shrink-0">
           Ver Transmisión →
@@ -29589,7 +30996,7 @@ function renderResumen() {
             ${finTemporada ? 'Temporada Finalizada' : enEtapaPretemporada ? `Pretemporada J${preEstRes.jornada_pre || 1}/5` : `Jornada ${jornadaResumenMostrar}`}
           </h3>
         </div>
-        <span class="font-mono text-xs text-emerald-400 tabular-nums">${listosCount}/${humanosSala.length} listos</span>
+        <span class="font-mono text-xs text-emerald-400 tabular-nums">${listosCount}/${reqRes.length} listos${descRes.length > 0 ? ` · ${descRes.length} desc.` : ''}</span>
       </div>
       <div class="w-full h-1.5 rounded-full bg-canvas overflow-hidden">
         <div class="h-full bg-emerald-500 transition-all duration-300" style="width: ${totalCount ? Math.round((jugadosCount / totalCount) * 100) : 0}%"></div>
@@ -29628,10 +31035,10 @@ function renderResumen() {
                   : enEtapaPretemporada
                   ? puedeAvanzarJornada
                     ? `Iniciar Pretemporada J${preEstRes.jornada_pre || 1}/5 En Vivo`
-                    : `Esperando Listos Pretemporada (${listosCount}/${humanosSala.length})`
+                    : `Esperando Listos Pretemporada (${listosCount}/${reqRes.length})`
                   : puedeAvanzarJornada
                   ? `Iniciar Jornada ${jornadaResumenMostrar} En Vivo`
-                  : `Esperando Listos (${listosCount}/${humanosSala.length}) o Horario`
+                  : `Esperando Listos (${listosCount}/${reqRes.length}) o Horario`
               }
             </button>`
       }
@@ -29647,9 +31054,13 @@ function renderResumen() {
                 }
               </div>
               <div class="grid grid-cols-2 gap-2">
-                <button id="btn-toggle-listo" type="button" class="min-h-[42px] px-2.5 rounded-xl border text-xs font-semibold transition-colors ${
-                  miListo ? 'bg-emerald-600/25 border-emerald-400/50 text-emerald-200' : 'bg-panel hover:bg-slate-700 border-white/10 text-slate-200'
-                }">${miListo ? 'Listo ✓' : 'Marcar Listo'}</button>
+                ${
+                  miSinPartidoHoy
+                    ? `<div class="min-h-[42px] px-2.5 rounded-xl border bg-sky-950/35 border-sky-400/40 text-sky-200 text-xs font-semibold flex items-center justify-center text-center" title="Hoy no jugás Copa: tu plantel recupera físico y entrenamiento automáticamente">Sin partido hoy ✓</div>`
+                    : `<button id="btn-toggle-listo" type="button" class="min-h-[42px] px-2.5 rounded-xl border text-xs font-semibold transition-colors ${
+                        miListo ? 'bg-emerald-600/25 border-emerald-400/50 text-emerald-200' : 'bg-panel hover:bg-slate-700 border-white/10 text-slate-200'
+                      }">${miListo ? 'Listo ✓' : 'Marcar Listo'}</button>`
+                }
                 <button id="btn-toggle-vacaciones" type="button" class="min-h-[42px] px-2.5 rounded-xl border text-xs font-semibold transition-colors ${
                   miVacaciones ? 'bg-sky-600/25 border-sky-400/50 text-sky-200' : 'bg-panel hover:bg-slate-700 border-white/10 text-slate-300'
                 }">${miVacaciones ? 'Auto: ON' : 'Modo Auto'}</button>
@@ -29657,11 +31068,31 @@ function renderResumen() {
               ${
                 soyCreadorSala
                   ? `<details class="rounded-xl bg-canvas/80 border border-white/10 p-2.5">
-                      <summary class="text-[11px] font-semibold text-slate-300 cursor-pointer">Configurar Horario Pactado (Admin)</summary>
-                      <div class="flex flex-col sm:flex-row gap-2 pt-2">
-                        <input id="inp-horario-fecha" type="datetime-local" value="${esc(horarioInputVal)}" class="flex-1 min-h-[40px] px-2.5 rounded-xl bg-surface border border-white/15 text-xs text-white" />
-                        <button id="btn-guardar-horario" type="button" class="min-h-[40px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0">Pactar</button>
-                        ${horarioIso ? `<button id="btn-limpiar-horario" type="button" class="min-h-[40px] px-3 rounded-xl bg-panel border border-white/10 text-rose-200 text-xs font-semibold shrink-0">Quitar</button>` : ''}
+                      <summary class="text-[11px] font-semibold text-slate-300 cursor-pointer">Configurar Calendario y Horario (Admin)</summary>
+                      <div class="space-y-2.5 pt-2">
+                        <div class="grid grid-cols-2 gap-2">
+                          <button id="btn-cal-avanzar-dia" type="button" class="min-h-[38px] px-2.5 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold">+1 día virtual</button>
+                          <button id="btn-cal-saltar-partido" type="button" class="min-h-[38px] px-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-semibold">Saltar al próximo partido</button>
+                        </div>
+                        <div class="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                          <label for="sel-cal-inactividad" class="text-[11px] text-slate-400 shrink-0">Freno inactividad:</label>
+                          <select id="sel-cal-inactividad" class="flex-1 min-h-[36px] px-2.5 rounded-xl bg-surface border border-white/15 text-xs text-white">
+                            <option value="48" ${Number(calRes.horas_inactividad_max) === 48 ? 'selected' : ''}>48 h (2 días reales)</option>
+                            <option value="60" ${Number(calRes.horas_inactividad_max) === 60 ? 'selected' : ''}>60 h (2,5 días reales)</option>
+                            <option value="72" ${Number(calRes.horas_inactividad_max) === 72 ? 'selected' : ''}>72 h (3 días reales)</option>
+                          </select>
+                          <button id="btn-cal-guardar-inact" type="button" class="min-h-[36px] px-3 rounded-xl bg-panel border border-white/15 hover:bg-slate-700 text-slate-200 text-xs font-semibold shrink-0">Guardar</button>
+                        </div>
+                        ${
+                          calRes.pausado_inactividad
+                            ? `<button id="btn-cal-reanudar" type="button" class="w-full min-h-[38px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">Reanudar reloj</button>`
+                            : ''
+                        }
+                        <div class="flex flex-col sm:flex-row gap-2 pt-1 border-t border-white/10">
+                          <input id="inp-horario-fecha" type="datetime-local" value="${esc(horarioInputVal)}" class="flex-1 min-h-[40px] px-2.5 rounded-xl bg-surface border border-white/15 text-xs text-white" />
+                          <button id="btn-guardar-horario" type="button" class="min-h-[40px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold shrink-0">Pactar</button>
+                          ${horarioIso ? `<button id="btn-limpiar-horario" type="button" class="min-h-[40px] px-3 rounded-xl bg-panel border border-white/10 text-rose-200 text-xs font-semibold shrink-0">Quitar</button>` : ''}
+                        </div>
                       </div>
                     </details>`
                   : ''
@@ -29825,10 +31256,58 @@ function renderResumen() {
       </div>`;
   }
 
+  const tipoBadgeClass =
+    calRes.tipo_dia === 'COPA'
+      ? 'bg-amber-500/15 border-amber-400/40 text-amber-300'
+      : calRes.tipo_dia === 'LIGA'
+      ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
+      : 'bg-sky-500/15 border-sky-400/40 text-sky-300';
+  const cardCalendarioHibridoHtml = `
+    <div class="p-3 sm:p-3.5 rounded-2xl bg-surface border ${calRes.pausado_inactividad ? 'border-rose-500/45 bg-rose-950/20' : 'border-white/10'} space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="px-2.5 py-1 rounded-lg border text-xs font-bold ${tipoBadgeClass} shrink-0">${esc(formatearFechaVirtualAR(calRes))}</span>
+          <span class="text-[11px] text-slate-400 font-medium truncate">Sem. ${calRes.semana_virtual}</span>
+        </div>
+        ${
+          calRes.pausado_inactividad
+            ? `<div class="flex items-center gap-2">
+                <span class="px-2 py-0.5 rounded-lg bg-rose-500/20 border border-rose-400/40 text-[10px] font-bold text-rose-200">Reloj pausado por inactividad</span>
+                ${soyCreadorSala ? `<button id="btn-cal-reanudar-top" type="button" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold">Reanudar</button>` : ''}
+              </div>`
+            : calRes.en_pausa_nocturna
+            ? `<span class="px-2 py-0.5 rounded-lg bg-indigo-500/20 border border-indigo-400/35 text-[10px] font-semibold text-indigo-200">Pausa nocturna (00:00–08:00 GMT-3)</span>`
+            : `<span class="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-semibold text-emerald-300">Activo 08:00–00:00 GMT-3</span>`
+        }
+      </div>
+      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-slate-300">
+        <span>Intervalo: <strong class="font-mono text-white tabular-nums">${esc(formatearIntervaloMin(calRes.intervalo_min))}</strong>${calRes.redistribuido ? ` <span class="text-sky-300">(redistribuido)</span>` : ''}</span>
+        <span>Próximo salto (GMT-3): <strong class="font-mono text-amber-300 tabular-nums">${esc(formatearHoraRealAR(calRes.proximo_tick_en))} hs</strong> · <strong id="lbl-calendario-restante" class="font-mono text-slate-200 tabular-nums">${calRes.pausado_inactividad ? 'Pausado' : esc(formatearRestanteHorario(calRes.proximo_tick_en))}</strong></span>
+      </div>
+      <div class="grid grid-cols-7 gap-1">
+        ${CALENDARIO_DIAS_CORTOS.map((nom, idx) => {
+          const esHoy = idx === Number(calRes.dia_semana_idx);
+          const tag = idx === 2 ? 'Copa' : idx === 5 || idx === 6 ? 'Liga' : 'Ent.';
+          const cls = esHoy
+            ? idx === 2
+              ? 'bg-amber-500/25 border-amber-400/60 text-amber-200'
+              : idx === 5 || idx === 6
+              ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
+              : 'bg-sky-500/25 border-sky-400/60 text-sky-200'
+            : 'bg-canvas/70 border-white/5 text-slate-400';
+          return `<div class="py-1 px-0.5 rounded-lg border text-center leading-tight ${cls}">
+            <div class="text-[10px] font-bold">${nom}</div>
+            <div class="text-[9px] opacity-85">${tag}</div>
+          </div>`;
+        }).join('')}
+      </div>
+    </div>`;
+
   root.innerHTML = `
     <div class="space-y-3">
       ${cuentaBarRes}
       ${renderStripEstadoUsuariosHTML()}
+      ${cardCalendarioHibridoHtml}
       <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-surface border border-white/10">
         <button type="button" data-inicio-subtab="resumen" class="btn-inicio-subtab min-h-[40px] px-2 rounded-lg text-[11px] sm:text-xs font-semibold truncate transition-colors ${inicioSubtab === 'resumen' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'}">Resumen</button>
         <button type="button" data-inicio-subtab="pretemporada_vivo" class="btn-inicio-subtab min-h-[40px] px-2 rounded-lg text-[11px] sm:text-xs font-semibold truncate transition-colors ${inicioSubtab === 'pretemporada_vivo' ? 'bg-emerald-600 text-white' : 'text-slate-300 hover:text-white'}">Pretemp. / Vivo${badgePreVivo ? ` (${badgePreVivo})` : ''}</button>
@@ -30011,6 +31490,43 @@ function renderResumen() {
       await guardarHorarioProximaFecha('');
     };
   }
+  const btnCalAvanzar = document.getElementById('btn-cal-avanzar-dia');
+  if (btnCalAvanzar) {
+    btnCalAvanzar.onclick = async () => {
+      btnCalAvanzar.disabled = true;
+      await avanzarDiaVirtualCalendario({ usarRedistribucion: true, porVencimiento: false });
+      const b = document.getElementById('btn-cal-avanzar-dia');
+      if (b) b.disabled = false;
+    };
+  }
+  const btnCalSaltar = document.getElementById('btn-cal-saltar-partido');
+  if (btnCalSaltar) {
+    btnCalSaltar.onclick = async () => {
+      btnCalSaltar.disabled = true;
+      await saltarAlProximoPartidoAdmin();
+      const b = document.getElementById('btn-cal-saltar-partido');
+      if (b) b.disabled = false;
+    };
+  }
+  const btnCalGuardarInact = document.getElementById('btn-cal-guardar-inact');
+  if (btnCalGuardarInact) {
+    btnCalGuardarInact.onclick = async () => {
+      btnCalGuardarInact.disabled = true;
+      const val = document.getElementById('sel-cal-inactividad')?.value || '48';
+      await guardarUmbralInactividadAdmin(Number(val));
+      const b = document.getElementById('btn-cal-guardar-inact');
+      if (b) b.disabled = false;
+    };
+  }
+  ['btn-cal-reanudar', 'btn-cal-reanudar-top'].forEach((id) => {
+    const b = document.getElementById(id);
+    if (b) {
+      b.onclick = async () => {
+        b.disabled = true;
+        await reanudarRelojInactividadAdmin();
+      };
+    }
+  });
 
   document.querySelectorAll('.btn-votar-pres').forEach((b) => {
     b.onclick = async () => {
@@ -35663,30 +37179,37 @@ function renderMercado() {
 
   const pubsMercadoAll = obtenerPublicacionesMercadoSala(state.sala);
   if (state.mercadoSubtab === 'publicados') {
+    const pdClubMkt = obtenerPresenciaDiariaClub(club);
+    const jornadaMktAct = Number(state.sala?.jornada_actual || 1);
+    const pubsOrdenadas = pubsMercadoAll
+      .slice()
+      .sort((a, b) => Number(b.jornada_publicado || 0) - Number(a.jornada_publicado || 0));
     cuerpoHtml = `
       <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 class="font-display text-2xl font-bold text-white">Vidriera de Publicados (Venta y Préstamo)</h3>
-            <p class="text-xs text-slate-400">Los jugadores colgados por clubes humanos aparecen aquí y se anuncian en el Boletín. La CPU solo evalúa ofertar en jornadas posteriores.</p>
+            <p class="text-xs text-slate-400">Los jugadores colgados por clubes humanos aparecen aquí y se anuncian en el Boletín. La CPU solo evalúa ofertar en jornadas posteriores.${pdClubMkt.presente_hoy ? ' <strong class="text-emerald-300">Presencia diaria activa: novedades destacadas arriba.</strong>' : ''}</p>
           </div>
-          <span class="px-2.5 py-1 rounded-lg bg-panel border border-white/10 text-xs font-mono text-emerald-300">${pubsMercadoAll.length} activo(s)</span>
+          <span class="px-2.5 py-1 rounded-lg bg-panel border border-white/10 text-xs font-mono text-emerald-300">${pubsOrdenadas.length} activo(s)</span>
         </div>
         ${
-          pubsMercadoAll.length === 0
+          pubsOrdenadas.length === 0
             ? `<div class="p-8 rounded-2xl bg-panel/50 border border-white/10 text-center text-xs text-slate-400">No hay futbolistas publicados en vidriera en este momento. Desde Plantel puedes colgar cualquier jugador en Venta o Préstamo.</div>`
             : `<div class="space-y-2.5">
-                ${pubsMercadoAll
+                ${pubsOrdenadas
                   .map((p) => {
                     const esMia = p.club_id === club.id;
+                    const esNovedadReciente = pdClubMkt.presente_hoy && Number(p.jornada_publicado || 0) >= Math.max(1, jornadaMktAct - 1);
                     const persTxt = PERSONALIDADES[p.personalidad]?.nombre || 'Profesional';
                     const intHum = Array.isArray(p.interesados_humanos) ? p.interesados_humanos : [];
                     const condP = normalizarCondicionesPublicacion(p);
                     const condTxt = formatearCondicionesPublicacion(condP);
-                    return `<div class="p-3.5 rounded-xl bg-panel/75 border ${condP.tipo_operacion === 'PRESTAMO' ? 'border-sky-500/35' : 'border-emerald-500/35'} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    return `<div class="p-3.5 rounded-xl bg-panel/75 border ${esNovedadReciente ? 'border-amber-400/50' : condP.tipo_operacion === 'PRESTAMO' ? 'border-sky-500/35' : 'border-emerald-500/35'} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div class="min-w-0 space-y-1">
                         <div class="flex flex-wrap items-center gap-2">
                           <span class="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase ${condP.tipo_operacion === 'PRESTAMO' ? 'bg-sky-600/30 text-sky-200 border border-sky-400/40' : 'bg-emerald-600/30 text-emerald-200 border border-emerald-400/40'}">${esc(condP.tipo_operacion)}</span>
+                          ${esNovedadReciente ? `<span class="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-amber-500/25 border border-amber-400/45 text-amber-200">Novedad</span>` : ''}
                           <p class="font-semibold text-white text-sm truncate">${esc(p.jugador_nombre)}</p>
                           <span class="text-xs text-slate-400">${esc(p.posicion)} · ${p.edad}a · ${p.media} MED · ${esc(persTxt)}</span>
                         </div>
