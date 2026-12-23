@@ -388,12 +388,39 @@ export interface ParteMedicoJugador {
 export interface OpinionAficionDesglose {
   total: number;
   etiqueta: string;
+  bonus_presencia_semana?: number;
   rubros: Array<{
-    clave: 'estilo' | 'entradas' | 'idolos' | 'clasicos' | 'juveniles';
+    clave: 'estilo' | 'entradas' | 'idolos' | 'clasicos' | 'juveniles' | 'presencia';
     titulo: string;
     puntaje: number;
     detalle: string;
   }>;
+}
+
+export type LlamadoDTSector = 'CERRAR_IZQ' | 'CERRAR_DER' | 'POBLAR_MEDIO';
+export type LlamadoDTPlan = 'PRESION_ALTA' | 'CONTRAATAQUE' | 'POSESION_CORTA';
+export type LlamadoDTTono = 'MOTIVAR' | 'CALMAR' | 'PEDIR_LLEGADA';
+
+export interface LlamadoDTRegistro {
+  min: number;
+  ventana: 1 | 2;
+  sector: LlamadoDTSector;
+  plan: LlamadoDTPlan;
+  tono: LlamadoDTTono;
+  cambio?: { sale: string; entra: string; sale_id?: string; entra_id?: string } | null;
+  resumen_corto: string;
+  texto?: string;
+}
+
+export interface PresenciaDiariaEstado {
+  ultima_fecha_ar?: string | null;
+  semana_ar: string;
+  presente_hoy?: boolean;
+  dias_semana: number;
+  bonus_confianza_semana: number;
+  bonus_aficion_semana: number;
+  total_dias: number;
+  ultimo_ingreso_en?: string | null;
 }
 
 export interface PrimeraBFederalEstado {
@@ -492,6 +519,7 @@ export interface CierreDueloActa {
   es_clasico: boolean;
   rivalidad_etiqueta?: string;
   ganador_id?: string | null;
+  llamados_dt?: Record<string, LlamadoDTRegistro[]> | null;
   frase_ganador: string;
   frase_perdedor: string;
   frase_empate: string;
@@ -504,6 +532,24 @@ export interface PresenciaUsuarioSala {
   online: boolean;
   listo: boolean;
   modo_auto?: boolean;
+  sin_partido_hoy?: boolean;
+}
+
+export interface CalendarioHibridoEstado {
+  dia_semana_idx: number;
+  fecha_virtual_iso: string;
+  semana_virtual: number;
+  intervalo_min: number;
+  proximo_tick_en: string;
+  pausado_inactividad?: boolean;
+  horas_inactividad_max?: number;
+  ultima_actividad_humana?: string;
+  en_pausa_nocturna?: boolean;
+  redistribuido?: boolean;
+  redistribuido_en_dia?: string | null;
+  tipo_dia?: 'COPA' | 'LIGA' | 'ENTRENO';
+  jornada_dia?: number | null;
+  partidos_hoy_count?: number;
 }
 
 export interface TransmisionVivoConfig {
@@ -532,6 +578,8 @@ export interface ResumenInicioDatos {
   estadio_vivo?: ResumenInicioEstadioVivo | null;
   xg_ultimo_partido?: ResumenXgPartido | null;
   horario_pactado?: string | null;
+  calendario?: CalendarioHibridoEstado | null;
+  presencia_diaria?: PresenciaDiariaEstado | null;
   transmision_vivo?: TransmisionVivoConfig | null;
   asistencia_sala?: { listos?: number | null; total?: number | null } | null;
   presencia_usuarios?: PresenciaUsuarioSala[] | null;
@@ -680,8 +728,70 @@ export function PanelInicioSeguro({
       )
     : 0;
 
+  const cal = safe?.calendario || null;
+  const diasCalCortos = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
+  const mesesCalCortos = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
+  const fechaCalLabel = cal
+    ? (() => {
+        const dNom = diasCalCortos[Math.max(0, Math.min(6, Number(cal.dia_semana_idx || 0)))] || 'Lun';
+        const [, mm, dd] = String(cal.fecha_virtual_iso || '2026-04-15').split('-').map(Number);
+        const mNom = mesesCalCortos[Math.max(0, Math.min(11, (mm || 1) - 1))] || 'Ene';
+        const tNom = cal.tipo_dia === 'COPA' ? 'Copa' : cal.tipo_dia === 'LIGA' ? 'Liga' : 'Entreno';
+        return `${dNom} ${dd || 1} ${mNom} · ${tNom}`;
+      })()
+    : '';
+  const intervaloCalLabel = cal
+    ? (() => {
+        const m = Math.max(1, Math.round(Number(cal.intervalo_min || 120)));
+        if (m % 60 === 0) return `${m / 60} h / día virtual`;
+        if (m > 60) return `${Math.floor(m / 60)} h ${m % 60} min / día virtual`;
+        return `${m} min / día virtual`;
+      })()
+    : '';
+  const proximoSaltoAr = cal?.proximo_tick_en
+    ? (() => {
+        const ts = Date.parse(cal.proximo_tick_en);
+        if (!Number.isFinite(ts)) return '--:--';
+        const ar = new Date(ts - 3 * 3600000);
+        return `${String(ar.getUTCHours()).padStart(2, '0')}:${String(ar.getUTCMinutes()).padStart(2, '0')} hs`;
+      })()
+    : '--:--';
+
   return (
     <div className="space-y-4" data-admin-aprobado={usuarioEsAdminAprobado ? 'true' : 'false'}>
+      {cal ? (
+        <div
+          className={`p-3 rounded-2xl border space-y-1.5 ${
+            cal.pausado_inactividad ? 'bg-rose-950/25 border-rose-500/45' : 'bg-[#141d2b] border-white/10'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs font-bold text-amber-300">
+              {fechaCalLabel} · Sem. {cal.semana_virtual}
+            </span>
+            <span
+              className={`text-[10px] font-semibold px-2 py-0.5 rounded-lg border ${
+                cal.pausado_inactividad
+                  ? 'bg-rose-500/20 border-rose-400/40 text-rose-200'
+                  : cal.en_pausa_nocturna
+                  ? 'bg-indigo-500/20 border-indigo-400/35 text-indigo-200'
+                  : 'bg-emerald-500/15 border-emerald-400/30 text-emerald-300'
+              }`}
+            >
+              {cal.pausado_inactividad
+                ? 'Reloj pausado por inactividad'
+                : cal.en_pausa_nocturna
+                ? 'Pausa nocturna (00:00–08:00 GMT-3)'
+                : 'Franja activa (08:00–00:00 GMT-3)'}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-300">
+            Intervalo: <strong className="text-white">{intervaloCalLabel}</strong>
+            {cal.redistribuido ? ' (redistribuido)' : ''} · Próximo salto (GMT-3):{' '}
+            <strong className="text-amber-300">{proximoSaltoAr}</strong>
+          </p>
+        </div>
+      ) : null}
       {vivoActivoPanel && minVivoPanel < 90 ? (
         <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-500/45 space-y-1">
           <p className="text-xs text-rose-300 font-bold uppercase tracking-wider">
