@@ -479,6 +479,8 @@ export interface TransmisionVivoConfig {
 
 export interface ResumenInicioDatos {
   club_nombre?: string | null;
+  temporada_actual?: number | null;
+  jornada_corte_tabla?: number | null;
   proximo_partido?: ResumenInicioPartido | null;
   rivales?: string[] | null;
   tabla_resumida?: ResumenInicioFilaTabla[] | null;
@@ -700,6 +702,11 @@ export function PanelInicioSeguro({
 
       {tabla.length > 0 ? (
         <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 space-y-1 text-xs">
+          {typeof safe?.jornada_corte_tabla === 'number' && safe.jornada_corte_tabla > 0 ? (
+            <p className="text-[11px] font-semibold text-emerald-400 pb-1 border-b border-white/10">
+              Temp {safe?.temporada_actual ?? 1} · Jor {safe.jornada_corte_tabla}
+            </p>
+          ) : null}
           {tabla.map((row, idx) => (
             <div key={row?.club_id || `fila-${idx}`} className="flex justify-between text-slate-200">
               <span>{row?.nombre || 'Por definir'}</span>
