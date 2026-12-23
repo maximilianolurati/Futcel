@@ -440,15 +440,27 @@ function deduplicarCompeticionesYRemapear({ competiciones = [], clubes = [], par
     return targetComp === p?.competicion_id ? p : { ...p, competicion_id: targetComp };
   });
 
-  const partidosVistos = new Set();
-  const partidosNorm = [];
+  const partidosPorClave = new Map();
   for (const m of partidos || []) {
+    if (!m) continue;
     const compId = remapId.get(m?.competicion_id) || m?.competicion_id;
-    const dedupKey = `${compId}|${m.temporada}|${m.jornada}|${m.fase}|${m.local_id}|${m.visitante_id}`;
-    if (partidosVistos.has(dedupKey)) continue;
-    partidosVistos.add(dedupKey);
-    partidosNorm.push(compId === m?.competicion_id ? m : { ...m, competicion_id: compId });
+    const mNorm = compId === m?.competicion_id ? m : { ...m, competicion_id: compId };
+    const esFaseElim = ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'].includes(
+      String(mNorm.fase || '').toUpperCase()
+    );
+    const dedupKey = esFaseElim
+      ? `${compId}|${mNorm.temporada}|${mNorm.jornada}|${mNorm.fase}|${mNorm.local_id}|${mNorm.visitante_id}`
+      : `${compId}|${mNorm.temporada}|${mNorm.jornada}|${mNorm.local_id}|${mNorm.visitante_id}`;
+    const prev = partidosPorClave.get(dedupKey);
+    if (!prev) {
+      partidosPorClave.set(dedupKey, mNorm);
+    } else {
+      const mFinal = Boolean(mNorm.jugado || (mNorm.goles_local !== null && mNorm.goles_local !== undefined && mNorm.goles_visitante !== null && mNorm.goles_visitante !== undefined));
+      const pFinal = Boolean(prev.jugado || (prev.goles_local !== null && prev.goles_local !== undefined && prev.goles_visitante !== null && prev.goles_visitante !== undefined));
+      if (mFinal && !pFinal) partidosPorClave.set(dedupKey, mNorm);
+    }
   }
+  const partidosNorm = Array.from(partidosPorClave.values());
 
   return {
     competiciones: canonicas,
@@ -760,39 +772,48 @@ function calcularTablaAnualPrimera(
     tablaMap.set(cid, { club_id: cid, pj: 0, pg: 0, pe: 0, pp: 0, gf: 0, gc: 0, puntos: 0 });
   }
 
-  let sumoDesdePartidos = false;
+  const corteOficial = typeof obtenerCorteJornadaOficial === 'function'
+    ? obtenerCorteJornadaOficial(state.sala, partidos, competiciones)
+    : { vivoOficialActivo: false, jornadaVivo: null, jornadaCorte: null };
+  const vistos = new Set();
+
   for (const m of partidos || []) {
-    if (!m?.jugado || Number(m.temporada || 1) !== Number(temporada)) continue;
+    if (!m || Number(m.temporada || 1) !== Number(temporada)) continue;
     if (!compIds.has(m.competicion_id)) continue;
-    if (!String(m.fase || '').startsWith('GRUPO_') && m.fase !== 'LIGA') continue;
+    if (typeof esPartidoDePretemporada === 'function' && esPartidoDePretemporada(m)) continue;
+    const faseUp = String(m.fase || '').toUpperCase();
+    if (!faseUp.startsWith('GRUPO_') && faseUp !== 'LIGA') continue;
+    if (corteOficial.vivoOficialActivo && corteOficial.jornadaVivo !== null && Number(m.jornada || 0) === corteOficial.jornadaVivo) {
+      continue;
+    }
+    const tieneGoles =
+      m.goles_local !== null &&
+      m.goles_local !== undefined &&
+      m.goles_visitante !== null &&
+      m.goles_visitante !== undefined &&
+      Number.isFinite(Number(m.goles_local)) &&
+      Number.isFinite(Number(m.goles_visitante));
+    const cerradoPorCorte = tieneGoles && corteOficial.jornadaCorte !== null && Number(m.jornada || 0) <= corteOficial.jornadaCorte;
+    if (!m.jugado && !cerradoPorCorte) continue;
+
+    const claveUnica = `${m.competicion_id}|${Number(m.jornada || 0)}|${String(m.local_id || '')}|${String(m.visitante_id || '')}`;
+    if (vistos.has(claveUnica)) continue;
+    vistos.add(claveUnica);
+
     const loc = tablaMap.get(m.local_id);
     const vis = tablaMap.get(m.visitante_id);
     if (!loc || !vis) continue;
-    sumoDesdePartidos = true;
+    const gl = Number(m.goles_local || 0);
+    const gv = Number(m.goles_visitante || 0);
     loc.pj += 1; vis.pj += 1;
-    loc.gf += Number(m.goles_local || 0); loc.gc += Number(m.goles_visitante || 0);
-    vis.gf += Number(m.goles_visitante || 0); vis.gc += Number(m.goles_local || 0);
-    if (m.goles_local > m.goles_visitante) {
+    loc.gf += gl; loc.gc += gv;
+    vis.gf += gv; vis.gc += gl;
+    if (gl > gv) {
       loc.pg += 1; loc.puntos += 3; vis.pp += 1;
-    } else if (m.goles_visitante > m.goles_local) {
+    } else if (gv > gl) {
       vis.pg += 1; vis.puntos += 3; loc.pp += 1;
     } else {
       loc.pe += 1; vis.pe += 1; loc.puntos += 1; vis.puntos += 1;
-    }
-  }
-
-  if (!sumoDesdePartidos) {
-    for (const p of participantes || []) {
-      if (!compIds.has(p.competicion_id)) continue;
-      const row = tablaMap.get(p.club_id);
-      if (!row) continue;
-      row.pj += Number(p.pj || 0);
-      row.pg += Number(p.pg || 0);
-      row.pe += Number(p.pe || 0);
-      row.pp += Number(p.pp || 0);
-      row.gf += Number(p.gf || 0);
-      row.gc += Number(p.gc || 0);
-      row.puntos += Number(p.puntos || 0);
     }
   }
 
@@ -9636,43 +9657,203 @@ function calcularMarcadorEnVivo(partido, minutoActual) {
   return { gl, gv };
 }
 
-function calcularTablaEnVivo(compId, grupo = null, minutoActual = 90) {
-  const comp = state.competiciones.find((c) => c.id === compId);
-  const tv = state.sala?.config_competiciones?.transmision_vivo;
-  const liveSet = new Set(Array.isArray(tv?.partido_ids) ? tv.partido_ids : []);
-  const filas = state.participantes
-    .filter((p) => p.competicion_id === compId && (grupo === null || p.grupo === grupo))
-    .map((p) => ({ ...p }));
-  const mapFila = new Map(filas.map((f) => [f.club_id, f]));
+function esPartidoDePretemporada(m) {
+  if (!m) return false;
+  if (m.es_pretemporada) return true;
+  const faseUp = String(m.fase || '').toUpperCase();
+  if (faseUp.includes('PRETEMP')) return true;
+  return false;
+}
 
-  if (liveSet.size > 0 && comp && (comp.formato === 'LIGA' || comp.formato === 'GRUPOS_Y_ELIMINATORIA')) {
-    for (const m of state.partidos) {
-      if (!liveSet.has(m.id) || m.competicion_id !== compId) continue;
-      if (comp.formato === 'GRUPOS_Y_ELIMINATORIA' && !String(m.fase || '').startsWith('GRUPO_')) continue;
-      const loc = mapFila.get(m.local_id);
-      const vis = mapFila.get(m.visitante_id);
-      if (!loc || !vis) continue;
+function esPartidoOficialTabla(comp, m) {
+  if (!comp || !m || esPartidoDePretemporada(m)) return false;
+  if (m.competicion_id !== comp.id) return false;
+  const faseUp = String(m.fase || '').toUpperCase();
+  if (comp.formato === 'LIGA') {
+    return !['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'].includes(faseUp);
+  }
+  if (comp.formato === 'GRUPOS_Y_ELIMINATORIA') {
+    return faseUp.startsWith('GRUPO_');
+  }
+  return false;
+}
 
-      const fGl = Number(m.goles_local || 0);
-      const fGv = Number(m.goles_visitante || 0);
-      loc.pj = Math.max(0, loc.pj - 1);
-      vis.pj = Math.max(0, vis.pj - 1);
-      loc.gf -= fGl; loc.gc -= fGv;
-      vis.gf -= fGv; vis.gc -= fGl;
-      if (fGl > fGv) { loc.pg -= 1; loc.puntos -= 3; vis.pp -= 1; }
-      else if (fGl < fGv) { vis.pg -= 1; vis.puntos -= 3; loc.pp -= 1; }
-      else { loc.pe -= 1; vis.pe -= 1; loc.puntos -= 1; vis.puntos -= 1; }
+function obtenerPartidosConGolesCargados(m) {
+  return (
+    m &&
+    m.goles_local !== null &&
+    m.goles_local !== undefined &&
+    m.goles_visitante !== null &&
+    m.goles_visitante !== undefined &&
+    Number.isFinite(Number(m.goles_local)) &&
+    Number.isFinite(Number(m.goles_visitante))
+  );
+}
 
-      const { gl, gv } = calcularMarcadorEnVivo(m, minutoActual);
-      loc.pj += 1; vis.pj += 1;
-      loc.gf += gl; loc.gc += gv;
-      vis.gf += gv; vis.gc += gl;
-      if (gl > gv) { loc.pg += 1; loc.puntos += 3; vis.pp += 1; }
-      else if (gl < gv) { vis.pg += 1; vis.puntos += 3; loc.pp += 1; }
-      else { loc.pe += 1; vis.pe += 1; loc.puntos += 1; vis.puntos += 1; }
+function obtenerPartidosUnicosCompeticion(comp, temporada = state.sala?.temporada_actual || 1, partidos = state.partidos) {
+  if (!comp) return [];
+  const tempNum = Number(temporada || 1);
+  const mapa = new Map();
+  for (const m of partidos || []) {
+    if (!m || Number(m.temporada || 1) !== tempNum) continue;
+    if (!esPartidoOficialTabla(comp, m)) continue;
+    const key = `${Number(m.jornada || 0)}|${String(m.local_id || '')}|${String(m.visitante_id || '')}`;
+    const prev = mapa.get(key);
+    if (!prev) {
+      mapa.set(key, m);
+    } else {
+      const mFin = Boolean(m.jugado || obtenerPartidosConGolesCargados(m));
+      const pFin = Boolean(prev.jugado || obtenerPartidosConGolesCargados(prev));
+      if (mFin && !pFin) mapa.set(key, m);
     }
   }
-  return ordenarTabla(filas);
+  return Array.from(mapa.values());
+}
+
+function obtenerCorteJornadaOficial(sala = state.sala, partidos = state.partidos, competiciones = state.competiciones) {
+  const temporada = Number(sala?.temporada_actual || 1);
+  const jornadaSala = Number(sala?.jornada_actual || 1);
+  const tv = sala?.config_competiciones?.transmision_vivo || null;
+  const vivoOficialActivo = Boolean(
+    isTransmisionEnVivoActiva(sala) && tv && !tv.es_pretemporada && obtenerMinutoEnVivo(sala) < 90
+  );
+  const jornadaVivo = vivoOficialActivo ? Number(tv.jornada || 0) || null : null;
+
+  const compsTablaIds = new Set(
+    (competiciones || [])
+      .filter((c) => c && (c.formato === 'LIGA' || c.formato === 'GRUPOS_Y_ELIMINATORIA'))
+      .map((c) => c.id)
+  );
+
+  let maxJornadaCerrada = 0;
+  for (const m of partidos || []) {
+    if (!m || Number(m.temporada || 1) !== temporada) continue;
+    if (esPartidoDePretemporada(m)) continue;
+    if (compsTablaIds.size > 0 && !compsTablaIds.has(m.competicion_id)) continue;
+    const faseUp = String(m.fase || '').toUpperCase();
+    if (['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'].includes(faseUp)) continue;
+    const jNum = Number(m.jornada || 0);
+    if (vivoOficialActivo && jornadaVivo !== null && jNum === jornadaVivo) continue;
+    if (m.jugado === true) {
+      if (jNum > maxJornadaCerrada) maxJornadaCerrada = jNum;
+    }
+  }
+
+  const jornadaCorte = vivoOficialActivo && jornadaVivo !== null
+    ? Math.max(0, jornadaVivo - 1)
+    : maxJornadaCerrada;
+  const jornadaCabecera = maxJornadaCerrada > 0
+    ? (vivoOficialActivo && jornadaVivo !== null ? Math.min(maxJornadaCerrada, Math.max(0, jornadaVivo - 1)) : maxJornadaCerrada)
+    : (vivoOficialActivo && jornadaVivo !== null ? Math.max(0, jornadaVivo - 1) : jornadaSala);
+
+  return {
+    temporada,
+    jornadaSala,
+    vivoOficialActivo,
+    jornadaVivo,
+    ultimaJornadaJugada: maxJornadaCerrada,
+    jornadaCorte: jornadaCabecera > 0 ? jornadaCabecera : jornadaCorte,
+    jornadaCabecera: jornadaCabecera > 0 ? jornadaCabecera : (maxJornadaCerrada > 0 ? maxJornadaCerrada : 1),
+  };
+}
+
+function calcularTablaDesdePartidos(compId, grupo = null, opts = {}) {
+  const {
+    temporada = state.sala?.temporada_actual || 1,
+    incluirEnVivo = false,
+    minutoActual = 90,
+    partidos = state.partidos,
+    participantes = state.participantes,
+    competiciones = state.competiciones,
+    sala = state.sala,
+    ignorarCorteVivo = false,
+  } = opts;
+
+  const comp = (competiciones || []).find((c) => c.id === compId);
+  if (!comp) return [];
+
+  const mapFila = new Map();
+  for (const p of participantes || []) {
+    if (!p || p.competicion_id !== compId) continue;
+    const grp = p.grupo || 'A';
+    if (grupo !== null && grp !== grupo) continue;
+    if (mapFila.has(p.club_id)) continue;
+    mapFila.set(p.club_id, {
+      ...p,
+      club_id: p.club_id,
+      competicion_id: compId,
+      grupo: p.grupo ?? null,
+      pj: 0,
+      pg: 0,
+      pe: 0,
+      pp: 0,
+      gf: 0,
+      gc: 0,
+      puntos: 0,
+    });
+  }
+
+  const corte = ignorarCorteVivo
+    ? { vivoOficialActivo: false, jornadaVivo: null, jornadaCorte: null }
+    : obtenerCorteJornadaOficial(sala, partidos, competiciones);
+  const partidosUnicos = obtenerPartidosUnicosCompeticion(comp, temporada, partidos);
+
+  for (const m of partidosUnicos) {
+    const loc = mapFila.get(m.local_id);
+    const vis = mapFila.get(m.visitante_id);
+    if (!loc || !vis) continue;
+
+    const jNum = Number(m.jornada || 0);
+    const esJornadaVivo = corte.vivoOficialActivo && corte.jornadaVivo !== null && jNum === corte.jornadaVivo;
+
+    let gl;
+    let gv;
+    if (esJornadaVivo) {
+      if (!incluirEnVivo) continue;
+      const marc = calcularMarcadorEnVivo(m, minutoActual);
+      gl = Number(marc.gl || 0);
+      gv = Number(marc.gv || 0);
+    } else {
+      const finalizado =
+        m.jugado === true ||
+        (obtenerPartidosConGolesCargados(m) && corte.jornadaCorte !== null && jNum <= corte.jornadaCorte);
+      if (!finalizado) continue;
+      if (corte.vivoOficialActivo && corte.jornadaVivo !== null && jNum > corte.jornadaVivo) continue;
+      gl = Number(m.goles_local || 0);
+      gv = Number(m.goles_visitante || 0);
+    }
+
+    loc.pj += 1;
+    vis.pj += 1;
+    loc.gf += gl;
+    loc.gc += gv;
+    vis.gf += gv;
+    vis.gc += gl;
+    if (gl > gv) {
+      loc.pg += 1;
+      loc.puntos += 3;
+      vis.pp += 1;
+    } else if (gl < gv) {
+      vis.pg += 1;
+      vis.puntos += 3;
+      loc.pp += 1;
+    } else {
+      loc.pe += 1;
+      vis.pe += 1;
+      loc.puntos += 1;
+      vis.puntos += 1;
+    }
+  }
+
+  return ordenarTabla(Array.from(mapFila.values()));
+}
+
+function calcularTablaEnVivo(compId, grupo = null, minutoActual = 90) {
+  const vivoActivo = isTransmisionEnVivoActiva(state.sala) && !state.sala?.config_competiciones?.transmision_vivo?.es_pretemporada;
+  return calcularTablaDesdePartidos(compId, grupo, {
+    incluirEnVivo: vivoActivo && minutoActual < 90,
+    minutoActual,
+  });
 }
 
 function calcularTablaPretemporadaEnVivo(minutoActual = 90) {
@@ -19324,7 +19505,49 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
 
   await db.actualizarLote('partidos', actualizadosPartidos);
-  await db.actualizarLote('participantes_competicion', Array.from(partMap.values()));
+  const actualizadosById = new Map(actualizadosPartidos.map((p) => [p.id, p]));
+  const partidosMerged = (state.partidos || []).map((p) => actualizadosById.get(p.id) || p);
+  for (const pUpd of actualizadosPartidos) {
+    if (!partidosMerged.some((p) => p.id === pUpd.id)) partidosMerged.push(pUpd);
+  }
+  const participantesRecalculados = [];
+  for (const comp of state.competiciones || []) {
+    if (comp.formato === 'LIGA') {
+      participantesRecalculados.push(
+        ...calcularTablaDesdePartidos(comp.id, null, {
+          temporada: state.sala.temporada_actual,
+          partidos: partidosMerged,
+          participantes: state.participantes,
+          competiciones: state.competiciones,
+          ignorarCorteVivo: true,
+        })
+      );
+    } else if (comp.formato === 'GRUPOS_Y_ELIMINATORIA') {
+      const grps = [
+        ...new Set(
+          (state.participantes || [])
+            .filter((p) => p.competicion_id === comp.id)
+            .map((p) => p.grupo || 'A')
+        ),
+      ];
+      for (const g of grps) {
+        participantesRecalculados.push(
+          ...calcularTablaDesdePartidos(comp.id, g, {
+            temporada: state.sala.temporada_actual,
+            partidos: partidosMerged,
+            participantes: state.participantes,
+            competiciones: state.competiciones,
+            ignorarCorteVivo: true,
+          })
+        );
+      }
+    } else {
+      participantesRecalculados.push(
+        ...(state.participantes || []).filter((p) => p.competicion_id === comp.id)
+      );
+    }
+  }
+  await db.actualizarLote('participantes_competicion', participantesRecalculados);
   if (clubesActualizados.length > 0) await db.actualizarLote('clubes', clubesActualizados);
   if (jugadoresEstadoUpdates.length > 0) await db.actualizarLote('jugadores', jugadoresEstadoUpdates);
   for (const nCr of noticiasCrisis) {
@@ -19501,7 +19724,13 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     const tablaPremios = PREMIOS_COPA_CONFIG[codComp] || PREMIOS_COPA_CONFIG[comp.codigo_externo] || {};
 
     if (comp.formato === 'LIGA') {
-      const tabla = ordenarTabla(mundo.participantes.filter((p) => p.competicion_id === comp.id));
+      const tabla = calcularTablaDesdePartidos(comp.id, null, {
+        temporada: mundo.sala.temporada_actual,
+        partidos: mundo.partidos,
+        participantes: mundo.participantes,
+        competiciones: mundo.competiciones,
+        ignorarCorteVivo: true,
+      });
       const campId = tabla[0]?.club_id || null;
       if (campId && tablaPremios.CAMPEON) {
         otorgarPremioCopa([campId], tablaPremios.CAMPEON, `Campeón ${obtenerNombreCompeticion(comp)}`);
@@ -19547,14 +19776,16 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     } else if (comp.formato === 'GRUPOS_Y_ELIMINATORIA') {
       if (comp.fase_actual === 'GRUPOS') {
         const partsComp = mundo.participantes.filter((p) => p.competicion_id === comp.id);
+        const gruposUnicos = [...new Set(partsComp.map((p) => p.grupo || 'A'))];
         const tablasPorGrupo = {};
-        for (const p of partsComp) {
-          const g = p.grupo || 'A';
-          if (!tablasPorGrupo[g]) tablasPorGrupo[g] = [];
-          tablasPorGrupo[g].push(p);
-        }
-        for (const g of Object.keys(tablasPorGrupo)) {
-          tablasPorGrupo[g] = ordenarTabla(tablasPorGrupo[g]);
+        for (const g of gruposUnicos) {
+          tablasPorGrupo[g] = calcularTablaDesdePartidos(comp.id, g, {
+            temporada: mundo.sala.temporada_actual,
+            partidos: mundo.partidos,
+            participantes: mundo.participantes,
+            competiciones: mundo.competiciones,
+            ignorarCorteVivo: true,
+          });
         }
 
         const cupo = clasificanPorGrupoComp(comp, mundo.sala);
@@ -27487,7 +27718,8 @@ function actualizarHeaderYNav() {
   } else {
     crestEl.innerHTML = renderEscudoHTML(club, 'w-7 h-7');
     titleEl.textContent = club?.nombre || state.sala?.nombre || 'FutCel';
-    subEl.textContent = `Sala ${state.sala?.codigo || '-'} · Temp ${state.sala?.temporada_actual || 1} · Jor ${state.sala?.jornada_actual || 1}`;
+    const corteHdr = obtenerCorteJornadaOficial(state.sala, state.partidos, state.competiciones);
+    subEl.textContent = `Sala ${state.sala?.codigo || '-'} · Temp ${corteHdr.temporada} · Jor ${corteHdr.jornadaCabecera}`;
     if (club?.id) {
       const abrirMiPerfil = () => abrirModalVisorClub(club.id, 'info');
       if (btnPerfil) {
@@ -29926,11 +30158,11 @@ function obtenerPalmaresClubVisor(club) {
         .map((p) => {
           const comp = state.competiciones.find((c) => c.id === p.competicion_id);
           if (!comp) return null;
-          const tablaGrupo = vivoActivo
-            ? calcularTablaEnVivo(comp.id, comp.formato === 'GRUPOS_Y_ELIMINATORIA' ? p.grupo || 'A' : null, minVivo)
-            : ordenarTabla(
-                state.participantes.filter((x) => x.competicion_id === comp.id && (x.grupo || '') === (p.grupo || ''))
-              );
+          const tablaGrupo = calcularTablaDesdePartidos(
+            comp.id,
+            comp.formato === 'GRUPOS_Y_ELIMINATORIA' ? p.grupo || 'A' : null,
+            { incluirEnVivo: false }
+          );
           const pos = tablaGrupo.findIndex((x) => x.club_id === club.id) + 1;
           const filaAct = tablaGrupo.find((x) => x.club_id === club.id) || p;
           const enPartidoVivo =
@@ -30900,7 +31132,7 @@ function renderCompeticiones() {
         </div>
       `;
     } else if (comp.formato === 'LIGA') {
-      const filasLiga = vivoActivoComp ? calcularTablaEnVivo(comp.id, null, minVivoComp) : parts;
+      const filasLiga = calcularTablaDesdePartidos(comp.id, null, { incluirEnVivo: false });
       contenidoPrincipal = renderTabla(filasLiga);
     } else if (comp.formato === 'GRUPOS_Y_ELIMINATORIA') {
       const grupos = [...new Set(parts.map((p) => p.grupo || 'A'))].sort();
@@ -30924,9 +31156,7 @@ function renderCompeticiones() {
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
             ${grupos
               .map((g) => {
-                const filasG = vivoActivoComp
-                  ? calcularTablaEnVivo(comp.id, g, minVivoComp)
-                  : parts.filter((p) => (p.grupo || 'A') === g);
+                const filasG = calcularTablaDesdePartidos(comp.id, g, { incluirEnVivo: false });
                 return renderTabla(filasG, `${etiqueta} ${g} (Clasifican ${cupoClasif})`);
               })
               .join('')}
