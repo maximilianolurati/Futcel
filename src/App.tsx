@@ -437,8 +437,12 @@ export interface CierreDueloActa {
   fase: string;
   local_id: string;
   local_nombre: string;
+  local_colores?: unknown;
+  local_escudo?: string | null;
   visitante_id: string;
   visitante_nombre: string;
+  visitante_colores?: unknown;
+  visitante_escudo?: string | null;
   goles_local: number;
   goles_visitante: number;
   penales_local?: number | null;
@@ -480,6 +484,8 @@ export interface TransmisionVivoConfig {
 export interface ResumenInicioDatos {
   club_nombre?: string | null;
   temporada_actual?: number | null;
+  jornada_actual?: number | null;
+  proximo_jornada?: number | null;
   jornada_corte_tabla?: number | null;
   proximo_partido?: ResumenInicioPartido | null;
   rivales?: string[] | null;
