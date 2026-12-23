@@ -3629,6 +3629,7 @@ const state = {
   misPartidas: [],
   vivoTimerId: null,
   vivoAutoAbiertaId: null,
+  finalizandoVivoLock: false,
   vivoPartidoIdx: 0,
   vivoSubTab: 'relato',
   vivoMapaFiltro: 'AMBOS',
@@ -9634,6 +9635,10 @@ function activarVistaYModalTransmisionEnVivo({ forzarApertura = false } = {}) {
   state.tab = 'resumen';
   state.inicioSubtab = 'pretemporada_vivo';
   state.vivoSubTab = 'relato';
+  if (state.vivoTimerId) {
+    clearInterval(state.vivoTimerId);
+    state.vivoTimerId = null;
+  }
   renderizarTodo();
   abrirModalTransmisionEnVivo();
   return true;
@@ -9987,9 +9992,9 @@ function calcularInfoRivalidadEntre(clubA, clubB) {
 
 function calcularResumenDueloHumano(p) {
   if (!p || !p.local_id || !p.visitante_id) return null;
-  const loc = (state.clubes || []).find((c) => c.id === p.local_id);
-  const vis = (state.clubes || []).find((c) => c.id === p.visitante_id);
-  if (!loc?.es_humano || !vis?.es_humano) return null;
+  const loc = (state.clubes || []).find((c) => String(c.id) === String(p.local_id));
+  const vis = (state.clubes || []).find((c) => String(c.id) === String(p.visitante_id));
+  if (!esClubHumano(loc) || !esClubHumano(vis)) return null;
   const gl = Number(p.goles_local ?? p.gL ?? 0);
   const gv = Number(p.goles_visitante ?? p.gV ?? 0);
   const pl = p.penales_local != null ? Number(p.penales_local) : null;
@@ -10023,8 +10028,10 @@ function calcularResumenDueloHumano(p) {
     fase: p.fase || 'LIGA',
     local_id: loc.id,
     local_nombre: loc.nombre,
+    local_colores: loc.colores || null,
     visitante_id: vis.id,
     visitante_nombre: vis.nombre,
+    visitante_colores: vis.colores || null,
     goles_local: gl,
     goles_visitante: gv,
     penales_local: hayPen ? pl : null,
@@ -10279,6 +10286,59 @@ function calcularActasCierreCompeticion(partidosRecienJugados = []) {
   return actas;
 }
 
+function recolectarDuelosHumanosFaltantes(partidosLista = null, { ignorarVivoActual = false } = {}) {
+  if (!state.sala) return [];
+  const tempAct = Number(state.sala?.temporada_actual || 1);
+  const vivoActivoSinFin = !ignorarVivoActual && isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90;
+  const tvCfg = state.sala?.config_competiciones?.transmision_vivo || null;
+  const liveIdsSet = new Set(
+    vivoActivoSinFin && Array.isArray(tvCfg?.partido_ids) ? tvCfg.partido_ids.map((id) => String(id)) : []
+  );
+  const idsExistentes = new Set(obtenerCierresDuelosSala(state.sala).map((x) => String(x?.id_cierre || '')));
+  const fuente = Array.isArray(partidosLista)
+    ? partidosLista
+    : (Array.isArray(state.partidos) ? state.partidos : []).filter((p) => Number(p?.temporada || 1) === tempAct);
+
+  const nuevos = [];
+  const idsAgregados = new Set();
+  for (const p of fuente) {
+    if (!p || !p.id) continue;
+    const finalizado = Boolean(p.jugado) || (p.goles_local != null && p.goles_visitante != null && !esPartidoDePretemporada(p));
+    if (!finalizado) continue;
+    if (vivoActivoSinFin && liveIdsSet.has(String(p.id))) continue;
+    const d = calcularResumenDueloHumano(p);
+    if (!d) continue;
+    const idC = String(d.id_cierre);
+    if (idsExistentes.has(idC) || idsAgregados.has(idC)) continue;
+    nuevos.push(d);
+    idsAgregados.add(idC);
+  }
+  return nuevos;
+}
+
+async function asegurarCierresDuelosHumanosSala(partidosLista = null, { ignorarVivoActual = false } = {}) {
+  if (!state.sala) return 0;
+  const nuevosDuelos = recolectarDuelosHumanosFaltantes(partidosLista, { ignorarVivoActual });
+  if (nuevosDuelos.length === 0) return 0;
+
+  let totalGuardados = 0;
+  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+    const prevDuelos = Array.isArray(cfg.cierres_duelos) ? [...cfg.cierres_duelos] : [];
+    const idsDuelos = new Set(prevDuelos.map((x) => String(x?.id_cierre || '')));
+    for (const d of nuevosDuelos) {
+      const idC = String(d.id_cierre);
+      if (!idsDuelos.has(idC)) {
+        prevDuelos.push(d);
+        idsDuelos.add(idC);
+        totalGuardados++;
+      }
+    }
+    cfg.cierres_duelos = prevDuelos.slice(-60);
+    return cfg;
+  });
+  return totalGuardados;
+}
+
 async function generarYGuardarCierresDesdeTransmision(tvSnapshot = null) {
   if (!state.sala) return;
   const tv = tvSnapshot || state.sala?.config_competiciones?.transmision_vivo;
@@ -10286,16 +10346,22 @@ async function generarYGuardarCierresDesdeTransmision(tvSnapshot = null) {
   const partidosTv = esPre
     ? (tv.pretemporada_partidos || [])
     : (Array.isArray(tv?.partido_ids) ? tv.partido_ids : [])
-        .map((id) => (state.partidos || []).find((p) => p.id === id))
-        .filter((p) => p && p.jugado);
+        .map((id) => (state.partidos || []).find((p) => String(p.id) === String(id)))
+        .filter((p) => p && (p.jugado || (p.goles_local != null && p.goles_visitante != null)));
 
-  const nuevosDuelos = [];
-  for (const p of partidosTv) {
-    const d = calcularResumenDueloHumano(p);
-    if (d) nuevosDuelos.push(d);
+  const nuevosDuelosTv = recolectarDuelosHumanosFaltantes(partidosTv, { ignorarVivoActual: true });
+  const nuevosDuelosHist = recolectarDuelosHumanosFaltantes(null, { ignorarVivoActual: false });
+  const duelosCombinados = [];
+  const idsComb = new Set();
+  for (const d of [...nuevosDuelosHist, ...nuevosDuelosTv]) {
+    const idC = String(d.id_cierre);
+    if (!idsComb.has(idC)) {
+      duelosCombinados.push(d);
+      idsComb.add(idC);
+    }
   }
   const nuevasActas = calcularActasCierreCompeticion(partidosTv);
-  if (nuevosDuelos.length === 0 && nuevasActas.length === 0) return;
+  if (duelosCombinados.length === 0 && nuevasActas.length === 0) return;
 
   await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
     const prevComp = Array.isArray(cfg.cierres_competiciones) ? cfg.cierres_competiciones : [];
@@ -10310,13 +10376,13 @@ async function generarYGuardarCierresDesdeTransmision(tvSnapshot = null) {
 
     const prevDuelos = Array.isArray(cfg.cierres_duelos) ? cfg.cierres_duelos : [];
     const idsDuelos = new Set(prevDuelos.map((x) => String(x?.id_cierre || '')));
-    for (const d of nuevosDuelos) {
+    for (const d of duelosCombinados) {
       if (!idsDuelos.has(String(d.id_cierre))) {
         prevDuelos.push(d);
         idsDuelos.add(String(d.id_cierre));
       }
     }
-    cfg.cierres_duelos = prevDuelos.slice(-40);
+    cfg.cierres_duelos = prevDuelos.slice(-60);
     return cfg;
   });
 }
@@ -10390,7 +10456,10 @@ function abrirModalCierreCompeticion(acta) {
     </div>
   `;
   abrirModal(html, { ancho: 'wide' });
-  const close = () => cerrarModal();
+  const close = () => {
+    cerrarModal();
+    setTimeout(() => verificarYMostrarCierresPendientes(), 120);
+  };
   document.getElementById('cerrar-modal-cierre-comp').onclick = close;
   document.getElementById('btn-ok-cierre-comp').onclick = close;
 }
@@ -10410,6 +10479,17 @@ function abrirModalCierreDuelo(duelo) {
       : duelo.frase_perdedor
     : duelo.frase_ganador;
 
+  const locClub = (state.clubes || []).find((c) => String(c.id) === String(duelo.local_id)) || {
+    id: duelo.local_id,
+    nombre: duelo.local_nombre || 'Local',
+    colores: duelo.local_colores || null,
+  };
+  const visClub = (state.clubes || []).find((c) => String(c.id) === String(duelo.visitante_id)) || {
+    id: duelo.visitante_id,
+    nombre: duelo.visitante_nombre || 'Visitante',
+    colores: duelo.visitante_colores || null,
+  };
+
   const html = `
     <div class="space-y-4">
       <div class="flex items-start justify-between gap-2">
@@ -10423,17 +10503,23 @@ function abrirModalCierreDuelo(duelo) {
       ${duelo.es_clasico ? `<div class="inline-flex px-2.5 py-1 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-200 text-[11px] font-bold">🔥 ${esc(duelo.rivalidad_etiqueta || 'Clásico')}</div>` : ''}
 
       <div class="p-4 rounded-2xl bg-panel/80 border border-white/10 flex items-center justify-between gap-3">
-        <div class="flex-1 min-w-0">
-          <p class="font-bold text-white text-sm truncate">${esc(duelo.local_nombre)}</p>
-          <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_local || 0).toFixed(2)}</p>
+        <div class="flex items-center gap-2.5 flex-1 min-w-0">
+          ${renderEscudoHTML(locClub, 'w-10 h-10 shrink-0')}
+          <div class="min-w-0">
+            <p class="font-bold text-white text-sm truncate">${esc(duelo.local_nombre)}</p>
+            <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_local || 0).toFixed(2)}</p>
+          </div>
         </div>
         <div class="px-4 py-2 rounded-xl bg-canvas border border-emerald-500/40 text-center shrink-0 tabular-nums">
           <p class="font-mono text-2xl font-bold text-emerald-400">${Number(duelo.goles_local ?? 0)} - ${Number(duelo.goles_visitante ?? 0)}</p>
           ${duelo.penales_local != null ? `<p class="text-[10px] font-mono text-amber-300">(${duelo.penales_local}-${duelo.penales_visitante} pen)</p>` : `<p class="text-[10px] font-mono text-slate-400">FINAL</p>`}
         </div>
-        <div class="flex-1 min-w-0 text-right">
-          <p class="font-bold text-white text-sm truncate">${esc(duelo.visitante_nombre)}</p>
-          <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_visitante || 0).toFixed(2)}</p>
+        <div class="flex items-center justify-end gap-2.5 flex-1 min-w-0 text-right">
+          <div class="min-w-0">
+            <p class="font-bold text-white text-sm truncate">${esc(duelo.visitante_nombre)}</p>
+            <p class="text-[11px] font-mono text-emerald-300">xG ${Number(duelo.xg_visitante || 0).toFixed(2)}</p>
+          </div>
+          ${renderEscudoHTML(visClub, 'w-10 h-10 shrink-0')}
         </div>
       </div>
 
@@ -10457,7 +10543,10 @@ function abrirModalCierreDuelo(duelo) {
     </div>
   `;
   abrirModal(html);
-  const close = () => cerrarModal();
+  const close = () => {
+    cerrarModal();
+    setTimeout(() => verificarYMostrarCierresPendientes(), 120);
+  };
   document.getElementById('cerrar-modal-cierre-duelo').onclick = close;
   document.getElementById('btn-ok-cierre-duelo').onclick = close;
 }
@@ -10513,29 +10602,34 @@ function verificarYMostrarCierresPendientes() {
 }
 
 async function finalizarTransmisionEnVivo() {
-  if (!state.sala) return;
-  if (state.vivoTimerId) {
-    clearInterval(state.vivoTimerId);
-    state.vivoTimerId = null;
-  }
-  const tvSnap = state.sala?.config_competiciones?.transmision_vivo || null;
-  await generarYGuardarCierresDesdeTransmision(tvSnap);
-  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-    if (cfg.transmision_vivo) {
-      cfg.transmision_vivo = { ...cfg.transmision_vivo, activa: false, duracion_ms: 0 };
+  if (!state.sala || state.finalizandoVivoLock) return;
+  state.finalizandoVivoLock = true;
+  try {
+    if (state.vivoTimerId) {
+      clearInterval(state.vivoTimerId);
+      state.vivoTimerId = null;
     }
-    return cfg;
-  });
-  // Al finalizar el minuto 90, resetear listo_siguiente_jornada en clubes humanos salvo Modo Automático/Vacaciones
-  const resetHumanos = (Array.isArray(state.clubes) ? state.clubes : [])
-    .filter((c) => c?.es_humano && c.listo_siguiente_jornada && !obtenerDirectivaPresidente(c).modo_vacaciones)
-    .map((c) => ({ id: c.id, listo_siguiente_jornada: false }));
-  if (resetHumanos.length > 0) {
-    await db.actualizarLote('clubes', resetHumanos);
+    const tvSnap = state.sala?.config_competiciones?.transmision_vivo || null;
+    await generarYGuardarCierresDesdeTransmision(tvSnap);
+    await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+      if (cfg.transmision_vivo) {
+        cfg.transmision_vivo = { ...cfg.transmision_vivo, activa: false, duracion_ms: 0 };
+      }
+      return cfg;
+    });
+    // Al finalizar el minuto 90, resetear listo_siguiente_jornada en clubes humanos salvo Modo Automático/Vacaciones
+    const resetHumanos = (Array.isArray(state.clubes) ? state.clubes : [])
+      .filter((c) => c?.es_humano && c.listo_siguiente_jornada && !obtenerDirectivaPresidente(c).modo_vacaciones)
+      .map((c) => ({ id: c.id, listo_siguiente_jornada: false }));
+    if (resetHumanos.length > 0) {
+      await db.actualizarLote('clubes', resetHumanos);
+    }
+    cerrarModal();
+    await abrirSala(state.sala.id);
+    verificarYMostrarCierresPendientes();
+  } finally {
+    state.finalizandoVivoLock = false;
   }
-  cerrarModal();
-  await abrirSala(state.sala.id);
-  verificarYMostrarCierresPendientes();
 }
 
 function abrirModalTransmisionEnVivo() {
@@ -10921,7 +11015,9 @@ function abrirModalTransmisionEnVivo() {
     if (minNow >= 90 && state.vivoTimerId) {
       clearInterval(state.vivoTimerId);
       state.vivoTimerId = null;
-      generarYGuardarCierresDesdeTransmision(tv).catch(() => {});
+      finalizarTransmisionEnVivo().catch(() => {
+        generarYGuardarCierresDesdeTransmision(tv).catch(() => {});
+      });
     }
   }, 1000);
 }
@@ -15154,6 +15250,14 @@ async function abrirSala(salaId) {
   // Si hay una transmisión en vivo nueva (disparo manual o por horario pactado), abrir Inicio → Pretemp. / Vivo y el cuadro desde minuto 0
   if (isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90) {
     activarVistaYModalTransmisionEnVivo();
+  }
+  // Backfill idempotente de duelos humano vs humano ya cerrados (p. ej. J8) sin spoilear partidos en vivo
+  if (state.sala.fase_estado !== 'LOBBY') {
+    try {
+      await asegurarCierresDuelosHumanosSala();
+    } catch {
+      // no bloquear apertura de sala si falla persistencia de actas
+    }
   }
   // Verificar si hay un cierre de competición o duelo humano pendiente (solo si ya pasó el min 90)
   verificarYMostrarCierresPendientes();
@@ -28768,13 +28872,18 @@ function renderResumen() {
       </div>
     </div>`;
 
+  const jornadaResumenMostrar =
+    !finTemporada && !enEtapaPretemporada && proximo?.jornada != null
+      ? Number(proximo.jornada)
+      : jornadaActRes;
+
   const bloqueJornadaCompacto = `
     <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-3">
       <div class="flex items-center justify-between gap-3">
         <div>
           <p class="text-[11px] text-slate-400 tabular-nums">Temp. ${tempActRes} · ${jugadosCount}/${totalCount} partidos</p>
           <h3 class="font-display text-xl sm:text-2xl font-bold text-white leading-tight">
-            ${finTemporada ? 'Temporada Finalizada' : enEtapaPretemporada ? `Pretemporada J${preEstRes.jornada_pre || 1}/5` : `Jornada ${jornadaActRes}`}
+            ${finTemporada ? 'Temporada Finalizada' : enEtapaPretemporada ? `Pretemporada J${preEstRes.jornada_pre || 1}/5` : `Jornada ${jornadaResumenMostrar}`}
           </h3>
         </div>
         <span class="font-mono text-xs text-emerald-400 tabular-nums">${listosCount}/${humanosSala.length} listos</span>
@@ -28795,7 +28904,7 @@ function renderResumen() {
                   <button type="button" data-visor-club="${esc(proximo?.visitante_id || '')}" class="btn-visor-club ${clasesTextoNombreClub(proximo?.visitante_id)} hover:text-emerald-300 text-left">${esc(clubNombre(proximo?.visitante_id))}</button>
                 </p>
               </div>
-              <span class="font-mono text-xs text-slate-400 shrink-0 tabular-nums">J${proximo?.jornada ?? jornadaActRes}</span>
+              <span class="font-mono text-xs text-slate-400 shrink-0 tabular-nums">J${proximo?.jornada ?? jornadaResumenMostrar}</span>
             </div>`
           : `<div class="p-3 rounded-xl bg-amber-950/30 border border-amber-500/25 text-xs text-amber-200 space-y-2">
               <p>Todos los partidos concluidos. Listo para cambiar de temporada.</p>
@@ -28818,7 +28927,7 @@ function renderResumen() {
                     ? `Iniciar Pretemporada J${preEstRes.jornada_pre || 1}/5 En Vivo`
                     : `Esperando Listos Pretemporada (${listosCount}/${humanosSala.length})`
                   : puedeAvanzarJornada
-                  ? `Iniciar Jornada ${jornadaActRes} En Vivo`
+                  ? `Iniciar Jornada ${jornadaResumenMostrar} En Vivo`
                   : `Esperando Listos (${listosCount}/${humanosSala.length}) o Horario`
               }
             </button>`
@@ -28944,11 +29053,13 @@ function renderResumen() {
                         const scoreVivo = esEnVivoMatch ? (calcularMarcadorEnVivo(m, minVivo) || { gl: 0, gv: 0 }) : null;
                         const gL = esEnVivoMatch ? (scoreVivo?.gl ?? 0) : (m?.goles_local ?? 0);
                         const gV = esEnVivoMatch ? (scoreVivo?.gv ?? 0) : (m?.goles_visitante ?? 0);
+                        const locRec = clubPorIdRes.get(m?.local_id) || { nombre: clubNombre(m?.local_id) };
+                        const visRec = clubPorIdRes.get(m?.visitante_id) || { nombre: clubNombre(m?.visitante_id) };
                         return `
                           <div data-cronica-id="${esc(m?.id || '')}" data-es-vivo="${esEnVivoMatch ? '1' : '0'}" role="button" tabindex="0" class="card-cronica-partido cursor-pointer px-3 py-2 rounded-xl ${esEnVivoMatch ? 'bg-rose-950/25 border-rose-500/40' : 'bg-panel/60 border-white/5'} border flex items-center justify-between gap-2">
                             <div class="min-w-0">
                               <p class="text-[10px] ${esEnVivoMatch ? 'text-rose-300 font-semibold' : 'text-slate-400'} truncate">${esEnVivoMatch ? `VIVO ${minVivo}' · ` : ''}${esc(compNombre(m?.competicion_id))} · J${m?.jornada ?? '-'}</p>
-                              <p class="text-xs text-white truncate">${esc(clubNombre(m?.local_id))} vs ${esc(clubNombre(m?.visitante_id))}</p>
+                              <p class="text-xs text-white truncate flex items-center gap-1.5 mt-0.5">${renderEscudoHTML(locRec, 'w-4 h-4 shrink-0')}<span class="truncate">${esc(clubNombre(m?.local_id))}</span><span class="text-slate-500">vs</span>${renderEscudoHTML(visRec, 'w-4 h-4 shrink-0')}<span class="truncate">${esc(clubNombre(m?.visitante_id))}</span></p>
                             </div>
                             <span class="font-mono text-sm font-bold ${esEnVivoMatch ? 'text-rose-300' : 'text-emerald-400'} shrink-0 tabular-nums">${gL}-${gV}</span>
                           </div>`;
@@ -29280,12 +29391,18 @@ function abrirModalCronicaPartido(partidoId) {
                 : ''
             }
           </div>
-          <h3 class="font-display text-2xl font-bold text-white mt-0.5 tabular-nums flex flex-wrap items-center gap-1.5">
-            <button type="button" data-visor-club="${esc(m.local_id)}" class="btn-visor-club hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left">${esc(loc?.nombre || 'Local')}</button>
-            ${renderBadgeClubUsuario(loc, { compacto: true })}
-            <span>${m.goles_local} - ${m.goles_visitante}</span>
-            <button type="button" data-visor-club="${esc(m.visitante_id)}" class="btn-visor-club hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left">${esc(vis?.nombre || 'Visitante')}</button>
-            ${renderBadgeClubUsuario(vis, { compacto: true })}
+          <h3 class="font-display text-xl sm:text-2xl font-bold text-white mt-1 tabular-nums flex flex-wrap items-center gap-2">
+            <span class="inline-flex items-center gap-1.5 min-w-0">
+              ${renderEscudoHTML(loc || { nombre: 'Local' }, 'w-7 h-7 sm:w-8 sm:h-8 shrink-0')}
+              <button type="button" data-visor-club="${esc(m.local_id)}" class="btn-visor-club hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left">${esc(loc?.nombre || 'Local')}</button>
+              ${renderBadgeClubUsuario(loc, { compacto: true })}
+            </span>
+            <span class="font-mono text-emerald-400 px-1.5">${m.goles_local} - ${m.goles_visitante}</span>
+            <span class="inline-flex items-center gap-1.5 min-w-0">
+              <button type="button" data-visor-club="${esc(m.visitante_id)}" class="btn-visor-club hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left">${esc(vis?.nombre || 'Visitante')}</button>
+              ${renderBadgeClubUsuario(vis, { compacto: true })}
+              ${renderEscudoHTML(vis || { nombre: 'Visitante' }, 'w-7 h-7 sm:w-8 sm:h-8 shrink-0')}
+            </span>
           </h3>
           ${m.penales_local !== null ? `<p class="text-xs text-amber-300 font-mono">Penales: ${m.penales_local} - ${m.penales_visitante}</p>` : ''}
         </div>
@@ -31226,10 +31343,12 @@ function renderCompeticiones() {
                       <div ${clickAttr} class="${esVivoPart || m.jugado ? 'card-cronica-partido cursor-pointer hover:bg-panel' : ''} px-3.5 py-2.5 rounded-xl bg-panel/70 border ${esMio ? 'border-emerald-500/50 bg-emerald-500/5' : hayHumano ? 'border-sky-500/40' : 'border-white/5'} flex items-center justify-between gap-2 text-xs sm:text-sm transition-colors">
                         <div class="min-w-0 flex-1">
                           <p class="text-[11px] text-amber-400 font-medium">${esc(m.fase)} · J${m.jornada}${rivElim.esRivalidad ? ` · <span class="text-rose-300">🔥 ${esc(rivElim.etiqueta)}</span>` : ''}</p>
-                          <p class="text-white truncate flex flex-wrap items-center gap-1">
+                          <p class="text-white truncate flex flex-wrap items-center gap-1.5">
+                            ${renderEscudoHTML(loc || { nombre: 'Local' }, 'w-5 h-5 shrink-0')}
                             <button type="button" data-visor-club="${esc(m.local_id)}" class="btn-visor-club ${clasesTextoNombreClub(loc)} hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left transition-colors">${esc(loc?.nombre)}</button>
                             ${renderBadgeClubUsuario(loc, { compacto: true })}
                             <span class="text-slate-500">vs</span>
+                            ${renderEscudoHTML(vis || { nombre: 'Visitante' }, 'w-5 h-5 shrink-0')}
                             <button type="button" data-visor-club="${esc(m.visitante_id)}" class="btn-visor-club ${clasesTextoNombreClub(vis)} hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left transition-colors">${esc(vis?.nombre)}</button>
                             ${renderBadgeClubUsuario(vis, { compacto: true })}
                           </p>
@@ -31327,10 +31446,12 @@ function renderCompeticiones() {
                                 <div ${clickAttr} class="${esVivoPart || m.jugado ? 'card-cronica-partido cursor-pointer hover:bg-panel' : ''} px-3.5 py-2.5 rounded-xl bg-panel/70 border ${esMio ? 'border-emerald-500/50 bg-emerald-500/5' : hayHumano ? 'border-sky-500/40' : 'border-white/5'} flex items-center justify-between gap-2 text-xs sm:text-sm transition-colors">
                                   <div class="min-w-0 flex-1">
                                     <p class="text-[11px] text-slate-400">${esc(m.fase.replace('_', ' '))}${rivFix.esRivalidad ? ` · <span class="text-rose-300 font-semibold">🔥 ${esc(rivFix.etiqueta)}</span>` : ''}</p>
-                                    <p class="text-white truncate flex flex-wrap items-center gap-1 mt-0.5">
+                                    <p class="text-white truncate flex flex-wrap items-center gap-1.5 mt-0.5">
+                                      ${renderEscudoHTML(loc || { nombre: 'Local' }, 'w-5 h-5 shrink-0')}
                                       <button type="button" data-visor-club="${esc(m.local_id)}" class="btn-visor-club ${clasesTextoNombreClub(loc)} hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left transition-colors">${esc(loc?.nombre)}</button>
                                       ${renderBadgeClubUsuario(loc, { compacto: true })}
                                       <span class="text-slate-500">vs</span>
+                                      ${renderEscudoHTML(vis || { nombre: 'Visitante' }, 'w-5 h-5 shrink-0')}
                                       <button type="button" data-visor-club="${esc(m.visitante_id)}" class="btn-visor-club ${clasesTextoNombreClub(vis)} hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left transition-colors">${esc(vis?.nombre)}</button>
                                       ${renderBadgeClubUsuario(vis, { compacto: true })}
                                     </p>
