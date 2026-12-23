@@ -5418,21 +5418,38 @@ function uuid() {
       });
 }
 
-function toast(mensaje, tipo = 'ok') {
+function toast(mensaje, tipo = 'ok', opts = {}) {
   const root = document.getElementById('toast-root');
-  if (!root) return;
+  if (!root || !mensaje) return;
+  // Asegurar posición flotante no bloqueante sin empujar ni tapar la barra de cuenta superior
+  root.className = 'fixed bottom-20 left-1/2 -translate-x-1/2 sm:left-auto sm:translate-x-0 sm:bottom-6 sm:right-4 z-[70] flex flex-col gap-2 w-[92vw] sm:w-auto max-w-xs pointer-events-none';
+  const msgStr = String(mensaje);
+  const existente = Array.from(root.children).find((ch) => ch.dataset && ch.dataset.toastMsg === msgStr);
+  if (existente) return;
+
   const el = document.createElement('div');
+  el.dataset.toastMsg = msgStr;
   const borde =
     tipo === 'error'
-      ? 'border-rose-500/50 bg-rose-950/90 text-rose-100'
-      : 'border-emerald-500/40 bg-panel/95 text-slate-100';
-  el.className = `pointer-events-auto px-3.5 py-2.5 rounded-xl border ${borde} text-xs font-medium shadow-xl backdrop-blur-md transition-opacity duration-200`;
-  el.textContent = mensaje;
-  root.appendChild(el);
-  setTimeout(() => {
+      ? 'border-rose-500/50 bg-rose-950/92 text-rose-100'
+      : tipo === 'info'
+      ? 'border-sky-500/45 bg-slate-900/95 text-sky-100'
+      : 'border-emerald-500/45 bg-panel/95 text-slate-100';
+  el.className = `pointer-events-auto cursor-pointer px-3.5 py-2.5 rounded-xl border ${borde} text-xs font-medium shadow-xl backdrop-blur-md transition-opacity duration-200`;
+  el.setAttribute('role', 'status');
+  el.textContent = msgStr;
+
+  let cerrado = false;
+  const cerrar = () => {
+    if (cerrado) return;
+    cerrado = true;
     el.style.opacity = '0';
     setTimeout(() => el.remove(), 220);
-  }, 3200);
+  };
+  el.onclick = cerrar;
+  root.appendChild(el);
+  const duracion = Number.isFinite(Number(opts.duracionMs)) ? Number(opts.duracionMs) : 4000;
+  setTimeout(cerrar, Math.max(1500, duracion));
 }
 
 function abrirModal(html, { ancho = 'normal', esChat = false } = {}) {
@@ -12290,18 +12307,51 @@ function obtenerPresenciaDiariaClub(club) {
   };
 }
 
+function leerMarcaPresenciaLocal(clubId, fechaAr) {
+  try {
+    return localStorage.getItem(`futcel_presencia_vista_${String(clubId)}_${String(fechaAr)}`) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function guardarMarcaPresenciaLocal(clubId, fechaAr) {
+  try {
+    localStorage.setItem(`futcel_presencia_vista_${String(clubId)}_${String(fechaAr)}`, '1');
+  } catch {
+    // ignorar si localStorage no está disponible
+  }
+}
+
 async function registrarPresenciaDiariaClub(salaId) {
   if (!salaId || !state.miClubId) return false;
   const miClub = (state.clubes || []).find((c) => String(c.id) === String(state.miClubId));
   if (!miClub || !miClub.es_humano) return false;
   const ahoraMs = Date.now();
   const hoyAr = obtenerPartesHoraArgentina(ahoraMs).ymd;
-  const semAr = obtenerClaveSemanaArgentina(hoyAr);
+  const key = `${String(miClub.id)}_${hoyAr}`;
+
+  if (!state.presenciaChequeadaKeys) state.presenciaChequeadaKeys = new Set();
+  // Guardia en memoria (1 vez por sesión y fecha GMT-3)
+  if (state.presenciaChequeadaKeys.has(key)) return false;
+  state.presenciaChequeadaKeys.add(key);
+
+  const yaLocal = leerMarcaPresenciaLocal(miClub.id, hoyAr);
+  const opPrev = miClub?.opinion_aficion && typeof miClub.opinion_aficion === 'object' ? miClub.opinion_aficion : {};
   const dir = obtenerDirectivaPresidente(miClub);
   const prev = dir?.presencia_diaria && typeof dir.presencia_diaria === 'object' ? dir.presencia_diaria : {};
-  // Tope estricto: 1 vez por día real GMT-3 (no premia recargas repetidas)
-  if (prev.ultima_fecha_ar === hoyAr) return false;
+  const yaEnDb = opPrev.presencia_notificada_fecha === hoyAr || opPrev.presencia_notificada_key === key || prev.ultima_fecha_ar === hoyAr;
 
+  if (yaLocal || yaEnDb) {
+    guardarMarcaPresenciaLocal(miClub.id, hoyAr);
+    return false;
+  }
+
+  // Marcar antes del await para impedir cualquier re-disparo concurrente por Realtime
+  guardarMarcaPresenciaLocal(miClub.id, hoyAr);
+  state.calActividadSelfWriteTs = Date.now();
+
+  const semAr = obtenerClaveSemanaArgentina(hoyAr);
   const mismaSemana = prev.semana_ar === semAr;
   const diasSem = (mismaSemana ? Number(prev.dias_semana || 0) : 0) + 1;
   const bonusConfSem = clampNum((mismaSemana ? Number(prev.bonus_confianza_semana || 0) : 0) + 1, 0, 4);
@@ -12315,14 +12365,33 @@ async function registrarPresenciaDiariaClub(salaId) {
     total_dias: Math.max(0, Number(prev.total_dias || 0)) + 1,
     ultimo_ingreso_en: new Date(ahoraMs).toISOString(),
   };
-  await db.actualizarPorId('clubes', miClub.id, {
-    directiva_presidente: {
-      ...dir,
-      presencia_diaria: nuevoPd,
-    },
-  });
-  miClub.directiva_presidente = { ...dir, presencia_diaria: nuevoPd };
-  toast(`Presidente presente hoy (${hoyAr}, GMT-3): +1 Confianza / Afición (tope +4/sem).`);
+  const nuevaOp = {
+    ...opPrev,
+    presencia_notificada_fecha: hoyAr,
+    presencia_notificada_key: key,
+  };
+  const nuevaDir = {
+    ...dir,
+    presencia_diaria: nuevoPd,
+  };
+  miClub.directiva_presidente = nuevaDir;
+  miClub.opinion_aficion = nuevaOp;
+
+  try {
+    await db.actualizarPorId('clubes', miClub.id, {
+      opinion_aficion: nuevaOp,
+      directiva_presidente: nuevaDir,
+    });
+  } catch {
+    try {
+      await db.actualizarPorId('clubes', miClub.id, {
+        directiva_presidente: nuevaDir,
+      });
+    } catch {
+      // mantener marca local para no repetir el aviso
+    }
+  }
+  toast(`Presidente presente hoy (${hoyAr}, GMT-3): +1 Confianza / Afición (tope +4/sem).`, 'ok', { duracionMs: 4000 });
   return true;
 }
 
@@ -12349,11 +12418,255 @@ async function registrarActividadHumanaCalendario(salaId) {
     proximo_tick_en: sig.iso,
     en_pausa_nocturna: sig.en_pausa_nocturna,
   };
+  state.calActividadSelfWriteTs = Date.now();
   await guardarConfigCompeticionesSala(salaId, (cfg) => {
     cfg.calendario = nuevoCal;
     return cfg;
   });
   if (state.sala.config_competiciones) state.sala.config_competiciones.calendario = nuevoCal;
+}
+
+function proyectarFechaYHoraRealAR(baseCal, diasDesdeHoy = 0) {
+  const ahoraMs = Date.now();
+  const cal = baseCal || normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const d = Math.max(0, Math.round(Number(diasDesdeHoy || 0)));
+  const rawIdx = Number(cal.dia_semana_idx ?? 2) + d;
+  const diaIdx = ((rawIdx % 7) + 7) % 7;
+  const fechaVirtualIso = sumarDiasFechaYMD(cal.fecha_virtual_iso || '2026-04-15', d);
+  const intervaloBase = CALENDARIO_INTERVALO_BASE_MIN;
+  const intervaloActual = clampNum(Number(cal.intervalo_min || intervaloBase), CALENDARIO_INTERVALO_MIN, intervaloBase);
+
+  let ms = cal.proximo_tick_en ? Date.parse(cal.proximo_tick_en) : NaN;
+  if (!Number.isFinite(ms) || ms < ahoraMs) {
+    const sig0 = calcularSiguienteTickEnFranja(ahoraMs, intervaloActual);
+    ms = Date.parse(sig0.iso);
+  }
+  const ajustarFranja = (tMs) => {
+    const p = obtenerPartesHoraArgentina(tMs);
+    if (p.hour >= 0 && p.hour < 8) {
+      return construirMsEnArgentina(p.ymd, 8, 0, 0);
+    }
+    return tMs;
+  };
+  ms = ajustarFranja(ms);
+  if (d === 0) {
+    ms = Math.max(ahoraMs, ms - intervaloActual * 60000);
+    ms = ajustarFranja(ms);
+  } else {
+    for (let step = 1; step < d; step++) {
+      const pBefore = obtenerPartesHoraArgentina(ms);
+      const pasoMin = pBefore.ymd === obtenerPartesHoraArgentina(ahoraMs).ymd ? intervaloActual : intervaloBase;
+      ms += pasoMin * 60000;
+      ms = ajustarFranja(ms);
+    }
+  }
+  const pAr = obtenerPartesHoraArgentina(ms);
+  const [, mmV, ddV] = String(fechaVirtualIso).split('-').map(Number);
+  const diaNomV = CALENDARIO_DIAS_CORTOS[diaIdx] || 'Lun';
+  const mesNomV = CALENDARIO_MESES_CORTOS[Math.max(0, (mmV || 1) - 1)] || 'Ene';
+  const [, mmR, ddR] = String(pAr.ymd).split('-').map(Number);
+  const diaRealSem = CALENDARIO_DIAS_CORTOS[(new Date(Date.UTC(pAr.year, pAr.month - 1, pAr.day)).getUTCDay() + 6) % 7] || 'Lun';
+  return {
+    fechaVirtualIso,
+    diaIdx,
+    etiquetaFechaVirtual: `${diaNomV} ${ddV || 1} ${mesNomV}`,
+    horaRealMs: ms,
+    etiquetaRealAR: `${diaRealSem} ${String(ddR || 1).padStart(2, '0')}/${String(mmR || 1).padStart(2, '0')} · ${String(pAr.hour).padStart(2, '0')}:${String(pAr.minute).padStart(2, '0')} hs`,
+  };
+}
+
+function construirMiCalendarioUnificado({ soloMiClub = true, limite = 28, incluirJugados = false } = {}) {
+  if (!state.sala) return [];
+  const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+  const tempAct = Number(state.sala?.temporada_actual || 1);
+  const compMap = new Map((state.competiciones || []).map((c) => [c.id, c]));
+  const clubMap = new Map((state.clubes || []).map((c) => [c.id, c]));
+  const miId = state.miClubId ? String(state.miClubId) : '';
+  const vivoAct = isTransmisionEnVivoActiva(state.sala);
+  const tvCfg = state.sala?.config_competiciones?.transmision_vivo || null;
+  const minVivo = vivoAct ? obtenerMinutoEnVivo(state.sala) : 0;
+  const liveIds = new Set(vivoAct && Array.isArray(tvCfg?.partido_ids) ? tvCfg.partido_ids.map(String) : []);
+  const enVivoSinFin = vivoAct && minVivo < 90;
+
+  const items = [];
+  const diasHastaDiaSemana = (targetIdx, minOffset = 0) => {
+    const act = Number(cal.dia_semana_idx ?? 2);
+    let diff = (targetIdx - act + 7) % 7;
+    if (diff < minOffset) diff += 7;
+    return diff;
+  };
+
+  // Pretemporada (si está activa)
+  if (esEtapaPretemporadaActiva(state.sala, state.partidos)) {
+    const torneosPre = obtenerTorneosPretemporadaSala(state.sala) || {};
+    const jPreAct = Math.max(1, Number(obtenerEstadoPretemporadaSala(state.sala)?.jornada_pre || 1));
+    for (const t of Object.values(torneosPre)) {
+      for (const mp of Array.isArray(t?.partidos) ? t.partidos : []) {
+        if (!mp) continue;
+        const esMio = miId && (String(mp.local_id) === miId || String(mp.visitante_id) === miId);
+        if (soloMiClub && !esMio) continue;
+        if (!incluirJugados && mp.jugado) continue;
+        const jP = Number(mp.fecha || mp.jornada || 1);
+        const offset = Math.max(0, jP - jPreAct);
+        const proy = proyectarFechaYHoraRealAR(cal, offset);
+        const soyVis = miId && String(mp.visitante_id) === miId;
+        const rivalId = soyVis ? mp.local_id : mp.visitante_id;
+        const rivalNom = soyVis ? mp.local : mp.visitante;
+        items.push({
+          id: mp.id || `pre_${jP}_${mp.local_id}_${mp.visitante_id}`,
+          ordenMs: proy.horaRealMs,
+          ordenKey: offset * 100 + jP,
+          fecha_virtual: `${proy.etiquetaFechaVirtual} · Pretemp.`,
+          hora_real_ar: proy.etiquetaRealAR,
+          tipo: 'PRETEMPORADA',
+          comp_nombre: t?.titulo || 'Pretemporada',
+          jornada: jP,
+          fase: mp.fase || 'PRETEMPORADA',
+          local_id: mp.local_id,
+          visitante_id: mp.visitante_id,
+          local_nombre: mp.local || clubMap.get(mp.local_id)?.nombre || 'Local',
+          visitante_nombre: mp.visitante || clubMap.get(mp.visitante_id)?.nombre || 'Visitante',
+          rival_club: clubMap.get(rivalId) || { id: rivalId, nombre: rivalNom || 'Rival' },
+          rival_nombre: clubMap.get(rivalId)?.nombre || rivalNom || 'Rival',
+          condicion: 'Estadio neutral',
+          estado: mp.jugado ? 'FINAL' : 'PENDIENTE',
+          marcador: mp.jugado ? `${mp.goles_local ?? mp.gL ?? 0} - ${mp.goles_visitante ?? mp.gV ?? 0}` : null,
+          es_mio: esMio,
+          es_vivo: false,
+        });
+      }
+    }
+  }
+
+  // Partidos oficiales de la temporada (Liga, Copa Argentina y copas internacionales)
+  const todosOfic = (state.partidos || []).filter((p) => p && Number(p.temporada || 1) === tempAct && !esPartidoDePretemporada(p));
+  const pendLigaJ = [...new Set(todosOfic.filter((p) => !p.jugado && !esCompeticionCopaCalendario(compMap.get(p.competicion_id))).map((p) => Number(p.jornada || 1)))].sort((a, b) => a - b);
+  const pendCopaJ = [...new Set(todosOfic.filter((p) => !p.jugado && esCompeticionCopaCalendario(compMap.get(p.competicion_id))).map((p) => Number(p.jornada || 1)))].sort((a, b) => a - b);
+  const idxLiga = new Map(pendLigaJ.map((j, i) => [j, i]));
+  const idxCopa = new Map(pendCopaJ.map((j, i) => [j, i]));
+
+  for (const m of todosOfic) {
+    const esMio = miId && (String(m.local_id) === miId || String(m.visitante_id) === miId);
+    if (soloMiClub && !esMio) continue;
+    const esVivoPart = enVivoSinFin && liveIds.has(String(m.id));
+    if (!incluirJugados && m.jugado && !esVivoPart) continue;
+
+    const comp = compMap.get(m.competicion_id);
+    const esCopa = esCompeticionCopaCalendario(comp);
+    const codComp = obtenerCodigoCompeticion(comp);
+    const esNeutral = codComp === 'COPA_ARGENTINA' || ['SUPERCOPA_ARGENTINA', 'SUPERCOPA_INTERNACIONAL', 'TROFEO_DE_CAMPEONES', 'RECOPA_SUDAMERICANA', 'RECOPA_DE_CAMPEONES', 'MUNDIAL_DE_CLUBES'].includes(codComp);
+    const jNum = Number(m.jornada || 1);
+    const rank = esCopa ? (idxCopa.get(jNum) ?? 0) : (idxLiga.get(jNum) ?? 0);
+    const baseOffset = esCopa ? diasHastaDiaSemana(2, 0) : diasHastaDiaSemana(6, 0);
+    const offset = m.jugado && !esVivoPart ? -1 : baseOffset + rank * 7;
+    const proy = proyectarFechaYHoraRealAR(cal, Math.max(0, offset));
+    const soyVis = miId && String(m.visitante_id) === miId;
+    const locObj = clubMap.get(m.local_id) || { id: m.local_id, nombre: 'Local' };
+    const visObj = clubMap.get(m.visitante_id) || { id: m.visitante_id, nombre: 'Visitante' };
+    const rivalObj = soyVis ? locObj : visObj;
+    const liveScore = esVivoPart ? calcularMarcadorEnVivo(m, minVivo) : null;
+
+    items.push({
+      id: m.id,
+      ordenMs: m.jugado && !esVivoPart ? 0 : proy.horaRealMs,
+      ordenKey: (m.jugado && !esVivoPart ? -10000 : Math.max(0, offset) * 100) + jNum,
+      fecha_virtual: m.jugado && !esVivoPart ? `Disputado · J${jNum}` : `${proy.etiquetaFechaVirtual} · ${esCopa ? 'Copa' : 'Liga'}`,
+      hora_real_ar: m.jugado && !esVivoPart ? 'Finalizado' : esVivoPart ? `En vivo (${minVivo}')` : proy.etiquetaRealAR,
+      tipo: esCopa ? 'COPA' : 'LIGA',
+      comp_id: m.competicion_id,
+      comp_nombre: obtenerNombreCompeticion(comp) || 'Torneo',
+      jornada: jNum,
+      fase: m.fase || '',
+      local_id: m.local_id,
+      visitante_id: m.visitante_id,
+      local_nombre: locObj.nombre,
+      visitante_nombre: visObj.nombre,
+      local_club: locObj,
+      vis_club: visObj,
+      rival_club: rivalObj,
+      rival_nombre: rivalObj.nombre,
+      condicion: esNeutral ? 'Estadio neutral' : soyVis ? 'Visitante' : esMio ? 'Local' : `${locObj.nombre} (L)`,
+      estado: esVivoPart ? 'EN_VIVO' : m.jugado ? 'FINAL' : 'PENDIENTE',
+      marcador: esVivoPart
+        ? `${liveScore.gl} - ${liveScore.gv}`
+        : m.jugado
+        ? `${m.goles_local ?? 0} - ${m.goles_visitante ?? 0}${m.penales_local != null ? ` (${m.penales_local}-${m.penales_visitante}p)` : ''}`
+        : null,
+      es_mio: esMio,
+      es_vivo: esVivoPart,
+    });
+  }
+
+  return items
+    .sort((a, b) => a.ordenKey - b.ordenKey || a.ordenMs - b.ordenMs)
+    .slice(0, Math.max(1, limite));
+}
+
+function renderMiCalendarioUnificadoHTML({ soloMiClub = true, compacto = false, limite = 20, mostrarControles = false } = {}) {
+  const lista = construirMiCalendarioUnificado({ soloMiClub, limite: compacto ? 5 : limite });
+  const badgeTipo = (t) =>
+    t === 'COPA'
+      ? 'bg-amber-500/15 border-amber-400/40 text-amber-200'
+      : t === 'PRETEMPORADA'
+      ? 'bg-sky-500/15 border-sky-400/40 text-sky-200'
+      : 'bg-emerald-500/15 border-emerald-400/40 text-emerald-200';
+  return `
+    <div class="p-3.5 sm:p-4 rounded-2xl bg-surface border border-white/10 space-y-2.5">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="min-w-0">
+          <h4 class="font-display text-lg font-bold text-white leading-tight">Mi Calendario</h4>
+          <p class="text-[11px] text-slate-400">Días virtuales y hora real estimada (GMT-3, respeta pausa 00:00–08:00).</p>
+        </div>
+        ${
+          mostrarControles
+            ? `<div class="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-panel border border-white/10 shrink-0">
+                <button type="button" data-mi-cal-alcance="MIO" class="btn-mi-cal-alcance min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold ${soloMiClub ? 'bg-emerald-600 text-white' : 'text-slate-300'}">Solo mi club</button>
+                <button type="button" data-mi-cal-alcance="SALA" class="btn-mi-cal-alcance min-h-[32px] px-2.5 rounded-lg text-[11px] font-semibold ${!soloMiClub ? 'bg-emerald-600 text-white' : 'text-slate-300'}">Toda la sala</button>
+              </div>`
+            : `<button type="button" id="btn-ver-mi-cal-completo" class="min-h-[32px] px-2.5 rounded-lg bg-panel border border-white/10 text-[11px] font-semibold text-emerald-300 hover:bg-slate-700 shrink-0">Ver todo →</button>`
+        }
+      </div>
+      ${
+        lista.length === 0
+          ? `<p class="text-xs text-slate-400 py-3 text-center">No hay compromisos pendientes con el filtro actual.</p>`
+          : `<div class="space-y-1.5 ${compacto ? '' : 'max-h-[42vh] overflow-y-auto pr-1'}">
+              ${lista
+                .map((it) => {
+                  const estadoHtml =
+                    it.estado === 'EN_VIVO'
+                      ? `<span class="px-2 py-0.5 rounded-md bg-rose-600/25 border border-rose-400/45 text-[10px] font-bold text-rose-200 animate-pulse">En vivo ${esc(it.marcador || '')}</span>`
+                      : it.estado === 'FINAL'
+                      ? `<span class="font-mono text-xs font-bold text-emerald-400 tabular-nums">${esc(it.marcador || '')}</span>`
+                      : `<span class="px-2 py-0.5 rounded-md bg-canvas border border-white/10 text-[10px] font-semibold text-slate-300">Pendiente</span>`;
+                  return `<div class="px-3 py-2 rounded-xl bg-panel/75 border ${it.es_vivo ? 'border-rose-500/45' : it.es_mio ? 'border-emerald-500/35' : 'border-white/5'} flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs">
+                    <div class="min-w-0 flex-1 space-y-0.5">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${badgeTipo(it.tipo)}">${esc(it.fecha_virtual)}</span>
+                        <span class="text-[10px] font-mono text-amber-300 tabular-nums">${esc(it.hora_real_ar)}</span>
+                        <span class="text-[10px] text-slate-400 truncate">· ${esc(it.comp_nombre)}</span>
+                      </div>
+                      <div class="flex items-center gap-1.5 min-w-0">
+                        ${
+                          soloMiClub
+                            ? `${renderEscudoHTML(it.rival_club || { nombre: it.rival_nombre }, 'w-4 h-4 shrink-0')}
+                               <span class="font-semibold text-white truncate">${esc(it.rival_nombre)}</span>
+                               <span class="text-[10px] text-slate-400 shrink-0">· ${esc(it.condicion)}</span>`
+                            : `${renderEscudoHTML(it.local_club || { nombre: it.local_nombre }, 'w-4 h-4 shrink-0')}
+                               <span class="font-semibold text-white truncate">${esc(it.local_nombre)}</span>
+                               <span class="text-slate-500 text-[10px]">vs</span>
+                               ${renderEscudoHTML(it.vis_club || { nombre: it.visitante_nombre }, 'w-4 h-4 shrink-0')}
+                               <span class="font-semibold text-white truncate">${esc(it.visitante_nombre)}</span>
+                               <span class="text-[10px] text-slate-400 shrink-0">· ${esc(it.condicion)}</span>`
+                        }
+                      </div>
+                    </div>
+                    <div class="shrink-0">${estadoHtml}</div>
+                  </div>`;
+                })
+                .join('')}
+            </div>`
+      }
+    </div>`;
 }
 
 async function aplicarRecuperacionDiaEntreno(clubIdsExcluidos = new Set()) {
@@ -12634,6 +12947,36 @@ async function verificarInicioAutomaticoFecha() {
   }
 }
 
+function usuarioTieneControlAbierto() {
+  const act = document.activeElement;
+  if (act && ['SELECT', 'INPUT', 'TEXTAREA'].includes(act.tagName)) return true;
+  const modalRoot = document.getElementById('modal-root');
+  if (modalRoot && !modalRoot.classList.contains('hidden')) return true;
+  if (document.querySelector('main details[open]')) return true;
+  return false;
+}
+
+function programarFlushRenderRealtime() {
+  if (state.focusoutFlushBound) return;
+  state.focusoutFlushBound = true;
+  const handler = () => {
+    setTimeout(() => {
+      if (!state.pendienteRenderRealtime) {
+        state.focusoutFlushBound = false;
+        document.removeEventListener('focusout', handler);
+        return;
+      }
+      if (!usuarioTieneControlAbierto()) {
+        state.pendienteRenderRealtime = false;
+        state.focusoutFlushBound = false;
+        document.removeEventListener('focusout', handler);
+        renderizarTodo();
+      }
+    }, 150);
+  };
+  document.addEventListener('focusout', handler);
+}
+
 function iniciarRelojSala() {
   if (state.relojSalaTimerId) {
     clearInterval(state.relojSalaTimerId);
@@ -12656,7 +12999,7 @@ function iniciarRelojSala() {
     const lblVivo = document.getElementById('lbl-en-vivo-min');
     if (lblVivo && isTransmisionEnVivoActiva(state.sala)) {
       lblVivo.textContent = `${obtenerMinutoEnVivo(state.sala)}' / 90'`;
-    } else if (lblVivo && !isTransmisionEnVivoActiva(state.sala)) {
+    } else if (lblVivo && !isTransmisionEnVivoActiva(state.sala) && !usuarioTieneControlAbierto()) {
       renderResumen();
     }
     const tsTick = cal.proximo_tick_en ? Date.parse(cal.proximo_tick_en) : NaN;
@@ -16703,9 +17046,12 @@ async function iniciarLigaDesdeLobby() {
   }
 }
 
-async function abrirSala(salaId) {
+async function abrirSala(salaId, { desdeRealtime = false } = {}) {
   if (!puedeEntrarAlJuego()) {
     renderizarTodo();
+    return;
+  }
+  if (desdeRealtime && Date.now() - Number(state.calActividadSelfWriteTs || 0) < 2500) {
     return;
   }
   quitarSalaOcultaLocal(salaId);
@@ -16802,9 +17148,16 @@ async function abrirSala(salaId) {
 
   suscribirRealtimeSala(salaId);
   iniciarRelojSala();
-  renderizarTodo();
+  if (desdeRealtime && usuarioTieneControlAbierto()) {
+    state.pendienteRenderRealtime = true;
+    actualizarStripEstadoUsuariosDOM();
+    programarFlushRenderRealtime();
+  } else {
+    state.pendienteRenderRealtime = false;
+    renderizarTodo();
+  }
   if (state.chatAbierto) renderChatModalSiAbierto();
-  if (state.alertaCarpetaMostradaSalaId !== salaId) {
+  if (!desdeRealtime && state.alertaCarpetaMostradaSalaId !== salaId) {
     state.alertaCarpetaMostradaSalaId = salaId;
     const alertasCarpeta = evaluarAlertasCarpetaDeseados();
     if (alertasCarpeta.length > 0) {
@@ -16815,8 +17168,8 @@ async function abrirSala(salaId) {
   if (isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90) {
     activarVistaYModalTransmisionEnVivo();
   }
-  // Registrar ingreso humano para el freno automático por inactividad (48–72 h reales)
-  if (state.sala.fase_estado !== 'LOBBY') {
+  // Registrar ingreso humano para el freno automático por inactividad y plus diario (solo al entrar, NUNCA en eventos Realtime)
+  if (!desdeRealtime && state.sala.fase_estado !== 'LOBBY') {
     try {
       await registrarActividadHumanaCalendario(salaId);
     } catch {
@@ -16929,9 +17282,9 @@ function suscribirRealtimeSala(salaId) {
     if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
     realtimeDebounceTimer = setTimeout(() => {
       if (state.sala?.id === salaId && !state.autoSimEnCurso) {
-        abrirSala(salaId);
+        abrirSala(salaId, { desdeRealtime: true });
       }
-    }, 180);
+    }, 350);
   };
   const presenceKey = String(state.miClubId || MANAGER_TOKEN || uuid());
   const ch = sbClient.channel(`sala_${salaId}`, {
@@ -31169,6 +31522,7 @@ function renderResumen() {
         <section class="lg:col-span-7 space-y-3">
           ${bloqueClubCompacto}
           ${bloqueJornadaCompacto}
+          ${renderMiCalendarioUnificadoHTML({ soloMiClub: true, compacto: true, limite: 5, mostrarControles: false })}
         </section>
         <section class="lg:col-span-5 space-y-3">
           <details open class="rounded-2xl bg-surface border border-white/10 p-4">
@@ -31421,6 +31775,15 @@ function renderResumen() {
     btnIrHallRes.onclick = () => {
       state.tab = 'competiciones';
       state.compSubTab = 'salon_fama';
+      renderizarTodo();
+    };
+  }
+  const btnVerMiCal = document.getElementById('btn-ver-mi-cal-completo');
+  if (btnVerMiCal) {
+    btnVerMiCal.onclick = () => {
+      state.tab = 'competiciones';
+      state.compSubTab = 'fixture';
+      state.miCalFiltroAlcance = 'MIO';
       renderizarTodo();
     };
   }
@@ -33671,7 +34034,16 @@ function renderCompeticiones() {
     const jornadasEnVista = [...new Set(filtrados.map((m) => m.jornada))].sort((a, b) => a - b);
     const jugadosVisiblesComp = partidosComp.filter((m) => m.jugado && !(enVivoSinFin && liveIdsComp.has(m.id))).length;
 
+    const soloMiCalUnif = state.miCalFiltroAlcance !== 'SALA';
+    const miCalHtmlTop = renderMiCalendarioUnificadoHTML({
+      soloMiClub: soloMiCalUnif,
+      compacto: false,
+      limite: 36,
+      mostrarControles: true,
+    });
     cuerpoSubTab = `
+      <div class="space-y-4">
+      ${miCalHtmlTop}
       <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -33757,6 +34129,7 @@ function renderCompeticiones() {
                   .join('')}
               </div>`
         }
+      </div>
       </div>
     `;
   } else if (subTab === 'pretemporada') {
@@ -34867,6 +35240,12 @@ function renderCompeticiones() {
       renderCompeticiones();
     };
   }
+  document.querySelectorAll('.btn-mi-cal-alcance').forEach((b) => {
+    b.onclick = () => {
+      state.miCalFiltroAlcance = b.dataset.miCalAlcance === 'SALA' ? 'SALA' : 'MIO';
+      renderCompeticiones();
+    };
+  });
 }
 
 // ============================================================================
