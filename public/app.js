@@ -1274,6 +1274,678 @@ async function alternarSeguroMedicoClub() {
   return true;
 }
 
+// ============================================================================
+// NEGOCIACIÓN CONTRACTUAL: ROL PROMETIDO, INCENTIVOS, PROYECTO Y CHAT VARIADO
+// ============================================================================
+const ROLES_PROMETIDOS_CONTRATO = [
+  { clave: 'TITULAR_INDISCUTIBLE', label: 'Titular indiscutible', orden: 4 },
+  { clave: 'ROTACION', label: 'Rotación', orden: 3 },
+  { clave: 'RECAMBIO', label: 'Recambio', orden: 2 },
+  { clave: 'RESERVA', label: 'Reserva', orden: 1 },
+];
+
+const ROL_PROMETIDO_LABEL_MAP = {
+  TITULAR_INDISCUTIBLE: 'Titular indiscutible',
+  ROTACION: 'Rotación',
+  RECAMBIO: 'Recambio',
+  RESERVA: 'Reserva',
+};
+
+const CLAUSULAS_DESCENSO_MAP = {
+  NINGUNA: 'Sin cláusula',
+  REBAJA_SALARIAL: 'Rebaja salarial automática',
+  SALIDA_LIBRE: 'Salida libre si desciende',
+};
+
+const RESPUESTAS_NEGOCIACION_CHAT = {
+  ROL_RECHAZA: [
+    '«Con mi nivel actual no puedo aceptar un lugar en {rol_ofrecido}; en mi puesto estoy para {rol_ideal}».',
+    '«Mi representante fue claro: vengo a competir por {rol_ideal}, no a quedar relegado a {rol_ofrecido}».',
+    '«Agradezco el interés de {club}, pero aceptar {rol_ofrecido} sería un retroceso para mi carrera».',
+    '«Mirando el plantel en mi posición ({media_tit} el titular), {rol_ofrecido} me queda demasiado chico».',
+  ],
+  ROL_CONTRAOFERTA: [
+    '«Puedo sentarme a negociar, aunque preferiría un compromiso de {rol_ideal} en lugar de {rol_ofrecido}».',
+    '«No me cierro a firmar con {club}, pero necesito que suban el rol prometido al menos a {rol_ideal}».',
+    '«Si ajustan el rol a {rol_ideal} para pelear el puesto de verdad, cerramos los números rápido».',
+    '«El proyecto me interesa; solo pido no arrancar tan atrás: {rol_ideal} me deja más tranquilo».',
+  ],
+  ROL_ACEPTA: [
+    '«El rol de {rol_ofrecido} se ajusta perfecto a lo que busco hoy en {club}».',
+    '«Me gusta cómo me piensan usar: {rol_ofrecido} es un lugar justo para mi momento».',
+    '«Con la competencia interna del puesto, ser {rol_ofrecido} me motiva mucho para sumar».',
+    '«Estamos totalmente de acuerdo con el rol de {rol_ofrecido}; es un plan lógico».',
+  ],
+  INCENTIVO_FALTANTE: [
+    '«Falta incluir {faltante}: por mi perfil y objetivos, ese punto es condición indispensable para firmar».',
+    '«No podemos avanzar sin {faltante}. Mi agente lo marcó como requisito excluyente».',
+    '«Todo muy bien con la charla, pero si no agregan {faltante} nos vemos obligados a frenar el acuerdo».',
+    '«Para asumir este desafío exijo sí o sí {faltante} dentro del contrato privado».',
+  ],
+  INCENTIVO_OK: [
+    '«Los incentivos privados que sumaron cubren exactamente lo que pretendía mi entorno».',
+    '«Valoro que {club} haya incluido las cláusulas por objetivos; así da gusto negociar».',
+    '«Con esos premios pactados me siento respaldado para rendir al máximo».',
+    '«La estructura de bonos y cláusulas cumple con lo que necesitaba firmar».',
+  ],
+  PROYECTO_ASCENSO_SEDUCE: [
+    '«Aunque {club} juegue en el ascenso, ver que pelean arriba ({detalle_proyecto}) me convence muchísimo más que pelear abajo».',
+    '«Me entusiasma el momento de {club}: {detalle_proyecto}. Quiero ser parte de ese salto de categoría».',
+    '«Hoy prefiero un vestuario con hambre de subir ({detalle_proyecto}) antes que sufrir toda la campaña por no bajar».',
+    '«La tabla y la racha hablan solas: {detalle_proyecto}. Compro el proyecto de ascenso».',
+  ],
+  PROYECTO_TITULO_SEDUCE: [
+    '«Pelear arriba en {club} ({detalle_proyecto}) pesa muchísimo en mi decisión final».',
+    '«Vengo siguiendo la campaña y {detalle_proyecto}; quiero disputar cosas importantes acá».',
+    '«El presente deportivo seduce: {detalle_proyecto}. Es la vidriera que estoy buscando».',
+    '«Saber que el club compite en la zona alta ({detalle_proyecto}) inclina la balanza a favor».',
+  ],
+  PROYECTO_BAJO_RECHAZA: [
+    '«La verdad, ver a {club} comprometido abajo ({detalle_proyecto}) me frena bastante para dar el paso».',
+    '«Mi prioridad deportiva es no quedar atrapado peleando la permanencia ({detalle_proyecto})».',
+    '«Respeto a la institución, pero hoy necesito un proyecto más firme que {detalle_proyecto}».',
+    '«La racha y la tabla no ayudan ({detalle_proyecto}); salvo un esfuerzo enorme, prefiero esperar otra propuesta».',
+  ],
+  AFECTO_CLUB_POSITIVO: [
+    '«Con {club} tengo un cariño especial ({afecto}) y eso siempre juega a favor a la hora de poner la firma».',
+    '«Me tira el sentimiento por esta camiseta ({afecto}); estoy más que predispuesto a llegar a un acuerdo».',
+    '«No todo es plata: mi vínculo con {club} ({afecto}) hace que escuche esta oferta con otros ojos».',
+    '«La historia que tengo acá ({afecto}) pesa mucho; quiero seguir sumando capítulos juntos».',
+  ],
+  AFECTO_CLUB_NEGATIVO: [
+    '«Todavía pesan cosas del pasado con {club} ({afecto}), así que voy a ser mucho más exigente».',
+    '«Mi relación con el club viene fría ({afecto}) y eso complica bastante mi predisposición».',
+    '«Con los antecedentes que hubo ({afecto}), cuesta dar el sí sin garantías muy claras».',
+    '«No guardo el mejor recuerdo ({afecto}), por eso necesito señales deportivas y contractuales concretas».',
+  ],
+  AVAL_EX_COMPANERO: [
+    '«Hablé con {companero} y me dio las mejores referencias del grupo; eso suma un montón».',
+    '«Saber que está {companero} en el plantel me facilita muchísimo la adaptación y me acerca a firmar».',
+    '«El aval de {companero} fue clave en la charla con mi representante: quiero volver a compartir cancha».',
+    '«Que {companero} me recomiende el vestuario de {club} me genera mucha confianza para aceptar».',
+  ],
+};
+
+function elegirRespuestaNegociacionVariada(categoria, seedTexto = '', vars = {}) {
+  const lista = RESPUESTAS_NEGOCIACION_CHAT[categoria];
+  if (!Array.isArray(lista) || lista.length === 0) return '';
+  let h = 0;
+  const s = String(seedTexto || categoria);
+  for (let i = 0; i < s.length; i++) {
+    h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  }
+  const tpl = lista[Math.abs(h) % lista.length];
+  return tpl.replace(/\{([a-z0-9_]+)\}/gi, (_, k) => (vars[k] !== undefined ? String(vars[k]) : ''));
+}
+
+function obtenerLabelRolPrometido(clave) {
+  return ROL_PROMETIDO_LABEL_MAP[String(clave || '').toUpperCase()] || 'Rotación';
+}
+
+function renderOptionsRolPrometido(seleccionado = 'ROTACION') {
+  const sel = String(seleccionado || 'ROTACION').toUpperCase();
+  return ROLES_PROMETIDOS_CONTRATO.map(
+    (r) => `<option value="${r.clave}" ${r.clave === sel ? 'selected' : ''}>${esc(r.label)}</option>`
+  ).join('');
+}
+
+function calcularMediaPromedioCategoriaClub(club, sala = state.sala, clubes = state.clubes, jugadores = state.jugadores) {
+  const esPrimera = esClubPrimeraDivision(club, state.competiciones);
+  const ligaId = club?.liga_id || null;
+  const pares = (clubes || []).filter((c) => c && (ligaId ? c.liga_id === ligaId : esClubPrimeraDivision(c, state.competiciones) === esPrimera));
+  const idsSet = new Set(pares.map((c) => c.id));
+  const js = (jugadores || []).filter((j) => j && !j.retirado && idsSet.has(j.club_id));
+  if (js.length >= 15) {
+    return Math.round((js.reduce((s, x) => s + Number(x.media || 64), 0) / js.length) * 10) / 10;
+  }
+  return esPrimera ? 68 : 63;
+}
+
+function clubDisputaCopasInternacionales(club, sala = state.sala, competiciones = state.competiciones) {
+  if (!club?.id) return false;
+  const cid = String(club.id);
+  const codigosInt = new Set(['COPA_LIBERTADORES', 'COPA_SUDAMERICANA', 'MUNDIAL_DE_CLUBES']);
+  for (const comp of competiciones || []) {
+    const cod = obtenerCodigoCompeticion(comp);
+    if (!codigosInt.has(cod)) continue;
+    const part = Array.isArray(comp.participantes) ? comp.participantes : [];
+    if (part.some((p) => String(p?.club_id ?? p?.id ?? p) === cid)) return true;
+  }
+  const cfg = sala?.config_competiciones || {};
+  for (const cod of codigosInt) {
+    const bloq = cfg[cod] || cfg.copas_internacionales?.[cod] || cfg.competiciones_internacionales?.[cod] || null;
+    if (bloq) {
+      const lista = [
+        ...(Array.isArray(bloq.participantes) ? bloq.participantes : []),
+        ...(Array.isArray(bloq.clasificados) ? bloq.clasificados : []),
+        ...(Array.isArray(bloq.club_ids) ? bloq.club_ids : []),
+      ];
+      if (lista.some((x) => String(x?.club_id ?? x?.id ?? x) === cid)) return true;
+    }
+  }
+  const partidos = Array.isArray(state.partidos) ? state.partidos : [];
+  const tempAct = Number(sala?.temporada_actual || 1);
+  const compIntIds = new Set(
+    (competiciones || []).filter((c) => codigosInt.has(obtenerCodigoCompeticion(c))).map((c) => c.id)
+  );
+  if (compIntIds.size > 0) {
+    return partidos.some(
+      (p) =>
+        compIntIds.has(p.competicion_id) &&
+        Number(p.temporada || tempAct) === tempAct &&
+        (String(p.local_id) === cid || String(p.visitante_id) === cid)
+    );
+  }
+  return false;
+}
+
+function evaluarProyectoDeportivoClub(club, sala = state.sala, competiciones = state.competiciones, partidos = state.partidos) {
+  if (!club) {
+    return {
+      enPrimera: false,
+      posicion: 10,
+      totalEquipos: 20,
+      pj: 0,
+      pts: 0,
+      ptsLider: 0,
+      distLider: 0,
+      distAscenso: 0,
+      distDescenso: 9,
+      rachaPuntos: 7,
+      rachaTexto: '-',
+      peleandoArriba: false,
+      peleandoAscenso: false,
+      peleandoTitulo: false,
+      peleandoDescenso: false,
+      disputaCopaInternacional: false,
+      mediaCategoria: 66,
+      puntajeProyecto: 0,
+      detalleProyecto: 'Sin datos de tabla aún',
+    };
+  }
+  const enPrimera = esClubPrimeraDivision(club, competiciones);
+  const ligaComp = (competiciones || []).find((c) => c.id === club.liga_id) ||
+    (competiciones || []).find((c) => (enPrimera ? esCodigoPrimeraDivision(obtenerCodigoCompeticion(c)) : obtenerCodigoCompeticion(c) === 'PRIMERA_NACIONAL')) ||
+    null;
+
+  let tabla = [];
+  if (ligaComp && typeof calcularTablaDesdePartidos === 'function') {
+    try {
+      tabla = calcularTablaDesdePartidos(ligaComp.id) || [];
+    } catch {
+      tabla = [];
+    }
+  }
+  const totalEquipos = Math.max(tabla.length || (enPrimera ? 20 : 18), 2);
+  const idx = tabla.findIndex((r) => String(r?.club_id ?? r?.id) === String(club.id));
+  const fila = idx >= 0 ? tabla[idx] : null;
+  const posicion = idx >= 0 ? idx + 1 : Math.ceil(totalEquipos / 2);
+  const pj = Number(fila?.pj || 0);
+  const pts = Number(fila?.pts ?? fila?.puntos ?? 0);
+  const ptsLider = tabla.length > 0 ? Number(tabla[0]?.pts ?? tabla[0]?.puntos ?? pts) : pts;
+  const distLider = Math.max(0, ptsLider - pts);
+
+  // Zona de ascenso en Segunda (puestos 1-4 / 2° y corte reducido) y zona baja
+  const corteAscIdx = Math.min(Math.max(1, tabla.length - 1), enPrimera ? 3 : 3);
+  const ptsCorteAsc = tabla[corteAscIdx] ? Number(tabla[corteAscIdx]?.pts ?? tabla[corteAscIdx]?.puntos ?? pts) : pts;
+  const distAscenso = enPrimera ? 0 : Math.max(0, ptsCorteAsc - pts);
+  const corteDescIdx = Math.max(0, (tabla.length || totalEquipos) - (enPrimera ? 3 : 2));
+  const ptsCorteDesc = tabla[corteDescIdx] ? Number(tabla[corteDescIdx]?.pts ?? tabla[corteDescIdx]?.puntos ?? 0) : 0;
+  const distDescenso = tabla.length > 0 ? pts - ptsCorteDesc : 6;
+
+  // Racha reciente (últimos 5 partidos finalizados de liga)
+  const cid = String(club.id);
+  const rec = (partidos || [])
+    .filter(
+      (p) =>
+        p &&
+        p.jugado &&
+        (String(p.local_id) === cid || String(p.visitante_id) === cid) &&
+        (!ligaComp || p.competicion_id === ligaComp.id)
+    )
+    .sort((a, b) => Number(b.jornada || 0) - Number(a.jornada || 0))
+    .slice(0, 5);
+  let rachaPuntos = 0;
+  const tokens = [];
+  for (const m of rec) {
+    const esLoc = String(m.local_id) === cid;
+    const gf = Number(esLoc ? m.goles_local : m.goles_visitante);
+    const gc = Number(esLoc ? m.goles_visitante : m.goles_local);
+    if (gf > gc) {
+      rachaPuntos += 3;
+      tokens.push('G');
+    } else if (gf === gc) {
+      rachaPuntos += 1;
+      tokens.push('E');
+    } else {
+      tokens.push('P');
+    }
+  }
+  const rachaTexto = tokens.length > 0 ? tokens.join('-') : 'Sin PJ';
+
+  const disputaCopaInternacional = clubDisputaCopasInternacionales(club, sala, competiciones);
+  const mediaCategoria = calcularMediaPromedioCategoriaClub(club, sala);
+
+  const peleandoTitulo = pj >= 3 && posicion <= 4 && distLider <= 6;
+  const peleandoAscenso = !enPrimera && (pj >= 3 ? (posicion <= 5 || distAscenso <= 5) : Number(club.reputacion || 65) >= 62);
+  const peleandoArriba = peleandoTitulo || peleandoAscenso || (!enPrimera && posicion <= 4);
+  const peleandoDescenso = pj >= 3 && (posicion >= totalEquipos - 3 || distDescenso <= 2);
+
+  let puntajeProyecto = 0;
+  if (peleandoTitulo && enPrimera) puntajeProyecto += 18;
+  else if (peleandoAscenso) puntajeProyecto += 16;
+  else if (peleandoArriba) puntajeProyecto += 10;
+
+  if (pj >= 3) {
+    if (posicion <= 3) puntajeProyecto += 6;
+    else if (posicion <= 6) puntajeProyecto += 3;
+    else if (peleandoDescenso) puntajeProyecto -= 16;
+    else if (posicion >= totalEquipos - 5) puntajeProyecto -= 8;
+  }
+  if (rec.length >= 3) {
+    const promRacha = rachaPuntos / rec.length;
+    if (promRacha >= 2.1) puntajeProyecto += 7;
+    else if (promRacha >= 1.5) puntajeProyecto += 3;
+    else if (promRacha <= 0.7) puntajeProyecto -= 7;
+  }
+  if (disputaCopaInternacional) puntajeProyecto += 8;
+  // Un equipo de Primera peleando abajo NO suma bonus por división frente a uno de Segunda peleando el ascenso
+  if (enPrimera && !peleandoDescenso) puntajeProyecto += 4;
+  puntajeProyecto = clampNum(Math.round(puntajeProyecto), -25, 30);
+
+  let detalleProyecto = `${posicion}°/${totalEquipos}`;
+  if (pj > 0) {
+    if (!enPrimera) {
+      detalleProyecto += distAscenso === 0 ? ' · en zona de ascenso' : ` · a ${distAscenso} pts del ascenso`;
+    } else if (peleandoTitulo) {
+      detalleProyecto += distLider === 0 ? ' · puntero' : ` · a ${distLider} pts de la punta`;
+    } else if (peleandoDescenso) {
+      detalleProyecto += distDescenso <= 0 ? ' · en zona de descenso' : ` · a ${distDescenso} pts del descenso`;
+    } else {
+      detalleProyecto += ` · a ${distLider} pts del líder`;
+    }
+    if (tokens.length > 0) detalleProyecto += ` · racha ${rachaTexto}`;
+  } else {
+    detalleProyecto = enPrimera ? 'Primera División · arranque de torneo' : 'Primera Nacional · objetivo ascenso';
+  }
+  if (disputaCopaInternacional) detalleProyecto += ' · copa internacional';
+
+  return {
+    enPrimera,
+    posicion,
+    totalEquipos,
+    pj,
+    pts,
+    ptsLider,
+    distLider,
+    distAscenso,
+    distDescenso,
+    rachaPuntos,
+    rachaTexto,
+    peleandoArriba,
+    peleandoAscenso,
+    peleandoTitulo,
+    peleandoDescenso,
+    disputaCopaInternacional,
+    mediaCategoria,
+    puntajeProyecto,
+    detalleProyecto,
+  };
+}
+
+function evaluarRolPrometidoEnClub(jug, miClub, rolPrometido = 'ROTACION', todosJugadores = state.jugadores) {
+  const rol = String(rolPrometido || 'ROTACION').toUpperCase();
+  const pos = jug?.posicion || 'MED';
+  const miPlantelPos = (todosJugadores || [])
+    .filter((x) => x && !x.retirado && x.club_id === miClub?.id && x.posicion === pos && x.id !== jug?.id)
+    .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
+
+  const mediaTit = miPlantelPos[0] ? Number(miPlantelPos[0].media || 64) : Math.max(58, Number(jug?.media || 64) - 2);
+  const mediaSup = miPlantelPos[1] ? Number(miPlantelPos[1].media || 60) : Math.max(54, mediaTit - 4);
+  const med = Number(jug?.media || 64);
+  const edad = Number(jug?.edad || 24);
+  const afectos = obtenerAfectoClubesJugador(jug);
+  const afClub = Number(afectos[miClub?.id] ?? 0);
+
+  let rolIdeal = 'RECAMBIO';
+  if (med >= mediaTit - 1) rolIdeal = 'TITULAR_INDISCUTIBLE';
+  else if (med >= mediaTit - 5 || (med >= mediaSup && edad <= 29)) rolIdeal = 'ROTACION';
+  else if (edad <= 22 || med >= mediaTit - 10) rolIdeal = 'RECAMBIO';
+  else rolIdeal = 'RESERVA';
+
+  const ordenMap = { TITULAR_INDISCUTIBLE: 4, ROTACION: 3, RECAMBIO: 2, RESERVA: 1 };
+  const ordOf = ordenMap[rol] || 3;
+  const ordId = ordenMap[rolIdeal] || 3;
+  const diff = ordOf - ordId;
+
+  let veredicto = 'ACEPTA';
+  let scoreDelta = 0;
+  let motivoCodigo = 'ROL_ACEPTA';
+
+  if (rolIdeal === 'TITULAR_INDISCUTIBLE' && rol === 'RESERVA') {
+    veredicto = 'RECHAZA';
+    scoreDelta = -45;
+    motivoCodigo = 'ROL_RECHAZA';
+  } else if (diff <= -2) {
+    if (edad >= 33 && afClub >= 30 && rol !== 'RESERVA') {
+      veredicto = 'CONTRAOFERTA';
+      scoreDelta = -12;
+      motivoCodigo = 'ROL_CONTRAOFERTA';
+    } else {
+      veredicto = 'RECHAZA';
+      scoreDelta = -32;
+      motivoCodigo = 'ROL_RECHAZA';
+    }
+  } else if (diff === -1) {
+    veredicto = 'CONTRAOFERTA';
+    scoreDelta = -14;
+    motivoCodigo = 'ROL_CONTRAOFERTA';
+  } else if (edad <= 22 && (rol === 'ROTACION' || rol === 'RECAMBIO')) {
+    veredicto = 'ACEPTA';
+    scoreDelta = 10;
+    motivoCodigo = 'ROL_ACEPTA';
+  } else if (diff === 0) {
+    veredicto = 'ACEPTA';
+    scoreDelta = 8;
+    motivoCodigo = 'ROL_ACEPTA';
+  } else {
+    veredicto = 'ACEPTA';
+    scoreDelta = 12;
+    motivoCodigo = 'ROL_ACEPTA';
+  }
+
+  return {
+    ok: veredicto !== 'RECHAZA',
+    veredicto,
+    rolOfrecido: rol,
+    rolOfrecidoLabel: obtenerLabelRolPrometido(rol),
+    rolIdeal,
+    rolIdealLabel: obtenerLabelRolPrometido(rolIdeal),
+    mediaTitularPuesto: mediaTit,
+    mediaSuplentePuesto: mediaSup,
+    scoreDelta,
+    motivoCodigo,
+  };
+}
+
+function obtenerExigenciasIncentivosContrato(jug, miClub, { clubOrigen = null, catClub = null, proyecto = null } = {}) {
+  const proj = proyecto || evaluarProyectoDeportivoClub(miClub);
+  const pos = String(jug?.posicion || 'MED').toUpperCase();
+  const pers = String(jug?.personalidad || 'PROFESIONAL').toUpperCase();
+  const med = Number(jug?.media || 64);
+
+  const plantelClub = (state.jugadores || []).filter((x) => x && !x.retirado && x.club_id === miClub?.id);
+  const mediaPromPlantel = plantelClub.length > 0
+    ? plantelClub.reduce((s, x) => s + Number(x.media || 64), 0) / plantelClub.length
+    : proj.mediaCategoria;
+
+  const esAtacanteOArquero = pos === 'DEL' || pos === 'POR' || (pos === 'MED' && Number(jug?.potencial || med) >= mediaPromPlantel + 2);
+  const esAmbiciosoOComp = pers === 'AMBICIOSO' || pers === 'COMPETITIVO';
+  const esGanador = pers === 'LIDER_NATO' || pers === 'AMBICIOSO' || pers === 'COMPETITIVO' || med >= 74;
+  const mediaDestacada = med >= mediaPromPlantel + 2 || med >= 74;
+
+  const exigeBonoGolValla = esAtacanteOArquero && esAmbiciosoOComp && mediaDestacada;
+  const etiquetaBonoGolValla = pos === 'POR' ? 'Bono por valla invicta' : 'Bono por gol';
+  const sugeridoBonoGolValla = Math.max(5000, Math.round((Number(jug?.valor || 500000) * (pos === 'POR' ? 0.008 : 0.012)) / 2500) * 2500);
+
+  const exigePremioTituloAscenso = esGanador || proj.peleandoArriba;
+  const etiquetaPremioTituloAscenso = proj.enPrimera ? 'Premio por título nacional' : 'Premio por ascenso';
+  const sugeridoPremioTituloAscenso = Math.max(25000, Math.round((Number(jug?.salario || 30000) * 4) / 5000) * 5000);
+
+  // Premio internacional únicamente si el club disputa copas internacionales
+  const exigePremioInternacional = Boolean(proj.disputaCopaInternacional);
+  const sugeridoPremioInternacional = Math.max(40000, Math.round((Number(jug?.salario || 30000) * 6) / 5000) * 5000);
+
+  const origenEsSuperior = Boolean(
+    (catClub && !proj.enPrimera) ||
+    (clubOrigen && esClubPrimeraDivision(clubOrigen, state.competiciones) && !proj.enPrimera)
+  );
+  const exigeClausulaDescenso = med >= proj.mediaCategoria + 4 || origenEsSuperior;
+
+  return {
+    exigeBonoGolValla,
+    etiquetaBonoGolValla,
+    sugeridoBonoGolValla,
+    exigePremioTituloAscenso,
+    etiquetaPremioTituloAscenso,
+    sugeridoPremioTituloAscenso,
+    exigePremioInternacional,
+    sugeridoPremioInternacional,
+    exigeClausulaDescenso,
+    mediaCategoria: proj.mediaCategoria,
+    origenEsSuperior,
+  };
+}
+
+function evaluarIncentivosObligatoriosContrato(jug, miClub, incentivos = {}, ctx = {}) {
+  const ex = obtenerExigenciasIncentivosContrato(jug, miClub, ctx);
+  const bonoGol = Math.max(0, Number(incentivos?.bono_gol_valla || 0));
+  const premioTit = Math.max(0, Number(incentivos?.premio_titulo_ascenso || 0));
+  const premioInt = Math.max(0, Number(incentivos?.premio_internacional || 0));
+  const clausDesc = String(incentivos?.clausula_descenso || 'NINGUNA').toUpperCase();
+
+  const faltantes = [];
+  if (ex.exigeBonoGolValla && bonoGol <= 0) faltantes.push(ex.etiquetaBonoGolValla);
+  if (ex.exigePremioTituloAscenso && premioTit <= 0) faltantes.push(ex.etiquetaPremioTituloAscenso);
+  if (ex.exigePremioInternacional && premioInt <= 0) faltantes.push('Premio internacional');
+  if (ex.exigeClausulaDescenso && clausDesc === 'NINGUNA') faltantes.push('Cláusula por descenso');
+
+  let scoreDelta = 0;
+  if (faltantes.length > 0) scoreDelta -= 18 * faltantes.length;
+  else {
+    if (bonoGol > 0) scoreDelta += 5;
+    if (premioTit > 0) scoreDelta += 6;
+    if (premioInt > 0 && ex.exigePremioInternacional) scoreDelta += 6;
+    if (clausDesc !== 'NINGUNA') scoreDelta += 5;
+  }
+
+  return {
+    ok: faltantes.length === 0,
+    exigencias: ex,
+    faltantes,
+    scoreDelta,
+    incentivosNorm: {
+      bono_gol_valla: bonoGol,
+      bono_gol_etiqueta: ex.etiquetaBonoGolValla,
+      premio_titulo_ascenso: premioTit,
+      premio_titulo_etiqueta: ex.etiquetaPremioTituloAscenso,
+      premio_internacional: ex.exigePremioInternacional ? premioInt : 0,
+      clausula_descenso: ['REBAJA_SALARIAL', 'SALIDA_LIBRE'].includes(clausDesc) ? clausDesc : 'NINGUNA',
+    },
+  };
+}
+
+function evaluarPropuestaContractualCompleta(jug, miClub, {
+  rolPrometido = 'ROTACION',
+  incentivos = {},
+  clubOrigen = null,
+  catClub = null,
+  esRenovacion = false,
+  seedExtra = '',
+} = {}) {
+  const proyecto = evaluarProyectoDeportivoClub(miClub);
+  const rolEval = evaluarRolPrometidoEnClub(jug, miClub, rolPrometido);
+  const incentivosEval = evaluarIncentivosObligatoriosContrato(jug, miClub, incentivos, { clubOrigen, catClub, proyecto });
+  const afectos = obtenerAfectoClubesJugador(jug);
+  const afectoClub = Number(afectos[miClub?.id] ?? 0);
+  const avalEx = esRenovacion ? null : detectarAvalExCompanero(jug, miClub);
+
+  const scoreAfecto = afectoClub >= 60 ? 18 : afectoClub >= 30 ? 10 : afectoClub <= -30 ? -18 : afectoClub <= -15 ? -10 : 0;
+  const scoreAval = avalEx ? Number(avalEx.bonoPredisposicion || 10) : 0;
+  const scoreTotal = Math.round(
+    rolEval.scoreDelta +
+    incentivosEval.scoreDelta +
+    proyecto.puntajeProyecto +
+    scoreAfecto +
+    scoreAval
+  );
+
+  let decision = 'ACEPTA';
+  if (rolEval.veredicto === 'RECHAZA' || incentivosEval.faltantes.length >= 2 || scoreTotal <= -24) {
+    decision = 'RECHAZA';
+  } else if (rolEval.veredicto === 'CONTRAOFERTA' || incentivosEval.faltantes.length === 1 || scoreTotal < -4) {
+    decision = 'CONTRAOFERTA';
+  }
+
+  const seedBase = `${miClub?.id || 'c'}|${jug?.id || jug?.nombre || 'j'}|${state.sala?.jornada_actual || 1}|${rolPrometido}|${incentivosEval.faltantes.join(',')}|${seedExtra}`;
+  const vars = {
+    club: miClub?.nombre || 'el club',
+    rol_ofrecido: rolEval.rolOfrecidoLabel,
+    rol_ideal: rolEval.rolIdealLabel,
+    media_tit: rolEval.mediaTitularPuesto,
+    faltante: incentivosEval.faltantes.join(' y '),
+    detalle_proyecto: proyecto.detalleProyecto,
+    afecto: `${afectoClub >= 0 ? '+' : ''}${afectoClub}`,
+    companero: avalEx?.nombre || 'un ex compañero',
+  };
+
+  const mensajesChat = [];
+  mensajesChat.push(elegirRespuestaNegociacionVariada(rolEval.motivoCodigo, `${seedBase}|rol`, vars));
+  if (incentivosEval.faltantes.length > 0) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('INCENTIVO_FALTANTE', `${seedBase}|inc`, vars));
+  } else if (
+    incentivosEval.incentivosNorm.bono_gol_valla > 0 ||
+    incentivosEval.incentivosNorm.premio_titulo_ascenso > 0 ||
+    incentivosEval.incentivosNorm.premio_internacional > 0 ||
+    incentivosEval.incentivosNorm.clausula_descenso !== 'NINGUNA'
+  ) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('INCENTIVO_OK', `${seedBase}|incok`, vars));
+  }
+  if (!proyecto.enPrimera && proyecto.peleandoAscenso) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('PROYECTO_ASCENSO_SEDUCE', `${seedBase}|proj`, vars));
+  } else if (proyecto.peleandoTitulo || proyecto.disputaCopaInternacional) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('PROYECTO_TITULO_SEDUCE', `${seedBase}|proj`, vars));
+  } else if (proyecto.peleandoDescenso) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('PROYECTO_BAJO_RECHAZA', `${seedBase}|proj`, vars));
+  }
+  if (afectoClub >= 25) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('AFECTO_CLUB_POSITIVO', `${seedBase}|af`, vars));
+  } else if (afectoClub <= -15) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('AFECTO_CLUB_NEGATIVO', `${seedBase}|af`, vars));
+  }
+  if (avalEx) {
+    mensajesChat.push(elegirRespuestaNegociacionVariada('AVAL_EX_COMPANERO', `${seedBase}|aval`, vars));
+  }
+
+  return {
+    decision,
+    score: scoreTotal,
+    mensajesChat: mensajesChat.filter(Boolean),
+    respuestaPrincipal: mensajesChat[0] || '',
+    rolEval,
+    incentivosEval,
+    proyecto,
+    avalEx,
+    afectoClub,
+    rolPrometido: rolEval.rolOfrecido,
+    incentivosOfrecidos: incentivosEval.incentivosNorm,
+  };
+}
+
+function renderPanelNegociacionContractual(prefix, jug, miClub, { clubOrigen = null, catClub = null, esRenovacion = false, rolInicial = null } = {}) {
+  const proj = evaluarProyectoDeportivoClub(miClub);
+  const ex = obtenerExigenciasIncentivosContrato(jug, miClub, { clubOrigen, catClub, proyecto: proj });
+  const rolPrevio = rolInicial || jug?.rol_prometido || jug?.atributos?.rol_prometido || null;
+  const rolEvalDef = evaluarRolPrometidoEnClub(jug, miClub, rolPrevio || 'ROTACION');
+  const rolSug = rolPrevio || rolEvalDef.rolIdeal;
+  const incPrev = (jug?.incentivos_contrato && typeof jug.incentivos_contrato === 'object')
+    ? jug.incentivos_contrato
+    : (jug?.atributos?.incentivos_contrato && typeof jug.atributos.incentivos_contrato === 'object' ? jug.atributos.incentivos_contrato : {});
+
+  return `
+    <div id="${prefix}-neg-contrato-panel" class="p-3 rounded-xl bg-canvas border border-white/10 space-y-2.5 text-xs">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <span class="font-semibold text-slate-200">Términos del Contrato y Proyecto</span>
+        <span class="text-[11px] ${proj.peleandoArriba ? 'text-emerald-300' : proj.peleandoDescenso ? 'text-rose-300' : 'text-slate-400'}">${esc(proj.detalleProyecto)}</span>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div>
+          <label for="sel-${prefix}-rol" class="block text-[11px] font-semibold text-slate-300 mb-1">Rol prometido en plantel</label>
+          <select id="sel-${prefix}-rol" class="w-full min-h-[38px] px-2.5 rounded-lg bg-panel border border-white/15 text-xs text-white">
+            ${renderOptionsRolPrometido(rolSug)}
+          </select>
+        </div>
+        <div>
+          <label for="sel-${prefix}-claus-desc" class="block text-[11px] font-semibold text-slate-300 mb-1">
+            Cláusula por descenso ${ex.exigeClausulaDescenso ? '<span class="text-rose-300 font-bold">(Exigida)</span>' : '<span class="text-slate-500">(Opcional)</span>'}
+          </label>
+          <select id="sel-${prefix}-claus-desc" class="w-full min-h-[38px] px-2.5 rounded-lg bg-panel border border-white/15 text-xs text-white">
+            <option value="NINGUNA" ${(incPrev.clausula_descenso || 'NINGUNA') === 'NINGUNA' ? 'selected' : ''}>Sin cláusula</option>
+            <option value="REBAJA_SALARIAL" ${incPrev.clausula_descenso === 'REBAJA_SALARIAL' ? 'selected' : ''}>Rebaja salarial automática</option>
+            <option value="SALIDA_LIBRE" ${incPrev.clausula_descenso === 'SALIDA_LIBRE' ? 'selected' : ''}>Salida libre si desciende</option>
+          </select>
+        </div>
+        <div>
+          <label for="inp-${prefix}-bono-gol" class="block text-[11px] font-semibold text-slate-300 mb-1">
+            ${esc(ex.etiquetaBonoGolValla)} ${ex.exigeBonoGolValla ? '<span class="text-rose-300 font-bold">(Exigido)</span>' : '<span class="text-slate-500">(Opcional)</span>'}
+          </label>
+          <input id="inp-${prefix}-bono-gol" type="number" min="0" step="2500" value="${Number(incPrev.bono_gol_valla || (ex.exigeBonoGolValla ? ex.sugeridoBonoGolValla : 0))}" class="w-full min-h-[38px] px-2.5 rounded-lg bg-panel border border-white/15 font-mono text-xs text-white" />
+        </div>
+        <div>
+          <label for="inp-${prefix}-premio-tit" class="block text-[11px] font-semibold text-slate-300 mb-1">
+            ${esc(ex.etiquetaPremioTituloAscenso)} ${ex.exigePremioTituloAscenso ? '<span class="text-rose-300 font-bold">(Exigido)</span>' : '<span class="text-slate-500">(Opcional)</span>'}
+          </label>
+          <input id="inp-${prefix}-premio-tit" type="number" min="0" step="5000" value="${Number(incPrev.premio_titulo_ascenso || (ex.exigePremioTituloAscenso ? ex.sugeridoPremioTituloAscenso : 0))}" class="w-full min-h-[38px] px-2.5 rounded-lg bg-panel border border-white/15 font-mono text-xs text-white" />
+        </div>
+        ${ex.exigePremioInternacional ? `
+          <div class="sm:col-span-2">
+            <label for="inp-${prefix}-premio-int" class="block text-[11px] font-semibold text-slate-300 mb-1">
+              Premio internacional <span class="text-rose-300 font-bold">(Exigido por jugar copa internacional)</span>
+            </label>
+            <input id="inp-${prefix}-premio-int" type="number" min="0" step="5000" value="${Number(incPrev.premio_internacional || ex.sugeridoPremioInternacional)}" class="w-full min-h-[38px] px-2.5 rounded-lg bg-panel border border-white/15 font-mono text-xs text-white" />
+          </div>
+        ` : ''}
+      </div>
+      <div id="${prefix}-neg-feedback" class="p-2.5 rounded-lg border border-white/10 bg-panel/70 text-[11px] space-y-1"></div>
+    </div>
+  `;
+}
+
+function leerPanelNegociacionContractual(prefix) {
+  return {
+    rolPrometido: document.getElementById(`sel-${prefix}-rol`)?.value || 'ROTACION',
+    incentivos: {
+      bono_gol_valla: Math.max(0, Math.round(Number(document.getElementById(`inp-${prefix}-bono-gol`)?.value || 0))),
+      premio_titulo_ascenso: Math.max(0, Math.round(Number(document.getElementById(`inp-${prefix}-premio-tit`)?.value || 0))),
+      premio_internacional: Math.max(0, Math.round(Number(document.getElementById(`inp-${prefix}-premio-int`)?.value || 0))),
+      clausula_descenso: document.getElementById(`sel-${prefix}-claus-desc`)?.value || 'NINGUNA',
+    },
+  };
+}
+
+function enlazarPanelNegociacionContractual(prefix, jug, miClub, opts = {}) {
+  const box = document.getElementById(`${prefix}-neg-feedback`);
+  const actualizar = () => {
+    if (!box) return null;
+    const datos = leerPanelNegociacionContractual(prefix);
+    const ev = evaluarPropuestaContractualCompleta(jug, miClub, {
+      ...opts,
+      rolPrometido: datos.rolPrometido,
+      incentivos: datos.incentivos,
+    });
+    const col = ev.decision === 'ACEPTA' ? 'text-emerald-300 border-emerald-500/35 bg-emerald-950/25'
+      : ev.decision === 'CONTRAOFERTA' ? 'text-amber-200 border-amber-500/35 bg-amber-950/25'
+      : 'text-rose-200 border-rose-500/35 bg-rose-950/25';
+    box.className = `p-2.5 rounded-lg border text-[11px] space-y-1 ${col}`;
+    const etq = ev.decision === 'ACEPTA' ? 'Acepta términos' : ev.decision === 'CONTRAOFERTA' ? 'Pide ajustes (contraoferta)' : 'Rechaza estos términos';
+    box.innerHTML = `
+      <div class="flex items-center justify-between gap-2">
+        <strong>${etq}</strong>
+        <span class="font-mono text-[10px] opacity-85">Rol ideal: ${esc(ev.rolEval.rolIdealLabel)} · Puntaje ${ev.score >= 0 ? '+' : ''}${ev.score}</span>
+      </div>
+      ${ev.mensajesChat.slice(0, 2).map((m) => `<p class="opacity-95 leading-snug">${esc(m)}</p>`).join('')}
+    `;
+    return ev;
+  };
+  for (const id of [`sel-${prefix}-rol`, `sel-${prefix}-claus-desc`, `inp-${prefix}-bono-gol`, `inp-${prefix}-premio-tit`, `inp-${prefix}-premio-int`]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.addEventListener('change', actualizar);
+    el.addEventListener('input', actualizar);
+  }
+  return actualizar();
+}
+
 function esCodigoPrimeraDivision(cod) {
   const c = String(cod || '').trim().toUpperCase();
   return c === 'LIGA_PROFESIONAL' || c === 'TORNEO_APERTURA' || c === 'TORNEO_CLAUSURA';
@@ -5948,6 +6620,11 @@ function normalizarAtributosJugador(j) {
     vinculos_jugadores: obtenerVinculosJugadores(j),
     riesgo_recaida_fechas: Math.max(0, Number(j.riesgo_recaida_fechas ?? j.atributos?.riesgo_recaida_fechas ?? 0)),
     retiro_pospuesto_hasta: j.retiro_pospuesto_hasta || j.atributos?.retiro_pospuesto_hasta || null,
+    rol_prometido: j.rol_prometido || j.atributos?.rol_prometido || null,
+    incentivos_contrato:
+      (j.incentivos_contrato && typeof j.incentivos_contrato === 'object' ? j.incentivos_contrato : null) ||
+      (j.atributos?.incentivos_contrato && typeof j.atributos.incentivos_contrato === 'object' ? j.atributos.incentivos_contrato : null),
+    incumplimientos_rol_seguidos: Math.max(0, Number(j.atributos?.incumplimientos_rol_seguidos ?? 0)),
     minutos_temporada: Math.max(0, Math.round(Number(j.minutos_temporada ?? 0))),
     pedir_continuidad: Boolean(j.pedir_continuidad),
     clausula_rescision: esLibreSinClub
@@ -7102,12 +7779,15 @@ function evaluarReputacionFichaje(miClub, jug, { clubOrigen = null, catClub = nu
   const avalEx = detectarAvalExCompanero(jug, miClub);
   const afectosJug = obtenerAfectoClubesJugador(jug);
   const afectoRegreso = Number(afectosJug[miClub.id] ?? 0);
-  const bonoRep = (avalEx ? 3 : 0) + (afectoRegreso >= 30 ? 4 : afectoRegreso >= 15 ? 2 : 0) - (afectoRegreso <= -25 ? 4 : 0);
+  const proyectoClub = evaluarProyectoDeportivoClub(miClub);
+  const seduceAscenso = !proyectoClub.enPrimera && proyectoClub.peleandoAscenso;
+  const bonoProyecto = seduceAscenso ? 7 : proyectoClub.peleandoTitulo ? 5 : proyectoClub.peleandoDescenso ? -6 : 0;
+  const bonoRep = (avalEx ? 3 : 0) + (afectoRegreso >= 30 ? 4 : afectoRegreso >= 15 ? 2 : 0) - (afectoRegreso <= -25 ? 4 : 0) + bonoProyecto;
   const repEfectiva = clampNum(repMiClub + bonoRep, 35, 99);
   const esLibre = !clubOrigen && !catClub;
 
   if (esLibre) {
-    if (enSegunda && jug.media >= 78 && afectoRegreso < 45) {
+    if (enSegunda && jug.media >= 78 && afectoRegreso < 45 && !seduceAscenso) {
       return {
         aceptado: false,
         repClub: repMiClub,
@@ -7135,7 +7815,7 @@ function evaluarReputacionFichaje(miClub, jug, { clubOrigen = null, catClub = nu
     : calcularReputacionClub(clubOrigen);
   const nombreOrigen = catClub?.nombre || clubOrigen?.nombre || 'su club';
 
-  if (enSegunda && (jug.media >= 76 || repOrigen >= 78) && afectoRegreso < 45) {
+  if (enSegunda && (jug.media >= 76 || repOrigen >= 78) && afectoRegreso < 45 && !seduceAscenso) {
     return {
       aceptado: false,
       repClub: repMiClub,
@@ -22863,6 +23543,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
   const fichadosSet = new Set(fichados);
   let cambioCatalogo = false;
   const persDeseadasOfertas = mundo.sala?.config_competiciones?.personalidades_deseados_ofertas || {};
+  const condContratoOfertas = mundo.sala?.config_competiciones?.condiciones_contrato_ofertas || {};
 
   const registrarPersEnUpdate = (clubObj, jugId, persClave) => {
     if (!clubObj || !jugId || !PERSONALIDADES[persClave]) return;
@@ -22983,7 +23664,16 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
         const salMin = calcularSalarioAgenteLibre(jug.media, jug.edad);
         const salAcordado = Math.max(salMin, Number(o.salario_ofrecido || salMin));
         const nombreFinal = String(o.nombre_deseado || '').trim() || jug.nombre;
-        const anios = clampNum(Number(o.anios_contrato || 3), 1, 4);
+        const anios = clampNum(Math.round(Number(o.anios_contrato || 3) * 2) / 2, 1, 5);
+        const condOf = condContratoOfertas[o.id] || null;
+        const atrPrevLib = jug.atributos && typeof jug.atributos === 'object' ? { ...jug.atributos } : {};
+        const atrNextLib = {
+          ...atrPrevLib,
+          anios_contrato_exacto: anios,
+          contrato_vence_en: calcularFechaVenceContratoISO(anios),
+          ...(condOf?.rol_prometido ? { rol_prometido: condOf.rol_prometido, incumplimientos_rol_seguidos: 0 } : {}),
+          ...(condOf?.incentivos_contrato ? { incentivos_contrato: condOf.incentivos_contrato } : {}),
+        };
         const clausulaNew = calcularClausulaDefecto(jug.valor || calcularValorJugador(jug.media, jug.edad), jug.media);
 
         presupuestos.set(buyer.id, cajaActual - montoPago);
@@ -22995,6 +23685,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
           const dorsal = buscarDorsalLibre(buyer.id, 19);
           const persDeseada = PERSONALIDADES[persDeseadasOfertas[o.id]] ? persDeseadasOfertas[o.id] : null;
           jug.club_id = buyer.id;
+          jug.atributos = atrNextLib;
           updatesJugadores.push({
             id: jug.id,
             club_id: buyer.id,
@@ -23009,6 +23700,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
             minutos_temporada: 0,
             ...(persDeseada ? { personalidad: persDeseada } : {}),
             clausula_rescision: clausulaNew,
+            atributos: atrNextLib,
           });
           if (persDeseada) registrarPersEnUpdate(buyer, jug.id, persDeseada);
           updatesOfertas.push({ id: o.id, estado: 'CONCRETADA', mensaje: `Ganador de puja · Incorporado como ${nombreFinal}` });
@@ -23026,6 +23718,8 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
             salario: salAcordado,
             anios_contrato: anios,
             clausula_rescision: clausulaNew,
+            rol_prometido: condOf?.rol_prometido || null,
+            incentivos_contrato: condOf?.incentivos_contrato || null,
             ventana_objetivo: ventana.proximaVentana,
           });
           updatesOfertas.push({
@@ -23092,7 +23786,16 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
         registrarAfinidadRepEnUpdate(buyer, repJugCpu.id, 3);
 
         const nombreFinal = String(o.nombre_deseado || '').trim() || jug.nombre;
-        const anios = clampNum(Number(o.anios_contrato || 3), 1, 4);
+        const anios = clampNum(Math.round(Number(o.anios_contrato || 3) * 2) / 2, 1, 5);
+        const condOfCpu = condContratoOfertas[o.id] || null;
+        const atrPrevCpu = jug.atributos && typeof jug.atributos === 'object' ? { ...jug.atributos } : {};
+        const atrNextCpu = {
+          ...atrPrevCpu,
+          anios_contrato_exacto: anios,
+          contrato_vence_en: calcularFechaVenceContratoISO(anios),
+          ...(condOfCpu?.rol_prometido ? { rol_prometido: condOfCpu.rol_prometido, incumplimientos_rol_seguidos: 0 } : {}),
+          ...(condOfCpu?.incentivos_contrato ? { incentivos_contrato: condOfCpu.incentivos_contrato } : {}),
+        };
         const salarioNew = calcularSalarioEsperado(jug.media, jug.edad);
         const clausulaNew = calcularClausulaDefecto(jug.valor || calcularValorJugador(jug.media, jug.edad), jug.media);
 
@@ -23125,6 +23828,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
           const dorsal = buscarDorsalLibre(buyer.id, jug.dorsal || 1);
           const persDeseada = PERSONALIDADES[persDeseadasOfertas[o.id]] ? persDeseadasOfertas[o.id] : null;
           jug.club_id = buyer.id;
+          jug.atributos = atrNextCpu;
           updatesJugadores.push({
             id: jug.id,
             club_id: buyer.id,
@@ -23139,6 +23843,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
             minutos_temporada: 0,
             ...(persDeseada ? { personalidad: persDeseada } : {}),
             clausula_rescision: clausulaNew,
+            atributos: atrNextCpu,
           });
           if (persDeseada) registrarPersEnUpdate(buyer, jug.id, persDeseada);
           const prevBuyerUpd = updatesClubesMap.get(buyer.id) || { id: buyer.id };
@@ -23167,6 +23872,8 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
             salario: salarioNew,
             anios_contrato: anios,
             clausula_rescision: clausulaNew,
+            rol_prometido: condOfCpu?.rol_prometido || null,
+            incentivos_contrato: condOfCpu?.incentivos_contrato || null,
             ventana_objetivo: ventana.proximaVentana,
           });
           updatesOfertas.push({
@@ -23228,7 +23935,14 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
         }
 
         const nombreFinal = String(o.nombre_deseado || '').trim() || catJug.nombre;
-        const anios = clampNum(Number(o.anios_contrato || 3), 1, 4);
+        const anios = clampNum(Math.round(Number(o.anios_contrato || 3) * 2) / 2, 1, 5);
+        const condOfCat = condContratoOfertas[o.id] || null;
+        const atrNextCat = {
+          anios_contrato_exacto: anios,
+          contrato_vence_en: calcularFechaVenceContratoISO(anios),
+          ...(condOfCat?.rol_prometido ? { rol_prometido: condOfCat.rol_prometido, incumplimientos_rol_seguidos: 0 } : {}),
+          ...(condOfCat?.incentivos_contrato ? { incentivos_contrato: condOfCat.incentivos_contrato } : {}),
+        };
         const salarioNew = calcularSalarioEsperado(catJug.media, catJug.edad);
         const clausulaNew = calcularClausulaDefecto(valorBase, catJug.media);
 
@@ -23275,6 +23989,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
             personalidad: persDeseada || catJug.personalidad || asignarPersonalidadDefecto({ nombre: nombreFinal, edad: catJug.edad }),
             max_ranuras_virtud: calcularMaxRanurasVirtud({ nombre: nombreFinal, media: catJug.media, potencial: catJug.potencial }),
             virtudes: Array.isArray(catJug.virtudes) ? catJug.virtudes : [],
+            atributos: atrNextCat,
           });
           updatesOfertas.push({ id: o.id, estado: 'CONCRETADA', mensaje: `Mejor postor · Llegó como ${nombreFinal}` });
           if (buyer.id === state.miClubId) recargarNotifs.push(`¡Fichaje internacional cerrado: ${nombreFinal}!`);
@@ -23290,6 +24005,8 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
             salario: salarioNew,
             anios_contrato: anios,
             clausula_rescision: clausulaNew,
+            rol_prometido: condOfCat?.rol_prometido || null,
+            incentivos_contrato: condOfCat?.incentivos_contrato || null,
             ventana_objetivo: ventana.proximaVentana,
           });
           updatesOfertas.push({
@@ -25033,6 +25750,57 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       }
     }
 
+    // Seguimiento de rol prometido: incumplimientos seguidos sin lesión ni sanción restan afecto y avisan a Correos DT
+    const updRolesJug = [];
+    const suspActRol = cfgSalaAct.suspensiones_activas && typeof cfgSalaAct.suspensiones_activas === 'object' ? cfgSalaAct.suspensiones_activas : {};
+    for (const jRawRol of plantelH) {
+      const rolProm = jRawRol?.atributos?.rol_prometido || jRawRol?.rol_prometido || null;
+      if (!rolProm || rolProm === 'RESERVA') continue;
+      if (obtenerLesionJugador(jRawRol.id) || suspActRol[jRawRol.id]) continue;
+      const mRol = Number(minutosRealesPorJugador.get(jRawRol.id) || 0);
+      const grpRol = String(jRawRol.grupo_plantel || jRawRol.atributos?.grupo_plantel || '').toUpperCase();
+      const cumplido =
+        rolProm === 'TITULAR_INDISCUTIBLE' ? (mRol >= 60 || Boolean(jRawRol.titular))
+        : rolProm === 'ROTACION' ? (mRol >= 25 || grpRol === 'TITULAR' || grpRol === 'CONVOCADO')
+        : (mRol >= 10 || grpRol !== 'RESERVA');
+      const prevInc = Math.max(0, Number(jRawRol.atributos?.incumplimientos_rol_seguidos || 0));
+      const nextInc = cumplido ? 0 : prevInc + 1;
+      if (nextInc === prevInc) continue;
+      const prevAtrR = jRawRol.atributos && typeof jRawRol.atributos === 'object' ? { ...jRawRol.atributos } : {};
+      let nextAtrR = { ...prevAtrR, incumplimientos_rol_seguidos: nextInc };
+      let animoNextR = Number(jRawRol.animo ?? 3);
+      if (!cumplido && nextInc >= 3 && nextInc % 3 === 0) {
+        const afNextR = ajustarAfectoClubMapa(jRawRol, clH.id, -10);
+        nextAtrR = { ...nextAtrR, afecto_clubes: afNextR };
+        animoNextR = Math.max(1, animoNextR - 1);
+        jRawRol.afecto_clubes = afNextR;
+        jRawRol.animo = animoNextR;
+        const dtHR = normalizarEntrenadorClub(clH);
+        correosH.unshift({
+          id: uuid(),
+          tipo_alerta: 'ROL_INCUMPLIDO',
+          fecha_jornada: siguienteJornada,
+          dt_nombre: dtHR.nombre,
+          dt_estilo: dtHR.estilo || 'EQUILIBRADO',
+          jugador_id: jRawRol.id,
+          jugador_nombre: jRawRol.nombre,
+          jugador_personalidad: jRawRol.personalidad || 'PROFESIONAL',
+          asunto: `Rol prometido incumplido: ${jRawRol.nombre}`,
+          mensaje: `${jRawRol.nombre} acumula ${nextInc} fechas seguidas sin cumplir el rol acordado (${obtenerLabelRolPrometido(rolProm)}) sin lesión ni sanción. Su afecto con el club cayó -10.`,
+          sugerencia: 'CHARLA_PRIVADA',
+          respondido: false,
+          respuesta: null,
+          efecto_resumen: null,
+        });
+        huboCambioH = true;
+      }
+      jRawRol.atributos = nextAtrR;
+      updRolesJug.push({ id: jRawRol.id, animo: animoNextR, atributos: nextAtrR });
+    }
+    if (updRolesJug.length > 0) {
+      await db.actualizarLote('jugadores', updRolesJug);
+    }
+
     // Aviso a Correos DT entre 12 y 15 meses virtuales antes del vencimiento (365–455 días)
     for (const jRawCont of plantelH) {
       const jNormC = normalizarAtributosJugador(jRawCont);
@@ -26215,6 +26983,17 @@ async function avanzarTemporada(confirmadoContratos = false) {
       }
 
       const nuevoValor = calcularValorJugador(nuevaMedia, nuevaEdad);
+      const precontratoAplicado = precontratoPorJugador.get(j.id);
+      const atrBaseCierre = j.atributos && typeof j.atributos === 'object' ? { ...j.atributos } : {};
+      const atrCierre = precontratoAplicado && nuevoClubId === precontratoAplicado.club_destino_id
+        ? {
+            ...atrBaseCierre,
+            anios_contrato_exacto: nuevoContrato,
+            contrato_vence_en: precontratoAplicado.contrato_vence_en || calcularFechaVenceContratoISO(nuevoContrato),
+            ...(precontratoAplicado.rol_prometido ? { rol_prometido: precontratoAplicado.rol_prometido, incumplimientos_rol_seguidos: 0 } : {}),
+            ...(precontratoAplicado.incentivos_contrato ? { incentivos_contrato: precontratoAplicado.incentivos_contrato } : {}),
+          }
+        : atrBaseCierre;
       jugadoresActualizados.push({
         id: j.id,
         nombre: nuevoNombre,
@@ -26232,6 +27011,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
         clausula_rescision: nuevoClubId
           ? Math.max(Number(j.clausula_rescision || 0), calcularClausulaDefecto(nuevoValor, nuevaMedia))
           : 0,
+        ...(Object.keys(atrCierre).length > 0 ? { atributos: atrCierre } : {}),
       });
     }
   }
@@ -27813,6 +28593,8 @@ function abrirModalPujaLibre(jugRaw, miClub) {
         </div>
       </div>
 
+      ${renderPanelNegociacionContractual('libre', jug, miClub, { esRenovacion: false })}
+
       <div id="libre-prob-meter">
         ${renderHtmlMedidorProbabilidad(
           calcularProbabilidadAcuerdo({ tipo: 'LIBRE', jug, miClub, salarioOfrecido: salSugerido })
@@ -27831,6 +28613,7 @@ function abrirModalPujaLibre(jugRaw, miClub) {
   abrirModal(html);
   document.getElementById('cerrar-modal-libre').onclick = cerrarModal;
   document.getElementById('btn-cancel-libre').onclick = cerrarModal;
+  enlazarPanelNegociacionContractual('libre', jug, miClub, { esRenovacion: false });
   const inpLibreSal = document.getElementById('inp-libre-salario');
   if (inpLibreSal) {
     inpLibreSal.oninput = () => {
@@ -27848,8 +28631,20 @@ function abrirModalPujaLibre(jugRaw, miClub) {
     const anios = clampNum(Math.round(Number(document.getElementById('sel-libre-contrato').value || 3) * 2) / 2, 1, 5);
     const nombreDeseado = document.getElementById('inp-libre-nombre').value.trim() || jug.nombre;
     const persDeseada = document.getElementById('sel-libre-pers')?.value || jug.personalidad;
+    const condLibre = leerPanelNegociacionContractual('libre');
+    const evLibre = evaluarPropuestaContractualCompleta(jug, miClub, {
+      rolPrometido: condLibre.rolPrometido,
+      incentivos: condLibre.incentivos,
+      esRenovacion: false,
+      seedExtra: `libre_${miPuja ? 'upd' : 'new'}`,
+    });
     if (salario < salarioBase) {
       toast(`El agente libre exige al menos ${formatoDinero(salarioBase)}/fecha.`, 'error');
+      return;
+    }
+    if (evLibre.decision === 'RECHAZA') {
+      await publicarNoticiaChat(state.sala.id, miClub, `${jug.nombre} (Agente)`, `${jug.nombre}: ${evLibre.mensajesChat.join(' ')}`, 'NEGOCIACION');
+      toast(evLibre.respuestaPrincipal || `${jug.nombre} rechazó los términos contractuales.`, 'error');
       return;
     }
     const formScope = `libre_${jug.id}`;
@@ -27876,25 +28671,39 @@ function abrirModalPujaLibre(jugRaw, miClub) {
             estado: 'PENDIENTE',
             jornada_creada: jornadaActual,
             jornada_expira: jornadaActual + 1,
-            mensaje: `Puja salarial de ${formatoDinero(salario)}/f (${anios}a)`,
+            mensaje: `Puja salarial de ${formatoDinero(salario)}/f (${anios}a · ${obtenerLabelRolPrometido(condLibre.rolPrometido)})`,
             created_at: new Date().toISOString(),
           },
           { idPreferido: miPuja?.id || null, claveIdempotencia: claveIdem }
         );
         const ofertaIdFinal = resUp.id;
-        if (PERSONALIDADES[persDeseada]) {
-          await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+        await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+          if (PERSONALIDADES[persDeseada]) {
             cfg.personalidades_deseados_ofertas = {
               ...(cfg.personalidades_deseados_ofertas || {}),
               [ofertaIdFinal]: persDeseada,
             };
-            return cfg;
-          });
-        }
+          }
+          cfg.condiciones_contrato_ofertas = {
+            ...(cfg.condiciones_contrato_ofertas || {}),
+            [ofertaIdFinal]: {
+              rol_prometido: evLibre.rolPrometido,
+              incentivos_contrato: evLibre.incentivosOfrecidos,
+            },
+          };
+          return cfg;
+        });
+        await publicarNoticiaChat(
+          state.sala.id,
+          miClub,
+          `${jug.nombre} (Agente)`,
+          `${evLibre.decision === 'ACEPTA' ? '✅' : '💬'} ${jug.nombre}: ${evLibre.mensajesChat.slice(0, 2).join(' ')}`,
+          'NEGOCIACION'
+        );
         cerrarModal();
         state.mercadoSubtab = 'negociaciones';
         await abrirSala(state.sala.id);
-        toast(`Oferta enviada por ${jug.nombre}. Se resolverá al simular la fecha.`);
+        toast(`Oferta enviada por ${jug.nombre}. ${evLibre.decision === 'CONTRAOFERTA' ? 'Pidió ajustes de rol/incentivos.' : 'Se resolverá al simular la fecha.'}`);
       },
       { formScope }
     );
@@ -28358,6 +29167,8 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
         </div>
       </div>
 
+      ${renderPanelNegociacionContractual('cpu', jug, miClub, { clubOrigen, esRenovacion: false })}
+
       <div class="flex gap-2">
         <button id="btn-cancel-neg" class="flex-1 min-h-[44px] rounded-xl bg-panel text-slate-300 text-sm font-medium">Cancelar</button>
         <button id="btn-enviar-cpu" class="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold">
@@ -28370,6 +29181,7 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
   abrirModal(html);
   document.getElementById('cerrar-modal-neg').onclick = cerrarModal;
   document.getElementById('btn-cancel-neg').onclick = cerrarModal;
+  enlazarPanelNegociacionContractual('cpu', jug, miClub, { clubOrigen, esRenovacion: false });
   const btnNegRep = document.getElementById('btn-neg-ver-rep');
   if (btnNegRep) btnNegRep.onclick = () => abrirModalRepresentante(repCpu.id);
   const inpCpuOferta = document.getElementById('inp-oferta-cpu');
@@ -28395,8 +29207,21 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
     const nombreDeseado = document.getElementById('inp-cpu-nombre').value.trim() || jug.nombre;
     const anios = clampNum(Math.round(Number(document.getElementById('sel-cpu-contrato').value || 3) * 2) / 2, 1, 5);
     const persDeseada = document.getElementById('sel-cpu-pers')?.value || jug.personalidad;
+    const condCpu = leerPanelNegociacionContractual('cpu');
+    const evCpu = evaluarPropuestaContractualCompleta(jug, miClub, {
+      clubOrigen,
+      rolPrometido: condCpu.rolPrometido,
+      incentivos: condCpu.incentivos,
+      esRenovacion: false,
+      seedExtra: `cpu_${miPuja ? 'upd' : 'new'}`,
+    });
     if (monto <= 0 || monto > disponible) {
       toast('Monto inválido o superior a tu presupuesto disponible.', 'error');
+      return;
+    }
+    if (evCpu.decision === 'RECHAZA') {
+      await publicarNoticiaChat(state.sala.id, miClub, `${jug.nombre} (${repCpu.nombre})`, `${jug.nombre}: ${evCpu.mensajesChat.join(' ')}`, 'NEGOCIACION');
+      toast(evCpu.respuestaPrincipal || `${jug.nombre} rechazó los términos contractuales.`, 'error');
       return;
     }
     const formScope = `cpu_${jug.id}`;
@@ -28423,25 +29248,39 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
             estado: 'PENDIENTE',
             jornada_creada: jornadaActual,
             jornada_expira: jornadaActual + 1,
-            mensaje: `Oferta a ${clubOrigen.nombre} (${formatoDinero(monto)})`,
+            mensaje: `Oferta a ${clubOrigen.nombre} (${formatoDinero(monto)} · ${obtenerLabelRolPrometido(condCpu.rolPrometido)})`,
             created_at: new Date().toISOString(),
           },
           { idPreferido: miPuja?.id || null, claveIdempotencia: claveIdem }
         );
         const ofertaIdFinal = resUp.id;
-        if (PERSONALIDADES[persDeseada]) {
-          await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+        await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+          if (PERSONALIDADES[persDeseada]) {
             cfg.personalidades_deseados_ofertas = {
               ...(cfg.personalidades_deseados_ofertas || {}),
               [ofertaIdFinal]: persDeseada,
             };
-            return cfg;
-          });
-        }
+          }
+          cfg.condiciones_contrato_ofertas = {
+            ...(cfg.condiciones_contrato_ofertas || {}),
+            [ofertaIdFinal]: {
+              rol_prometido: evCpu.rolPrometido,
+              incentivos_contrato: evCpu.incentivosOfrecidos,
+            },
+          };
+          return cfg;
+        });
+        await publicarNoticiaChat(
+          state.sala.id,
+          miClub,
+          `${jug.nombre} (${repCpu.nombre})`,
+          `${evCpu.decision === 'ACEPTA' ? '✅' : '💬'} ${jug.nombre}: ${evCpu.mensajesChat.slice(0, 2).join(' ')}`,
+          'NEGOCIACION'
+        );
         cerrarModal();
         state.mercadoSubtab = 'negociaciones';
         await abrirSala(state.sala.id);
-        toast(`Oferta de ${formatoDinero(monto)} registrada. Se resuelve al simular la fecha.`);
+        toast(`Oferta de ${formatoDinero(monto)} registrada. ${evCpu.decision === 'CONTRAOFERTA' ? 'El jugador pidió ajustes.' : 'Se resuelve al simular la fecha.'}`);
       },
       { formScope }
     );
@@ -29141,6 +29980,8 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
         </div>
       </div>
 
+      ${renderPanelNegociacionContractual('cat', catJug, miClub, { catClub, esRenovacion: false })}
+
       <div class="flex gap-2">
         <button id="btn-cancel-neg-cat" class="flex-1 min-h-[44px] rounded-xl bg-panel text-slate-300 text-sm font-medium">Cancelar</button>
         <button id="btn-enviar-neg-cat" class="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold">
@@ -29153,6 +29994,7 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
   abrirModal(html);
   document.getElementById('cerrar-modal-neg-cat').onclick = cerrarModal;
   document.getElementById('btn-cancel-neg-cat').onclick = cerrarModal;
+  enlazarPanelNegociacionContractual('cat', catJug, miClub, { catClub, esRenovacion: false });
   const inpCatOferta = document.getElementById('inp-oferta-cat');
   const actualizarMeterCat = () => {
     const m = document.getElementById('cat-prob-meter');
@@ -29176,8 +30018,21 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
     const nombreDeseado = document.getElementById('inp-cat-nombre').value.trim() || catJug.nombre;
     const anios = clampNum(Math.round(Number(document.getElementById('sel-cat-contrato').value || 3) * 2) / 2, 1, 5);
     const persDeseada = document.getElementById('sel-cat-pers')?.value || asignarPersonalidadDefecto(catJug);
+    const condCat = leerPanelNegociacionContractual('cat');
+    const evCat = evaluarPropuestaContractualCompleta(catJug, miClub, {
+      catClub,
+      rolPrometido: condCat.rolPrometido,
+      incentivos: condCat.incentivos,
+      esRenovacion: false,
+      seedExtra: `cat_${miPuja ? 'upd' : 'new'}`,
+    });
     if (monto <= 0 || monto > disponible) {
       toast('Monto inválido o superior a tu presupuesto disponible.', 'error');
+      return;
+    }
+    if (evCat.decision === 'RECHAZA') {
+      await publicarNoticiaChat(state.sala.id, miClub, `${catJug.nombre} (Agente)`, `${catJug.nombre}: ${evCat.mensajesChat.join(' ')}`, 'NEGOCIACION');
+      toast(evCat.respuestaPrincipal || `${catJug.nombre} rechazó los términos contractuales.`, 'error');
       return;
     }
 
@@ -29214,25 +30069,39 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
             estado: 'PENDIENTE',
             jornada_creada: jornadaActual,
             jornada_expira: jornadaActual + 1,
-            mensaje: `Puja internacional a ${catClub.nombre} (${formatoDinero(monto)})`,
+            mensaje: `Puja internacional a ${catClub.nombre} (${formatoDinero(monto)} · ${obtenerLabelRolPrometido(condCat.rolPrometido)})`,
             created_at: new Date().toISOString(),
           },
           { idPreferido: miPuja?.id || null, claveIdempotencia: claveIdem }
         );
         const ofertaIdFinal = resUp.id;
-        if (PERSONALIDADES[persDeseada]) {
-          await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+        await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+          if (PERSONALIDADES[persDeseada]) {
             cfg.personalidades_deseados_ofertas = {
               ...(cfg.personalidades_deseados_ofertas || {}),
               [ofertaIdFinal]: persDeseada,
             };
-            return cfg;
-          });
-        }
+          }
+          cfg.condiciones_contrato_ofertas = {
+            ...(cfg.condiciones_contrato_ofertas || {}),
+            [ofertaIdFinal]: {
+              rol_prometido: evCat.rolPrometido,
+              incentivos_contrato: evCat.incentivosOfrecidos,
+            },
+          };
+          return cfg;
+        });
+        await publicarNoticiaChat(
+          state.sala.id,
+          miClub,
+          `${catJug.nombre} (Agente)`,
+          `${evCat.decision === 'ACEPTA' ? '✅' : '💬'} ${catJug.nombre}: ${evCat.mensajesChat.slice(0, 2).join(' ')}`,
+          'NEGOCIACION'
+        );
         cerrarModal();
         state.mercadoSubtab = 'negociaciones';
         await abrirSala(state.sala.id);
-        toast(`Oferta internacional enviada. Se resuelve al simular la fecha.`);
+        toast(`Oferta internacional enviada. ${evCat.decision === 'CONTRAOFERTA' ? 'Pidió ajustes de rol/incentivos.' : 'Se resuelve al simular la fecha.'}`);
       },
       { formScope }
     );
@@ -30490,13 +31359,26 @@ async function intercambiarTitularSuplente(jugadorId) {
   }
 }
 
-async function renovarContratoJugador(jugadorId, { anios = 2, clausula = null, recargar = true } = {}) {
+async function renovarContratoJugador(jugadorId, { anios = 2, clausula = null, rolPrometido = null, incentivos = null, recargar = true } = {}) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
   const jugRaw = state.jugadores.find((j) => j.id === jugadorId && j.club_id === club?.id && !j.retirado);
   if (!club || !jugRaw) return false;
   const jug = normalizarAtributosJugador(jugRaw);
   const duracion = clampNum(Math.round(Number(anios || 2) * 2) / 2, 1, 5);
   const nuevoContrato = clampNum(Math.round(Math.max(duracion, jug.anios_contrato <= 1 ? duracion : duracion) * 2) / 2, 1, 5);
+  const evRen = (rolPrometido || incentivos)
+    ? evaluarPropuestaContractualCompleta(jug, club, {
+        rolPrometido: rolPrometido || jug.rol_prometido || 'ROTACION',
+        incentivos: incentivos || jug.incentivos_contrato || {},
+        esRenovacion: true,
+        seedExtra: `ren_${duracion}`,
+      })
+    : null;
+  if (evRen && evRen.decision === 'RECHAZA') {
+    await publicarNoticiaChat(state.sala.id, club, `${jug.nombre} (Renovación)`, `${jug.nombre}: ${evRen.mensajesChat.join(' ')}`, 'RENOVACION');
+    toast(evRen.respuestaPrincipal || `${jug.nombre} rechazó los términos de renovación.`, 'error');
+    return false;
+  }
   const afectosClub = obtenerAfectoClubesJugador(jug);
   const afClubVal = Number(afectosClub[club.id] ?? 0);
   // El afecto con el club reduce o aumenta la prima exigida al negociar renovaciones
@@ -30520,6 +31402,11 @@ async function renovarContratoJugador(jugadorId, { anios = 2, clausula = null, r
     anios_contrato_exacto: nuevoContrato,
     contrato_vence_en: fechaVence,
     afecto_clubes: afectosNext,
+    ...(evRen ? {
+      rol_prometido: evRen.rolPrometido,
+      incentivos_contrato: evRen.incentivosOfrecidos,
+      incumplimientos_rol_seguidos: 0,
+    } : {}),
   };
   const nuevoAnimo = Math.min(5, jug.animo + 2);
   await db.actualizarPorId('jugadores', jug.id, {
@@ -30546,7 +31433,20 @@ async function renovarContratoJugador(jugadorId, { anios = 2, clausula = null, r
   jugRaw.atributos = nextAtr;
   jugRaw.contrato_vence_en = fechaVence;
   jugRaw.afecto_clubes = afectosNext;
+  if (evRen) {
+    jugRaw.rol_prometido = evRen.rolPrometido;
+    jugRaw.incentivos_contrato = evRen.incentivosOfrecidos;
+  }
   club.presupuesto = club.presupuesto - primaFirma;
+  if (evRen) {
+    await publicarNoticiaChat(
+      state.sala.id,
+      club,
+      `${jug.nombre} (Renovación)`,
+      `✅ ${jug.nombre} renovó (${formatearDuracionContrato(nuevoContrato)} · ${obtenerLabelRolPrometido(evRen.rolPrometido)}): ${evRen.mensajesChat.slice(0, 2).join(' ')}`,
+      'RENOVACION'
+    );
+  }
 
   if (recargar) {
     cerrarModal();
@@ -30621,6 +31521,8 @@ function abrirModalRenovarJugador(jugadorId, { recargar = true, onFinish = null 
         <button type="button" data-clausula="${p30}" class="btn-preset-clausula min-h-[40px] rounded-xl bg-panel hover:bg-slate-700 border border-amber-500/35 text-xs text-amber-300 tabular-nums">3.0x (${formatoDinero(p30)})</button>
       </div>
 
+      ${renderPanelNegociacionContractual('ren', j, club, { esRenovacion: true })}
+
       <div class="flex gap-2 pt-1">
         <button id="btn-cancel-renovar" class="flex-1 min-h-[44px] rounded-xl bg-panel text-slate-300 text-xs font-medium">Cancelar</button>
         <button id="btn-confirm-renovar" ${puedePagar ? '' : 'disabled'} class="flex-1 min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-sm font-semibold">
@@ -30631,6 +31533,7 @@ function abrirModalRenovarJugador(jugadorId, { recargar = true, onFinish = null 
   `;
 
   abrirModal(html);
+  enlazarPanelNegociacionContractual('ren', j, club, { esRenovacion: true });
   const volverSiCorresponde = () => {
     if (typeof onFinish === 'function') onFinish();
     else cerrarModal();
@@ -30650,12 +31553,16 @@ function abrirModalRenovarJugador(jugadorId, { recargar = true, onFinish = null 
     btn.disabled = true;
     const aniosSel = clampNum(Math.round(Number(document.getElementById('sel-ren-anios').value || 2) * 2) / 2, 1, 5);
     const clausulaSel = Math.max(100000, Number(document.getElementById('inp-ren-clausula').value || j.clausula_rescision));
+    const condRen = leerPanelNegociacionContractual('ren');
     const ok = await renovarContratoJugador(j.id, {
       anios: aniosSel,
       clausula: clausulaSel,
+      rolPrometido: condRen.rolPrometido,
+      incentivos: condRen.incentivos,
       recargar,
     });
-    if (ok && typeof onFinish === 'function') onFinish();
+    if (!ok) btn.disabled = false;
+    else if (typeof onFinish === 'function') onFinish();
   };
 }
 
@@ -30743,6 +31650,8 @@ function abrirModalPrecontrato(jugadorId) {
         </div>
       </div>
 
+      ${renderPanelNegociacionContractual('pre', jug, miClub, { clubOrigen, esRenovacion: false })}
+
       <div class="flex gap-2 pt-1">
         <button id="btn-cancel-pre" class="flex-1 min-h-[44px] rounded-xl bg-panel text-slate-300 text-sm font-medium">Cancelar</button>
         <button id="btn-confirm-pre" class="flex-1 min-h-[44px] rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold">Firmar Pre-contrato $0</button>
@@ -30753,12 +31662,27 @@ function abrirModalPrecontrato(jugadorId) {
   abrirModal(html);
   document.getElementById('cerrar-modal-precontrato').onclick = cerrarModal;
   document.getElementById('btn-cancel-pre').onclick = cerrarModal;
+  enlazarPanelNegociacionContractual('pre', jug, miClub, { clubOrigen, esRenovacion: false });
   document.getElementById('btn-confirm-pre').onclick = async () => {
     const btn = document.getElementById('btn-confirm-pre');
     btn.disabled = true;
     const nombreDeseado = document.getElementById('inp-pre-nombre').value.trim() || jug.nombre;
     const anios = clampNum(Math.round(Number(document.getElementById('sel-pre-anios').value || 3) * 2) / 2, 1, 5);
     const persDeseada = document.getElementById('sel-pre-pers')?.value || jug.personalidad;
+    const condPre = leerPanelNegociacionContractual('pre');
+    const evPre = evaluarPropuestaContractualCompleta(jug, miClub, {
+      clubOrigen,
+      rolPrometido: condPre.rolPrometido,
+      incentivos: condPre.incentivos,
+      esRenovacion: false,
+      seedExtra: `pre_${anios}`,
+    });
+    if (evPre.decision === 'RECHAZA') {
+      btn.disabled = false;
+      await publicarNoticiaChat(state.sala.id, miClub, `${jug.nombre} (Agente)`, `${jug.nombre}: ${evPre.mensajesChat.join(' ')}`, 'NEGOCIACION');
+      toast(evPre.respuestaPrincipal || `${jug.nombre} rechazó los términos del pre-contrato.`, 'error');
+      return;
+    }
     const fechaLlegadaIso = jug.contrato_vence_en || calcularFechaVenceContratoISO(0.5);
     const registro = {
       id: uuid(),
@@ -30774,6 +31698,8 @@ function abrirModalPrecontrato(jugadorId) {
       contrato_vence_en: calcularFechaVenceContratoISO(anios, fechaLlegadaIso),
       fecha_llegada: fechaLlegadaIso,
       temporada_llegada: Number(state.sala.temporada_actual || 1) + 1,
+      rol_prometido: evPre.rolPrometido,
+      incentivos_contrato: evPre.incentivosOfrecidos,
     };
 
     await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
@@ -30802,6 +31728,8 @@ function abrirModalPrecontrato(jugadorId) {
           fecha_llegada: fechaLlegadaIso,
           temporada_llegada: registro.temporada_llegada,
           anios_contrato: anios,
+          rol_prometido: evPre.rolPrometido,
+          incentivos_contrato: evPre.incentivosOfrecidos,
         });
       }
       cfg.traspasos_pendientes = tp;
@@ -30811,7 +31739,7 @@ function abrirModalPrecontrato(jugadorId) {
       state.sala.id,
       miClub,
       'Mercado Oficial',
-      `📝 PRE-CONTRATO $0: ${miClub.nombre} aseguró a ${jug.nombre} (${clubOrigen.nombre}) para la próxima temporada.`,
+      `📝 PRE-CONTRATO $0: ${miClub.nombre} aseguró a ${jug.nombre} (${obtenerLabelRolPrometido(evPre.rolPrometido)}) — ${evPre.mensajesChat.slice(0, 2).join(' ')}`,
       'NEGOCIACION'
     );
 
@@ -31452,6 +32380,17 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         <div>
           <p class="text-[11px] text-slate-400">Contrato</p>
           <p class="text-xs font-bold ${j.anios_contrato <= 1 && !esCatalogo ? 'text-amber-300' : 'text-slate-200'} mt-0.5">${esc(contratoLabel)}</p>
+          ${j.rol_prometido ? `<p class="text-[10px] text-sky-300 mt-0.5">Rol: ${esc(obtenerLabelRolPrometido(j.rol_prometido))}${j.incumplimientos_rol_seguidos > 0 ? ` · ${j.incumplimientos_rol_seguidos}f sin cumplir` : ''}</p>` : ''}
+          ${(() => {
+            const incF = j.incentivos_contrato;
+            if (!incF || typeof incF !== 'object') return '';
+            const bits = [];
+            if (Number(incF.bono_gol_valla || 0) > 0) bits.push(`${incF.bono_gol_etiqueta || 'Bono'}: ${formatoDinero(incF.bono_gol_valla)}`);
+            if (Number(incF.premio_titulo_ascenso || 0) > 0) bits.push(`${incF.premio_titulo_etiqueta || 'Premio'}: ${formatoDinero(incF.premio_titulo_ascenso)}`);
+            if (Number(incF.premio_internacional || 0) > 0) bits.push(`Int.: ${formatoDinero(incF.premio_internacional)}`);
+            if (incF.clausula_descenso && incF.clausula_descenso !== 'NINGUNA') bits.push(CLAUSULAS_DESCENSO_MAP[incF.clausula_descenso] || incF.clausula_descenso);
+            return bits.length > 0 ? `<p class="text-[10px] text-slate-400 mt-0.5">${esc(bits.join(' · '))}</p>` : '';
+          })()}
         </div>
         <div class="sm:text-right">
           <p class="text-[11px] text-slate-400">${esLibre ? 'Sueldo Pedido' : 'Salario/Fecha'}</p>
