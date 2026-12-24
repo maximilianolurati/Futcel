@@ -341,11 +341,28 @@ export interface CopropiedadJugadorInfo {
 export interface TraspasoPendienteResumen {
   id?: string;
   jugador_id?: string;
-  jugador_nombre: string;
-  club_origen_nombre: string;
-  fecha_llegada: string;
-  monto_total: number;
-  porcentaje_adquirido: number;
+  jugador_nombre?: string;
+  nombre_deseado?: string;
+  nombre?: string;
+  posicion?: 'POR' | 'DEF' | 'MED' | 'DEL';
+  edad?: number;
+  media?: number;
+  club_origen_id?: string | null;
+  club_origen_nombre?: string | null;
+  fecha_llegada?: string | null;
+  ventana_objetivo?: string | null;
+  monto_total?: number;
+  monto?: number;
+  porcentaje_adquirido?: number;
+  cat_jugador?: {
+    id?: string;
+    nombre?: string;
+    posicion?: 'POR' | 'DEF' | 'MED' | 'DEL';
+    edad?: number;
+    media?: number;
+    club_codigo?: string;
+    valor?: number;
+  } | null;
 }
 
 export interface PrestamoSalienteResumen {
@@ -491,6 +508,103 @@ export function fusionarUpdateJugadorSeguro<T extends Record<string, unknown>>(
     }
   }
   return out as Partial<T>;
+}
+
+export interface DetalleCabeceraCesion {
+  enPrestamo: boolean;
+  lineaClubs: string | null;
+  clausulaLinea: string | null;
+  clubActualNombre: string;
+  clubDuenoNombre: string;
+}
+
+/** Detecta préstamos desde campos nuevos o previos y arma las líneas de cabecera de ficha. */
+export function obtenerDetalleCabeceraCesion(j: {
+  club_id?: string | null;
+  club_nombre?: string | null;
+  club_origen?: string | null;
+  club_dueno_id?: string | null;
+  cedido_desde?: string | null;
+  condiciones_publicacion?: Partial<CondicionesPublicacion> & {
+    club_origen?: string | null;
+    club_dueno_id?: string | null;
+    club_cedente_id?: string | null;
+  } | null;
+  resumen_cesion?: ResumenCesionJugador & {
+    club_origen_nombre?: string | null;
+    opcion_compra_monto?: number;
+    obligacion_compra_tipo?: string;
+    obligacion_compra_meta?: number;
+    clausula_repesca?: boolean;
+  } | null;
+  atributos?: Record<string, unknown> | null;
+}): DetalleCabeceraCesion {
+  const attrs = j.atributos && typeof j.atributos === 'object' ? j.atributos : {};
+  const condPub = (j.condiciones_publicacion ?? attrs.condiciones_publicacion ?? null) as Record<string, unknown> | null;
+  const resCes = (j.resumen_cesion ?? attrs.resumen_cesion ?? null) as Record<string, unknown> | null;
+  const clubIdStr = String(j.club_id || '');
+  const duenoRef =
+    j.cedido_desde ||
+    (attrs.cedido_desde as string | null) ||
+    j.club_origen ||
+    (attrs.club_origen as string | null) ||
+    j.club_dueno_id ||
+    (attrs.club_dueno_id as string | null) ||
+    (condPub?.club_origen as string | null) ||
+    (condPub?.club_dueno_id as string | null) ||
+    (condPub?.club_cedente_id as string | null) ||
+    (resCes?.club_origen_nombre as string | null) ||
+    (resCes?.club_origen_id as string | null) ||
+    null;
+  const condEsPrestamo =
+    String(condPub?.tipo_operacion || '').toUpperCase() === 'PRESTAMO' ||
+    Number(condPub?.opcion_compra_monto || 0) > 0 ||
+    String(condPub?.obligacion_compra_tipo || 'NINGUNA').toUpperCase() !== 'NINGUNA';
+  const enPrestamo = Boolean(
+    (duenoRef && String(duenoRef) !== clubIdStr) ||
+    (condEsPrestamo && Boolean(duenoRef))
+  );
+  const clubActualNombre = String(j.club_nombre || resCes?.club_destino_nombre || j.club_id || 'Club Actual');
+  const clubDuenoNombre = String(duenoRef || 'Club Dueño');
+  if (!enPrestamo) {
+    return { enPrestamo: false, lineaClubs: null, clausulaLinea: null, clubActualNombre, clubDuenoNombre };
+  }
+
+  const opcionMonto = Number(condPub?.opcion_compra_monto ?? resCes?.opcion_compra_monto ?? 0);
+  const obligTipo = String(condPub?.obligacion_compra_tipo ?? resCes?.obligacion_compra_tipo ?? 'NINGUNA').toUpperCase();
+  const obligMeta = Number(condPub?.obligacion_compra_meta ?? resCes?.obligacion_compra_meta ?? 0);
+  const pjAct = Math.max(0, Math.round(Number(resCes?.pj ?? 0)));
+  const golesAct = Math.max(0, Math.round(Number(resCes?.goles ?? 0)));
+  const repesca = Boolean(condPub?.clausula_repesca || resCes?.clausula_repesca);
+
+  const fmtM = (n: number) => (n >= 1_000_000 ? `$${(n / 1_000_000).toFixed(2)}M` : `$${Math.round(n).toLocaleString('es-AR')}`);
+  const metaTxt =
+    obligTipo === 'PARTIDOS' && obligMeta > 0
+      ? ` al llegar a ${obligMeta} PJ (actual: ${pjAct}/${obligMeta} PJ)`
+      : obligTipo === 'GOLES' && obligMeta > 0
+      ? ` al llegar a ${obligMeta} goles (actual: ${golesAct}/${obligMeta} goles)`
+      : obligTipo === 'ASCENSO'
+      ? ' si asciende a 1ª División'
+      : '';
+  const partes: string[] = [];
+  if (obligTipo !== 'NINGUNA' && opcionMonto > 0) {
+    partes.push(`Obligación de compra: ${fmtM(opcionMonto)}${metaTxt}`);
+  } else if (opcionMonto > 0) {
+    partes.push(`Opción de compra: ${fmtM(opcionMonto)}${metaTxt}`);
+  } else if (obligTipo !== 'NINGUNA') {
+    partes.push(`Obligación de compra${metaTxt}`);
+  } else {
+    partes.push('Préstamo sin opción de compra');
+  }
+  if (repesca) partes.push('Cláusula de repesca activa');
+
+  return {
+    enPrestamo: true,
+    lineaClubs: `Jugando en ${clubActualNombre} · Cedido desde ${clubDuenoNombre}`,
+    clausulaLinea: partes.join(' · '),
+    clubActualNombre,
+    clubDuenoNombre,
+  };
 }
 
 /** Obtiene las insignias visibles de cesión y copropiedad para cualquier jugador. */
@@ -1638,6 +1752,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     RESERVA: true,
   });
   const [plantelAvisoCupo, setPlantelAvisoCupo] = useState<string | null>(null);
+  const [fichaActiva, setFichaActiva] = useState<(JugadorPlantelResumen & { es_respaldo?: boolean; fecha_llegada?: string; monto_acordado?: number; porcentaje_adquirido?: number }) | null>(null);
   const [plantelFiltroPos, setPlantelFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
   const [plantelFiltroEdad, setPlantelFiltroEdad] = useState<PlantelListaFiltroEdad>('TODAS');
   const [plantelOrden, setPlantelOrden] = useState<PlantelListaOrden>('default');
@@ -2059,15 +2174,76 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                     {(inicioDatos?.traspasos_pendientes || []).length === 0 ? (
                       <p className="text-xs text-slate-400">Sin contrataciones pendientes de arribo.</p>
                     ) : (
-                      (inicioDatos?.traspasos_pendientes || []).map((t, idx) => (
-                        <div key={t.id || idx} className="flex items-center justify-between gap-2 rounded-lg bg-black/25 px-3 py-2 text-xs">
-                          <div>
-                            <p className="font-semibold text-white">{t.jugador_nombre}</p>
-                            <p className="text-[11px] text-slate-400">Origen: {t.club_origen_nombre} · Llegada: {t.fecha_llegada}</p>
+                      (inicioDatos?.traspasos_pendientes || []).map((t, idx) => {
+                        const normNom = (s: string) => s.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+                        const busqId = t.jugador_id || t.cat_jugador?.id || '';
+                        const busqNom = normNom(t.nombre_deseado || t.jugador_nombre || t.nombre || t.cat_jugador?.nombre || '');
+                        const jugMatch =
+                          plantelConGrupoMemo.find((p) => (busqId && p.id === busqId) || (busqNom && normNom(p.nombre) === busqNom)) ||
+                          (inicioDatos?.mercado_lista || []).find((m) => (busqId && m.id === busqId) || (busqNom && normNom(m.nombre) === busqNom)) ||
+                          null;
+                        const nombre = t.nombre_deseado || jugMatch?.nombre || t.cat_jugador?.nombre || t.jugador_nombre || t.nombre || 'Refuerzo acordado';
+                        const posicion = jugMatch?.posicion || t.cat_jugador?.posicion || t.posicion || 'MED';
+                        const edad = Number(jugMatch?.edad || t.cat_jugador?.edad || t.edad || 22);
+                        const media = Number(jugMatch?.media || t.cat_jugador?.media || t.media || 68);
+                        const origen = t.club_origen_nombre || (jugMatch && 'club_nombre' in jugMatch ? jugMatch.club_nombre : null) || t.cat_jugador?.club_codigo || 'Exterior';
+                        const llegada = t.fecha_llegada || t.ventana_objetivo || 'Próxima ventana';
+                        const monto = Number(t.monto_total ?? t.monto ?? 0);
+                        const pctAdq = Math.max(1, Math.min(100, Math.round(Number(t.porcentaje_adquirido ?? 100))));
+                        const abrirFichaTr = () =>
+                          setFichaActiva({
+                            id: busqId || `pend_${t.id || idx}`,
+                            nombre,
+                            posicion,
+                            edad,
+                            media,
+                            valor: monto || jugMatch?.valor,
+                            club_nombre: origen,
+                            es_respaldo: !jugMatch,
+                            fecha_llegada: llegada,
+                            monto_acordado: monto,
+                            porcentaje_adquirido: pctAdq,
+                          });
+                        return (
+                          <div
+                            key={t.id || idx}
+                            role="button"
+                            tabIndex={0}
+                            onClick={abrirFichaTr}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                abrirFichaTr();
+                              }
+                            }}
+                            className="cursor-pointer flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/25 hover:bg-black/40 border border-white/10 hover:border-emerald-400/45 px-3 py-2 text-xs transition-colors"
+                          >
+                            <div className="min-w-0">
+                              <p className="font-semibold text-white truncate">
+                                {nombre} · <span className="font-mono text-emerald-300">{posicion}</span> · {edad}a · <span className="font-mono text-sky-300">MED {media}</span>
+                              </p>
+                              <p className="text-[11px] text-slate-400 truncate">
+                                Origen: {origen} · Llegada: {llegada}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0">
+                              <span className="font-mono text-emerald-300">
+                                {monto > 0 ? `$${monto.toLocaleString('es-AR')}` : 'Libre ($0)'} · {pctAdq}%
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  abrirFichaTr();
+                                }}
+                                className="rounded-lg border border-emerald-400/40 bg-emerald-600/20 px-2 py-1 text-[11px] font-semibold text-emerald-200"
+                              >
+                                Ver ficha →
+                              </button>
+                            </div>
                           </div>
-                          <span className="font-mono text-emerald-300">${Number(t.monto_total || 0).toLocaleString('es-AR')} · {t.porcentaje_adquirido}%</span>
-                        </div>
-                      ))
+                        );
+                      })
                     )}
                   </div>
 
@@ -2308,6 +2484,41 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       <button type="button" onClick={() => setModo(modo === 'login' ? 'signup' : 'login')}>
         FutCel Auth
       </button>
+      {fichaActiva ? (() => {
+        const detCes = obtenerDetalleCabeceraCesion(fichaActiva);
+        const insFicha = obtenerInsigniasCesionCoprop(fichaActiva);
+        return (
+          <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setFichaActiva(null)}>
+            <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#141d2b] p-4 space-y-2.5 text-xs text-slate-200" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-[11px] text-emerald-300 font-semibold">
+                    {fichaActiva.posicion} · {fichaActiva.edad} años · MED {fichaActiva.media}
+                    {detCes.enPrestamo && detCes.lineaClubs ? ` · ${detCes.lineaClubs}` : fichaActiva.club_nombre ? ` · ${fichaActiva.club_nombre}` : ''}
+                  </p>
+                  <h4 className="text-lg font-bold text-white truncate">{fichaActiva.nombre}</h4>
+                  {detCes.enPrestamo && detCes.clausulaLinea ? (
+                    <p className="mt-1 inline-block rounded-lg border border-sky-400/40 bg-sky-950/60 px-2 py-1 text-[11px] font-semibold text-sky-100">
+                      {detCes.clausulaLinea}
+                    </p>
+                  ) : null}
+                  {insFicha.copropiedadTexto ? (
+                    <p className="mt-1 inline-block rounded-lg border border-amber-400/40 bg-amber-950/60 px-2 py-1 text-[11px] font-semibold text-amber-200">
+                      {insFicha.copropiedadTexto}
+                    </p>
+                  ) : null}
+                </div>
+                <button type="button" onClick={() => setFichaActiva(null)} className="rounded-lg bg-white/10 px-2.5 py-1 text-slate-200">✕</button>
+              </div>
+              {fichaActiva.es_respaldo ? (
+                <p className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-3 py-2 text-[11px] text-emerald-200">
+                  Traspaso acordado · Llegada: {fichaActiva.fecha_llegada || 'Próxima ventana'} · {Number(fichaActiva.monto_acordado || 0) > 0 ? `$${Number(fichaActiva.monto_acordado || 0).toLocaleString('es-AR')}` : 'Libre ($0)'} ({fichaActiva.porcentaje_adquirido || 100}% pase)
+                </p>
+              ) : null}
+            </div>
+          </div>
+        );
+      })() : null}
       {toastPresencia ? (
         <div
           role="status"
