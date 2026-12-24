@@ -810,6 +810,76 @@ function evaluarRivalidadPartido(clubA, clubB, sala = state.sala) {
   return { esClasicoHistorico, esRivalidadDinamica, esRivalidad, nivel, etiqueta, motivo };
 }
 
+// ============================================================================
+// MEMORIZACIÓN DE CÁLCULOS PESADOS (no se invalida en ticks del reloj)
+// ============================================================================
+const memoCalculosPerf = new Map();
+let memoPerfVersion = 0;
+
+function invalidarCacheCalculosPerf() {
+  memoPerfVersion += 1;
+  memoCalculosPerf.clear();
+}
+
+function memoizarCalculoPerf(clave, firma, fn) {
+  const entry = memoCalculosPerf.get(clave);
+  if (entry && entry.firma === firma) return entry.valor;
+  const valor = fn();
+  if (memoCalculosPerf.size >= 80) {
+    const primeraKey = memoCalculosPerf.keys().next().value;
+    if (primeraKey !== undefined) memoCalculosPerf.delete(primeraKey);
+  }
+  memoCalculosPerf.set(clave, { firma, valor });
+  return valor;
+}
+
+function obtenerFirmaPartidosPerf(partidos, sala, competiciones, incluirVivoMin = null) {
+  const list = Array.isArray(partidos) ? partidos : [];
+  let jugados = 0;
+  let hashGoles = 0;
+  let hashCronica = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const m = list[i];
+    if (!m) continue;
+    if (m.jugado === true) jugados += 1;
+    if (m.goles_local !== null && m.goles_local !== undefined) {
+      hashGoles = (hashGoles + Number(m.goles_local || 0) * ((i % 7) + 1) + Number(m.goles_visitante || 0) * ((i % 11) + 3)) | 0;
+    }
+    if (Array.isArray(m.cronica) && m.cronica.length > 0) {
+      hashCronica = (hashCronica + m.cronica.length) | 0;
+    }
+  }
+  const corte = typeof obtenerCorteJornadaOficial === 'function'
+    ? obtenerCorteJornadaOficial(sala, list, competiciones)
+    : { vivoOficialActivo: false, jornadaVivo: null, jornadaCorte: null };
+  const compsLen = Array.isArray(competiciones) ? competiciones.length : 0;
+  const campHash = (Array.isArray(competiciones) ? competiciones : [])
+    .map((c) => `${c?.id || ''}:${c?.campeon_club_id || ''}`)
+    .join(',');
+  return `v${memoPerfVersion}|s${sala?.id || ''}|t${sala?.temporada_actual || 1}|j${sala?.jornada_actual || 1}|p${list.length}|pj${jugados}|g${hashGoles}|c${hashCronica}|cl${compsLen}|ch${campHash}|vo${corte.vivoOficialActivo ? 1 : 0}|jv${corte.jornadaVivo ?? ''}|jc${corte.jornadaCorte ?? ''}|vm${incluirVivoMin ?? ''}`;
+}
+
+function obtenerFirmaJugadoresPerf(jugadores) {
+  const list = Array.isArray(jugadores) ? jugadores : [];
+  let hash = 0;
+  let conClub = 0;
+  let enMkt = 0;
+  let tit = 0;
+  let ret = 0;
+  let pub = 0;
+  for (let i = 0; i < list.length; i += 1) {
+    const j = list[i];
+    if (!j) continue;
+    if (j.club_id) conClub += 1;
+    if (j.en_mercado) enMkt += 1;
+    if (j.titular) tit += 1;
+    if (j.retirado) ret += 1;
+    if (j.publicado_mercado) pub += 1;
+    hash = (hash + Number(j.media || 0) * 3 + Number(j.edad || 0) * 5 + (Number(j.salario || 0) % 997) + (Number(j.valor || 0) % 991)) | 0;
+  }
+  return `v${memoPerfVersion}|n${list.length}|cc${conClub}|m${enMkt}|ti${tit}|r${ret}|pb${pub}|h${hash}`;
+}
+
 function calcularTablaAnualPrimera(
   competiciones = state.competiciones,
   participantes = state.participantes,
@@ -817,6 +887,8 @@ function calcularTablaAnualPrimera(
   partidos = state.partidos,
   temporada = state.sala?.temporada_actual || 1
 ) {
+  const firmaAnual = `${obtenerFirmaPartidosPerf(partidos, state.sala, competiciones)}|temp${temporada}|part${(participantes || []).length}|club${(clubes || []).length}`;
+  return memoizarCalculoPerf(`tabla_anual_${temporada}`, firmaAnual, () => {
   const compAp = (competiciones || []).find((c) => obtenerCodigoCompeticion(c) === 'TORNEO_APERTURA');
   const compCl = (competiciones || []).find((c) => obtenerCodigoCompeticion(c) === 'TORNEO_CLAUSURA');
   const compLeg = (competiciones || []).find((c) => obtenerCodigoCompeticion(c) === 'LIGA_PROFESIONAL');
@@ -911,6 +983,7 @@ function calcularTablaAnualPrimera(
     sudamericanaIds: Array.from(sudSet),
     peorAnualId: filas.length > 0 ? filas[filas.length - 1].club_id : null,
   };
+  });
 }
 
 function obtenerPromediosHistorialSala(sala = state.sala) {
@@ -925,9 +998,12 @@ function calcularTablaPromediosPrimera(
   clubes = state.clubes,
   partidos = state.partidos
 ) {
-  const tempAct = Number(sala?.temporada_actual || 1);
-  const anual = calcularTablaAnualPrimera(competiciones, participantes, clubes, partidos, tempAct);
   const hist = obtenerPromediosHistorialSala(sala);
+  const histKeys = Object.keys(hist).length;
+  const tempAct = Number(sala?.temporada_actual || 1);
+  const firmaProm = `${obtenerFirmaPartidosPerf(partidos, sala, competiciones)}|temp${tempAct}|part${(participantes || []).length}|club${(clubes || []).length}|hk${histKeys}`;
+  return memoizarCalculoPerf(`tabla_promedios_${tempAct}`, firmaProm, () => {
+  const anual = calcularTablaAnualPrimera(competiciones, participantes, clubes, partidos, tempAct);
   const filasProm = anual.filas.map((row) => {
     const prevRegs = Array.isArray(hist[row.club_id])
       ? hist[row.club_id].filter((r) => Number(r.temp || 0) < tempAct).slice(-2)
@@ -968,6 +1044,7 @@ function calcularTablaPromediosPrimera(
     descensoPromediosId: peorProm,
     descensoAnualId: peorAnual,
   };
+  });
 }
 
 const FORMACIONES = {
@@ -4139,6 +4216,7 @@ const state = {
   mercadoFiltroPresupuestoMax: 'TODOS',
   mercadoOportunidad: 'TODAS',
   mercadoPagina: 1,
+  mercadoSearchTimerId: null,
   alertaCarpetaMostradaSalaId: null,
   mercadoBusqueda: '',
   mercadoOrden: 'media_desc',
@@ -7155,27 +7233,41 @@ function construirCalendarioTemporada({ salaId, temporada, competiciones, clubes
 // CREACIÓN DE SALAS ASÍNCRONAS CON CLUBES HUMANOS ESTÁNDAR + REEMPLAZO EN 2ª DIV
 // ============================================================================
 let baseDatosCache = null;
+let baseDatosPromise = null;
 async function cargarBaseDatosExterna() {
   if (baseDatosCache) return baseDatosCache;
-  const res = await fetch('./base_datos.json', { cache: 'no-store' });
-  if (!res.ok) throw new Error('No se pudo cargar base_datos.json');
-  baseDatosCache = await res.json();
-  return baseDatosCache;
+  if (baseDatosPromise) return baseDatosPromise;
+  baseDatosPromise = fetch('./base_datos.json')
+    .then(async (res) => {
+      if (!res.ok) throw new Error('No se pudo cargar base_datos.json');
+      baseDatosCache = await res.json();
+      return baseDatosCache;
+    })
+    .catch((err) => {
+      baseDatosPromise = null;
+      throw err;
+    });
+  return baseDatosPromise;
 }
 
 let catalogoMundialCache = null;
+let catalogoMundialPromise = null;
 async function cargarCatalogoMundial() {
   if (catalogoMundialCache) return catalogoMundialCache;
-  try {
-    const res = await fetch('./catalogo_mundial.json', { cache: 'no-store' });
-    if (!res.ok) throw new Error('No se pudo cargar catalogo_mundial.json');
-    catalogoMundialCache = await res.json();
-    state.catalogo = catalogoMundialCache;
-    return catalogoMundialCache;
-  } catch (err) {
-    console.warn('Catálogo mundial no disponible:', err);
-    return { paises: [], clubes: [] };
-  }
+  if (catalogoMundialPromise) return catalogoMundialPromise;
+  catalogoMundialPromise = fetch('./catalogo_mundial.json')
+    .then(async (res) => {
+      if (!res.ok) throw new Error('No se pudo cargar catalogo_mundial.json');
+      catalogoMundialCache = await res.json();
+      state.catalogo = catalogoMundialCache;
+      return catalogoMundialCache;
+    })
+    .catch((err) => {
+      catalogoMundialPromise = null;
+      console.warn('Catálogo mundial no disponible:', err);
+      return { paises: [], clubes: [] };
+    });
+  return catalogoMundialPromise;
 }
 
 function catalogoClubPorCodigo(codigo) {
@@ -10446,6 +10538,10 @@ function calcularTablaDesdePartidos(compId, grupo = null, opts = {}) {
   const comp = (competiciones || []).find((c) => c.id === compId);
   if (!comp) return [];
 
+  const claveTabla = `tabla_${compId}_${grupo ?? 'ALL'}_${temporada}_${incluirEnVivo ? 1 : 0}_${ignorarCorteVivo ? 1 : 0}`;
+  const firmaTabla = `${obtenerFirmaPartidosPerf(partidos, sala, competiciones, incluirEnVivo ? minutoActual : null)}|part${(participantes || []).length}|temp${temporada}`;
+  return memoizarCalculoPerf(claveTabla, firmaTabla, () => {
+
   const mapFila = new Map();
   for (const p of participantes || []) {
     if (!p || p.competicion_id !== compId) continue;
@@ -10520,6 +10616,7 @@ function calcularTablaDesdePartidos(compId, grupo = null, opts = {}) {
   }
 
   return ordenarTabla(Array.from(mapFila.values()));
+  });
 }
 
 function obtenerEquiposLibresZona(comp, grupo, opts = {}) {
@@ -17494,6 +17591,7 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
     return;
   }
   quitarSalaOcultaLocal(salaId);
+  invalidarCacheCalculosPerf();
   const [mundoRaw, catalogo, packBase] = await Promise.all([
     db.cargarMundoCompleto(salaId),
     cargarCatalogoMundial(),
@@ -33951,6 +34049,8 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
   const liveIdsSet = new Set(vivoActivo && Array.isArray(tvCfg?.partido_ids) ? tvCfg.partido_ids : []);
   const minVivo = vivoActivo ? obtenerMinutoEnVivo(state.sala) : 90;
   const enVivoSinFin = vivoActivo && minVivo < 90;
+  const firmaStats = `${obtenerFirmaPartidosPerf(state.partidos, state.sala, state.competiciones, enVivoSinFin ? minVivo : null)}|${obtenerFirmaJugadoresPerf(state.jugadores)}|club${(state.clubes || []).length}|temp${tempObjetivo}|ev${enVivoSinFin ? 1 : 0}`;
+  return memoizarCalculoPerf(`stats_${compId}_${tempObjetivo}`, firmaStats, () => {
 
   const partidosComp = state.partidos.filter(
     (p) => p.competicion_id === compId && Number(p.temporada) === tempObjetivo && p.jugado
@@ -34045,6 +34145,7 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
     .filter((x) => x.mvps > 0 || x.notasCount > 0)
     .sort((a, b) => b.mvps - a.mvps || b.promedioNota - a.promedioNota || b.goles - a.goles);
   return resArr;
+  });
 }
 
 function renderCompeticiones() {
@@ -36194,31 +36295,34 @@ function renderPlantilla() {
     const ordenPl = String(state.plantillaOrden || 'default');
     const hayFiltroPlActivo = filtroPosPl !== 'TODOS' || filtroEdadPl !== 'TODAS' || ordenPl !== 'default';
 
-    const jugadoresLista = jugadores
-      .filter((j) => {
-        if (filtroPosPl !== 'TODOS' && j.posicion !== filtroPosPl) return false;
-        const ed = Number(j.edad || 0);
-        if (filtroEdadPl === 'SUB20' && ed > 20) return false;
-        if (filtroEdadPl === 'PRIME' && (ed < 21 || ed > 27)) return false;
-        if (filtroEdadPl === 'VET' && ed < 28) return false;
-        return true;
-      })
-      .slice()
-      .sort((a, b) => {
-        const vA = Number(a.valor || calcularValorJugador(a.media, a.edad));
-        const vB = Number(b.valor || calcularValorJugador(b.media, b.edad));
-        switch (ordenPl) {
-          case 'media_desc': return b.media - a.media || Number(b.titular) - Number(a.titular);
-          case 'media_asc': return a.media - b.media || Number(b.titular) - Number(a.titular);
-          case 'edad_asc': return Number(a.edad || 0) - Number(b.edad || 0) || b.media - a.media;
-          case 'edad_desc': return Number(b.edad || 0) - Number(a.edad || 0) || b.media - a.media;
-          case 'salario_desc': return Number(b.salario || 0) - Number(a.salario || 0) || b.media - a.media;
-          case 'salario_asc': return Number(a.salario || 0) - Number(b.salario || 0) || b.media - a.media;
-          case 'valor_desc': return vB - vA || b.media - a.media;
-          case 'valor_asc': return vA - vB || b.media - a.media;
-          default: return Number(b.titular) - Number(a.titular) || ordenPos[a.posicion] - ordenPos[b.posicion] || b.media - a.media;
-        }
-      });
+    const firmaPlantelLista = `${club?.id || ''}|${obtenerFirmaJugadoresPerf(jugadores)}|pos${filtroPosPl}|ed${filtroEdadPl}|ord${ordenPl}`;
+    const jugadoresLista = memoizarCalculoPerf(`plantel_lista_${club?.id || ''}`, firmaPlantelLista, () =>
+      jugadores
+        .filter((j) => {
+          if (filtroPosPl !== 'TODOS' && j.posicion !== filtroPosPl) return false;
+          const ed = Number(j.edad || 0);
+          if (filtroEdadPl === 'SUB20' && ed > 20) return false;
+          if (filtroEdadPl === 'PRIME' && (ed < 21 || ed > 27)) return false;
+          if (filtroEdadPl === 'VET' && ed < 28) return false;
+          return true;
+        })
+        .slice()
+        .sort((a, b) => {
+          const vA = Number(a.valor || calcularValorJugador(a.media, a.edad));
+          const vB = Number(b.valor || calcularValorJugador(b.media, b.edad));
+          switch (ordenPl) {
+            case 'media_desc': return b.media - a.media || Number(b.titular) - Number(a.titular);
+            case 'media_asc': return a.media - b.media || Number(b.titular) - Number(a.titular);
+            case 'edad_asc': return Number(a.edad || 0) - Number(b.edad || 0) || b.media - a.media;
+            case 'edad_desc': return Number(b.edad || 0) - Number(a.edad || 0) || b.media - a.media;
+            case 'salario_desc': return Number(b.salario || 0) - Number(a.salario || 0) || b.media - a.media;
+            case 'salario_asc': return Number(a.salario || 0) - Number(b.salario || 0) || b.media - a.media;
+            case 'valor_desc': return vB - vA || b.media - a.media;
+            case 'valor_asc': return vA - vB || b.media - a.media;
+            default: return Number(b.titular) - Number(a.titular) || ordenPos[a.posicion] - ordenPos[b.posicion] || b.media - a.media;
+          }
+        })
+    );
 
     cuerpoPlantilla = `
       ${
@@ -36743,11 +36847,39 @@ function renderMercado() {
 
   let cuerpoHtml = '';
 
-  const MERCADO_PAGE_SIZE = 20;
+  const MERCADO_PAGE_SIZE = 25;
   const ligaSegundaIdMkt = state.competiciones.find((c) => obtenerCodigoCompeticion(c) === 'PRIMERA_NACIONAL')?.id || null;
 
   if (state.mercadoSubtab === 'jugadores' || state.mercadoSubtab === 'libres') {
     const soloLibresTab = state.mercadoSubtab === 'libres';
+    const firmaMercadoBuscar = [
+      club.id,
+      soloLibresTab ? 'L' : 'J',
+      obtenerFirmaJugadoresPerf(state.jugadores),
+      `cat${clubesCatalogo.length}`,
+      `fic${fichados.size}`,
+      `ven${vendidos.length}`,
+      `pc${precontratosSet.size}`,
+      `pr${prestamosActivosSet.size}`,
+      `ori${state.mercadoFiltroOrigen}`,
+      `pa${state.mercadoFiltroPais}`,
+      `dv${state.mercadoFiltroDivision}`,
+      `dp${state.mercadoFiltroDisponibilidad}`,
+      `ps${state.mercadoFiltroPos}`,
+      `ed${state.mercadoFiltroEdad}`,
+      `mm${state.mercadoFiltroMediaMin}`,
+      `op${state.mercadoOportunidad}`,
+      `pm${state.mercadoFiltroPresupuestoMax === 'DENTRO_DISP' ? `D_${Math.round(disponibleClub)}` : state.mercadoFiltroPresupuestoMax}`,
+      `q${state.mercadoBusqueda.trim().toLowerCase()}`,
+      `rl${state.mercadoFiltroRol}`,
+      `pe${state.mercadoFiltroPersonalidad}`,
+      `vl${state.mercadoFiltroVelMin}`,
+      `al${state.mercadoFiltroAltMin}`,
+      `tc${state.mercadoFiltroTecMin}`,
+      `or${state.mercadoOrden}`,
+    ].join('|');
+
+    const lista = memoizarCalculoPerf(`mercado_buscar_${soloLibresTab ? 'libres' : 'todos'}`, firmaMercadoBuscar, () => {
     const locales = state.jugadores
       .filter((j) =>
         !j.retirado &&
@@ -36936,6 +37068,8 @@ function renderMercado() {
     if (state.mercadoOrden === 'valor_asc') lista.sort((a, b) => (a._esLibre ? 0 : a.valor) - (b._esLibre ? 0 : b.valor) || b.media - a.media);
     else if (state.mercadoOrden === 'edad_asc') lista.sort((a, b) => a.edad - b.edad || b.media - a.media);
     else lista.sort((a, b) => b.media - a.media || a.valor - b.valor);
+      return lista;
+    });
 
     const totalEncontrados = lista.length;
     const totalPaginas = Math.max(1, Math.ceil(totalEncontrados / MERCADO_PAGE_SIZE));
@@ -38248,14 +38382,23 @@ function renderMercado() {
   const inpBuscar = document.getElementById('inp-mkt-buscar');
   if (inpBuscar) {
     inpBuscar.oninput = (e) => {
-      state.mercadoBusqueda = e.target.value;
+      const val = e.target.value;
+      const caretPos = typeof e.target.selectionStart === 'number' ? e.target.selectionStart : val.length;
+      state.mercadoBusqueda = val;
       state.mercadoPagina = 1;
-      renderMercado();
-      const inp = document.getElementById('inp-mkt-buscar');
-      if (inp) {
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
+      if (state.mercadoSearchTimerId) {
+        window.clearTimeout(state.mercadoSearchTimerId);
       }
+      state.mercadoSearchTimerId = window.setTimeout(() => {
+        state.mercadoSearchTimerId = null;
+        renderMercado();
+        const inp = document.getElementById('inp-mkt-buscar');
+        if (inp) {
+          inp.focus();
+          const pos = Math.min(caretPos, inp.value.length);
+          try { inp.setSelectionRange(pos, pos); } catch {}
+        }
+      }, 300);
     };
   }
 
@@ -38363,6 +38506,10 @@ function renderMercado() {
       state.mercadoFiltroPresupuestoMax = 'TODOS';
       state.mercadoOportunidad = 'TODAS';
       state.mercadoBusqueda = '';
+      if (state.mercadoSearchTimerId) {
+        window.clearTimeout(state.mercadoSearchTimerId);
+        state.mercadoSearchTimerId = null;
+      }
       state.mercadoPagina = 1;
       renderMercado();
     };
