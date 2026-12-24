@@ -307,7 +307,215 @@ export type PlantelSubtab =
   | 'entrenamiento'
   | 'parte_medico'
   | 'altas_cesiones'
+  | 'informe_dt'
   | 'promesas';
+export type CapaCompeticion = 'ACTIVA' | 'LIVIANA';
+
+export const CUPOS_CONMEBOL_LIBERTADORES = [
+  { pais: 'Brasil', directos: 5, previos: 1, total: 6 },
+  { pais: 'Argentina', directos: 5, previos: 1, total: 6 },
+  { pais: 'Uruguay', directos: 2, previos: 1, total: 3 },
+  { pais: 'Colombia', directos: 2, previos: 1, total: 3 },
+  { pais: 'Chile', directos: 2, previos: 1, total: 3 },
+  { pais: 'Paraguay', directos: 2, previos: 1, total: 3 },
+  { pais: 'Ecuador', directos: 2, previos: 1, total: 3 },
+  { pais: 'Perú', directos: 1, previos: 1, total: 2 },
+  { pais: 'Bolivia', directos: 1, previos: 1, total: 2 },
+  { pais: 'Venezuela', directos: 1, previos: 0, total: 1 },
+] as const;
+
+export const CUPOS_CONMEBOL_SUDAMERICANA = CUPOS_CONMEBOL_LIBERTADORES;
+
+export const CUPOS_MUNDIAL_CONFEDERACIONES = [
+  { confederacion: 'UEFA', total: 12 },
+  { confederacion: 'CONMEBOL', total: 6 },
+  { confederacion: 'Concacaf', total: 4 },
+  { confederacion: 'AFC', total: 4 },
+  { confederacion: 'CAF', total: 4 },
+  { confederacion: 'OFC', total: 1 },
+  { confederacion: 'Anfitrión', total: 1 },
+] as const;
+
+export const PREMIOS_COPAS_INTERNACIONALES = {
+  COPA_LIBERTADORES: { CLASIFICACION: 650000, OCTAVOS: 1100000, CUARTOS: 1800000, SEMIFINAL: 2400000, FINAL: 3500000, CAMPEON: 6500000 },
+  COPA_SUDAMERICANA: { CLASIFICACION: 400000, OCTAVOS: 600000, CUARTOS: 950000, SEMIFINAL: 1350000, FINAL: 2000000, CAMPEON: 3800000 },
+  MUNDIAL_DE_CLUBES: { CLASIFICACION: 1000000, OCTAVOS: 1500000, CUARTOS: 2500000, SEMIFINAL: 4000000, FINAL: 6000000, CAMPEON: 10000000 },
+} as const;
+
+export function evaluarCapaCompeticion(
+  codigoComp: string,
+  participantes: Array<{ es_humano?: boolean }> = []
+): CapaCompeticion {
+  const cod = String(codigoComp || '').trim().toUpperCase();
+  if (cod === 'TORNEO_APERTURA' || cod === 'TORNEO_CLAUSURA' || cod === 'LIGA_PROFESIONAL') {
+    return 'ACTIVA';
+  }
+  return participantes.some((p) => Boolean(p?.es_humano)) ? 'ACTIVA' : 'LIVIANA';
+}
+
+export interface LigaMundoFila {
+  codigo: string;
+  nombre: string;
+  ciudad?: string;
+  pais?: string;
+  division: 'PRIMERA' | 'SEGUNDA';
+  pj: number;
+  pg: number;
+  pe: number;
+  pp: number;
+  gf: number;
+  gc: number;
+  dg: number;
+  pts: number;
+}
+
+export interface LigaMundoPaisResumen {
+  codigo: string;
+  nombre: string;
+  nombre_segunda?: string;
+  pais: string;
+  campeon_nombre: string;
+  campeon_segunda_nombre?: string;
+  tabla_primera: LigaMundoFila[];
+  tabla_segunda: LigaMundoFila[];
+}
+
+export function generarTablaLigaMundoExacta(
+  filasBase: Array<{ codigo: string; nombre: string; ciudad?: string; pais?: string; division?: string; pj?: number; pg?: number; pe?: number; gf?: number; gc?: number }>
+): LigaMundoFila[] {
+  return filasBase
+    .map((r) => {
+      const pj = Math.max(0, Math.round(Number(r.pj ?? 30)));
+      const pg = Math.max(0, Math.min(pj, Math.round(Number(r.pg ?? 0))));
+      const pe = Math.max(0, Math.min(pj - pg, Math.round(Number(r.pe ?? 0))));
+      const pp = pj - pg - pe;
+      const gf = Math.max(0, Math.round(Number(r.gf ?? pg * 2 + pe)));
+      const gc = Math.max(0, Math.round(Number(r.gc ?? pp * 2 + pe)));
+      return {
+        codigo: r.codigo,
+        nombre: r.nombre,
+        ciudad: r.ciudad,
+        pais: r.pais,
+        division: String(r.division || 'PRIMERA').toUpperCase() === 'SEGUNDA' ? 'SEGUNDA' as const : 'PRIMERA' as const,
+        pj,
+        pg,
+        pe,
+        pp,
+        gf,
+        gc,
+        dg: gf - gc,
+        pts: pg * 3 + pe,
+      };
+    })
+    .sort((a, b) => b.pts - a.pts || b.dg - a.dg || b.gf - a.gf);
+}
+
+export interface TorneoReservaFila {
+  club_id: string;
+  nombre: string;
+  es_humano?: boolean;
+  pj: number;
+  pg: number;
+  pe: number;
+  pp: number;
+  gf: number;
+  gc: number;
+  dg: number;
+  pts: number;
+}
+
+export interface TorneoReservaEstado {
+  temporada: number;
+  modo: CapaCompeticion;
+  actualizado_receso: string;
+  divisiones: {
+    PRIMERA: TorneoReservaFila[];
+    PRIMERA_NACIONAL: TorneoReservaFila[];
+    PRIMERA_B_FEDERAL: TorneoReservaFila[];
+  };
+}
+
+export interface InformeDtSubirItem {
+  id: string;
+  nombre: string;
+  posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
+  edad: number;
+  media: number;
+  objetivo: 'Convocado' | 'Titular';
+  comentario: string;
+}
+
+export interface InformeDtSalirItem {
+  id: string;
+  nombre: string;
+  posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
+  edad: number;
+  media: number;
+  recomendacion: 'Venta' | 'Cesión' | 'No renovar';
+  comentario: string;
+}
+
+export interface InformeDtResumen {
+  receso: string;
+  para_subir: InformeDtSubirItem[];
+  para_salir: InformeDtSalirItem[];
+}
+
+export function calcularInformeDT(
+  jugadores: JugadorPlantelResumen[],
+  receso = 'Actual'
+): InformeDtResumen {
+  const paraSubir: InformeDtSubirItem[] = jugadores
+    .filter((j) => j.grupo_plantel === 'RESERVA' || (Number(j.edad || 99) <= 21 && !j.titular))
+    .map((j) => {
+      const pot = Number((j.atributos as Record<string, unknown> | null)?.potencial ?? j.media);
+      const prog = Math.max(0, pot - j.media);
+      const xpRes = Number((j.atributos as Record<string, unknown> | null)?.xp_reserva ?? 0);
+      const objetivo: 'Convocado' | 'Titular' = j.media >= 70 ? 'Titular' : 'Convocado';
+      return {
+        id: j.id,
+        nombre: j.nombre,
+        posicion: j.posicion,
+        edad: j.edad,
+        media: j.media,
+        objetivo,
+        comentario: `Proyección +${prog} POT${xpRes > 0 ? ` · ${xpRes} XP en Reserva` : ''}. Listo para ${objetivo}.`,
+      };
+    })
+    .slice(0, 6);
+
+  const paraSalir: InformeDtSalirItem[] = jugadores
+    .map((j): InformeDtSalirItem | null => {
+      const sal = Number(j.salario || 0);
+      const aniosC = Number((j.atributos as Record<string, unknown> | null)?.anios_contrato ?? 2);
+      const sinCont = !j.titular && j.grupo_plantel === 'RESERVA';
+      const ciclo = j.edad >= 31 && j.media <= 73;
+      const corto = aniosC <= 1;
+      const salAlto = sal > 0 && j.media > 0 && sal / j.media >= 2800;
+      if (!sinCont && !ciclo && !corto && !salAlto) return null;
+      const razones: string[] = [];
+      if (sinCont) razones.push('sin continuidad');
+      if (salAlto) razones.push('sueldo alto para su media');
+      if (ciclo) razones.push('ciclo cumplido');
+      if (corto) razones.push('contrato corto');
+      const recomendacion: 'Venta' | 'Cesión' | 'No renovar' =
+        corto && j.edad >= 30 ? 'No renovar' : j.edad <= 23 && sinCont ? 'Cesión' : 'Venta';
+      return {
+        id: j.id,
+        nombre: j.nombre,
+        posicion: j.posicion,
+        edad: j.edad,
+        media: j.media,
+        recomendacion,
+        comentario: `${razones.slice(0, 2).join(', ')}. Recomendación: ${recomendacion}.`,
+      };
+    })
+    .filter((x): x is InformeDtSalirItem => x !== null)
+    .slice(0, 6);
+
+  return { receso, para_subir: paraSubir, para_salir: paraSalir };
+}
+
 export type GrupoPlantel = 'TITULAR' | 'CONVOCADO' | 'RESERVA';
 export type PlantelFiltroGrupo = 'TODOS' | GrupoPlantel;
 export const CUPO_TITULARES_MAX = 11;
@@ -2146,6 +2354,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                   { id: 'entrenamiento', label: 'Entrenamiento' },
                   { id: 'parte_medico', label: 'Parte Médico' },
                   { id: 'altas_cesiones', label: 'Altas y Cesiones' },
+                  { id: 'informe_dt', label: 'Informe DT' },
                   { id: 'promesas', label: 'Promesas' },
                 ] as Array<{ id: PlantelSubtab; label: string }>).map((st) => (
                   <button
@@ -2156,6 +2365,8 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                       plantelSubtab === st.id
                         ? st.id === 'altas_cesiones'
                           ? 'bg-sky-600 text-white'
+                          : st.id === 'informe_dt'
+                          ? 'bg-indigo-600 text-white'
                           : st.id === 'promesas'
                           ? 'bg-amber-500 text-slate-950'
                           : 'bg-emerald-600 text-white'
@@ -2291,6 +2502,62 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                     )}
                   </div>
                 </div>
+              ) : plantelSubtab === 'informe_dt' ? (
+                (() => {
+                  const inf = calcularInformeDT(plantelConGrupoMemo, 'Receso Actual');
+                  return (
+                    <div className="space-y-3">
+                      <div className="rounded-xl border border-indigo-500/30 bg-[#141d2b] p-3">
+                        <h3 className="text-sm font-bold text-white">Informe DT</h3>
+                        <p className="text-[11px] text-slate-400">Actualizado al receso: {inf.receso}</p>
+                      </div>
+                      <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                        <div className="rounded-xl border border-emerald-500/25 bg-[#141d2b] p-3 space-y-2">
+                          <h4 className="text-xs font-bold text-emerald-300">1. Para subir desde Reserva / Promesas</h4>
+                          {inf.para_subir.length === 0 ? (
+                            <p className="text-xs text-slate-400">Sin juveniles destacados en Reserva por ahora.</p>
+                          ) : (
+                            inf.para_subir.map((it) => (
+                              <button
+                                key={it.id}
+                                type="button"
+                                onClick={() => {
+                                  const match = plantelConGrupoMemo.find((p) => p.id === it.id);
+                                  if (match) setFichaActiva(match);
+                                }}
+                                className="w-full rounded-lg border border-white/10 bg-black/25 p-2.5 text-left text-xs hover:border-emerald-400/45"
+                              >
+                                <p className="font-semibold text-white">{it.nombre} · {it.posicion} · {it.edad}a · MED {it.media} · <span className="text-emerald-300">Subir a {it.objetivo}</span></p>
+                                <p className="text-[11px] text-slate-300">{it.comentario}</p>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                        <div className="rounded-xl border border-rose-500/25 bg-[#141d2b] p-3 space-y-2">
+                          <h4 className="text-xs font-bold text-rose-300">2. Para salir del plantel principal</h4>
+                          {inf.para_salir.length === 0 ? (
+                            <p className="text-xs text-slate-400">Sin salidas prioritarias recomendadas por el DT.</p>
+                          ) : (
+                            inf.para_salir.map((it) => (
+                              <button
+                                key={it.id}
+                                type="button"
+                                onClick={() => {
+                                  const match = plantelConGrupoMemo.find((p) => p.id === it.id);
+                                  if (match) setFichaActiva(match);
+                                }}
+                                className="w-full rounded-lg border border-white/10 bg-black/25 p-2.5 text-left text-xs hover:border-rose-400/45"
+                              >
+                                <p className="font-semibold text-white">{it.nombre} · {it.posicion} · {it.edad}a · MED {it.media} · <span className="text-amber-300">{it.recomendacion}</span></p>
+                                <p className="text-[11px] text-slate-300">{it.comentario}</p>
+                              </button>
+                            ))
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()
               ) : (
                 <>
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
