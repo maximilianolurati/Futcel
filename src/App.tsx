@@ -595,7 +595,9 @@ export interface ResumenInicioDatos {
   calendario?: CalendarioHibridoEstado | null;
   mi_calendario?: CompromisoCalendarioUnificado[] | null;
   presencia_diaria?: PresenciaDiariaEstado | null;
+  vivo_actual?: TransmisionVivoConfig | null;
   transmision_vivo?: TransmisionVivoConfig | null;
+  avanzando_lock_hasta?: string | null;
   asistencia_sala?: { listos?: number | null; total?: number | null } | null;
   presencia_usuarios?: PresenciaUsuarioSala[] | null;
   cierres_competiciones?: CierreCompeticionActa[] | null;
@@ -635,6 +637,8 @@ export interface AuthGateProps {
 interface ErrorBoundaryProps {
   children: ReactNode;
   onReload?: () => void;
+  fallbackTitle?: string;
+  buttonLabel?: string;
 }
 
 interface ErrorBoundaryState {
@@ -676,7 +680,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             Error de renderizado en pantalla
           </p>
           <h2 className="text-lg font-bold text-white">
-            No se pudo cargar esta vista con los datos actuales
+            {this.props.fallbackTitle || 'No se pudo cargar esta vista con los datos actuales'}
           </h2>
           <p className="text-xs font-mono text-rose-200 bg-black/30 rounded-xl p-3 border border-rose-500/20 break-words">
             {this.state.errorMessage || 'Error desconocido'}
@@ -686,7 +690,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             onClick={this.handleRecargar}
             className="min-h-[44px] px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
           >
-            Recargar datos
+            {this.props.buttonLabel || 'Recargar datos'}
           </button>
         </div>
       );
@@ -694,6 +698,201 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
     return this.props.children;
   }
+}
+
+export function crearClaveIdempotenciaOferta(
+  clubOferenteId: string,
+  jugadorId: string,
+  tipoOperacion: string,
+  jornadaActual: number
+): string {
+  return `${String(clubOferenteId || 'club')}_${String(jugadorId || 'jug')}_${String(tipoOperacion || 'OFERTA').toUpperCase()}_${Number(jornadaActual || 1)}`;
+}
+
+export interface SupabaseUpdateQueryResult {
+  data?: Record<string, unknown> | null;
+  error?: { message?: string; code?: string } | null;
+}
+
+export async function ejecutarAvanceUnaJornadaSegura(params: {
+  salaId: string;
+  jornadaActual: number;
+  intervaloMin?: number;
+  configActual?: Record<string, unknown> | null;
+  partidosJornada?: Array<{ id: string }>;
+  esPretemporada?: boolean;
+  temporada?: number;
+  actualizarSalaCondicional: (payload: {
+    id: string;
+    jornadaActualEsperada: number;
+    cambios: Record<string, unknown>;
+  }) => Promise<SupabaseUpdateQueryResult>;
+  simularUnicaJornada: (siguienteJornada: number) => Promise<Array<{ id: string }>>;
+}): Promise<{ ok: boolean; motivo?: string; siguienteJornada?: number; vivoActual?: TransmisionVivoConfig }> {
+  const {
+    salaId,
+    jornadaActual,
+    intervaloMin = 120,
+    configActual,
+    esPretemporada = false,
+    temporada = 1,
+    actualizarSalaCondicional,
+    simularUnicaJornada,
+  } = params;
+
+  const cfg = configActual && typeof configActual === 'object' ? { ...configActual } : {};
+  const vivoPrev = (cfg.vivo_actual || cfg.transmision_vivo) as TransmisionVivoConfig | undefined;
+  if (vivoPrev && vivoPrev.activa !== false) {
+    const inicioPrev = Number(vivoPrev.inicio_ms || vivoPrev.iniciada_en_ms || 0);
+    const durPrev = Math.max(1000, Number(vivoPrev.duracion_ms || 90000));
+    if (inicioPrev > 0 && Date.now() - inicioPrev < durPrev) {
+      return { ok: false, motivo: 'Hay una transmisión en vivo abierta sin llegar al minuto 90.' };
+    }
+  }
+
+  const lockPrevIso = typeof cfg.avanzando_lock_hasta === 'string' ? cfg.avanzando_lock_hasta : '';
+  const lockPrevTs = lockPrevIso ? Date.parse(lockPrevIso) : NaN;
+  if (Number.isFinite(lockPrevTs) && lockPrevTs > Date.now()) {
+    return { ok: false, motivo: 'Ya hay un avance de jornada en curso.' };
+  }
+
+  // Regla dura: constante literal +1 jornada por ejecución (sin saltos ni bucles).
+  const siguienteJornada = jornadaActual + 1;
+  const ahoraMs = Date.now();
+  const intervaloSafe = Math.max(15, Math.min(120, Math.round(Number(intervaloMin || 120))));
+  const proximoTickFuturoIso = new Date(ahoraMs + intervaloSafe * 60000).toISOString();
+  const lockHastaIso = new Date(ahoraMs + 60000).toISOString();
+
+  const calPrev = cfg.calendario && typeof cfg.calendario === 'object' ? (cfg.calendario as Record<string, unknown>) : {};
+  const cfgLock = {
+    ...cfg,
+    avanzando_lock_hasta: lockHastaIso,
+    calendario: {
+      ...calPrev,
+      intervalo_min: intervaloSafe,
+      proximo_tick_en: proximoTickFuturoIso,
+    },
+  };
+
+  // Paso 1: mover proximo_tick_en al futuro desde Date.now() y tomar candado de 60s exigiendo jornada_actual === jornadaActual
+  const lockRes = await actualizarSalaCondicional({
+    id: salaId,
+    jornadaActualEsperada: jornadaActual,
+    cambios: { config_competiciones: cfgLock },
+  });
+  if (lockRes?.error || !lockRes?.data) {
+    return { ok: false, motivo: 'No se pudo bloquear la jornada (posible avance concurrente).' };
+  }
+
+  try {
+    // Paso 2: simular exactamente esa única jornada
+    const partidosSimulados = await simularUnicaJornada(siguienteJornada);
+    const nowVivo = Date.now();
+    const idsPartidos = Array.isArray(partidosSimulados)
+      ? partidosSimulados.map((p) => String(p?.id || '')).filter(Boolean)
+      : [];
+    const vivoActual: TransmisionVivoConfig = {
+      id: `${esPretemporada ? 'pre' : 'ofi'}_T${temporada}_J${jornadaActual}_${nowVivo}`,
+      activa: true,
+      es_pretemporada: esPretemporada,
+      temporada,
+      jornada: jornadaActual,
+      minuto_inicial: 0,
+      inicio_ms: nowVivo,
+      iniciada_en_ms: nowVivo,
+      duracion_ms: 90000,
+      partido_ids: idsPartidos,
+    };
+
+    const cfgFinal = {
+      ...cfgLock,
+      avanzando_lock_hasta: null,
+      horario_proxima_fecha: null,
+      vivo_actual: vivoActual,
+      transmision_vivo: vivoActual,
+    };
+
+    await actualizarSalaCondicional({
+      id: salaId,
+      jornadaActualEsperada: jornadaActual,
+      cambios: {
+        jornada_actual: siguienteJornada,
+        config_competiciones: cfgFinal,
+      },
+    });
+
+    return { ok: true, siguienteJornada, vivoActual };
+  } finally {
+    await actualizarSalaCondicional({
+      id: salaId,
+      jornadaActualEsperada: siguienteJornada,
+      cambios: {
+        config_competiciones: {
+          ...cfgLock,
+          avanzando_lock_hasta: null,
+        },
+      },
+    }).catch(() => {});
+  }
+}
+
+export function PanelVivoSeguro({
+  vivo,
+  mapaCalor,
+  xg,
+  incidencias,
+  escudoLocal,
+  escudoVisitante,
+  onVolverResumen,
+}: {
+  vivo?: TransmisionVivoConfig | null;
+  mapaCalor?: MapaCalorVivo | null;
+  xg?: ResumenXgPartido | null;
+  incidencias?: Array<{ min?: number; texto?: string }> | null;
+  escudoLocal?: string | null;
+  escudoVisitante?: string | null;
+  onVolverResumen: () => void;
+}) {
+  const pesosSeguros = Array.isArray(mapaCalor?.pesos) && mapaCalor.pesos.length === 3 ? mapaCalor.pesos : [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  const incSeguras = Array.isArray(incidencias) ? incidencias.filter(Boolean) : [];
+  const xgL = Number.isFinite(Number(xg?.xg_local)) ? Number(xg?.xg_local).toFixed(2) : '0.00';
+  const xgV = Number.isFinite(Number(xg?.xg_visitante)) ? Number(xg?.xg_visitante).toFixed(2) : '0.00';
+  const inicioMs = Number(vivo?.inicio_ms || vivo?.iniciada_en_ms || 0);
+  const durMs = Math.max(1000, Number(vivo?.duracion_ms || 90000));
+  const minAct = inicioMs > 0 ? Math.max(0, Math.min(90, Math.floor(((Date.now() - inicioMs) / durMs) * 90))) : 0;
+
+  return (
+    <div className="p-4 rounded-2xl bg-[#141d2b] border border-rose-500/40 space-y-3 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0">
+          {escudoLocal ? <img src={escudoLocal} alt="Local" className="w-6 h-6 object-contain rounded" /> : null}
+          <span className="font-bold text-rose-300 truncate">
+            {vivo?.es_pretemporada ? `Pretemporada J${vivo?.jornada || 1}/5` : `Jornada ${vivo?.jornada || 1}`} · {minAct}&apos; / 90&apos;
+          </span>
+          {escudoVisitante ? <img src={escudoVisitante} alt="Visitante" className="w-6 h-6 object-contain rounded" /> : null}
+        </div>
+        <button
+          type="button"
+          onClick={onVolverResumen}
+          className="min-h-[34px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-100 text-[11px] font-semibold shrink-0"
+        >
+          Volver a Resumen
+        </button>
+      </div>
+      <div className="grid grid-cols-3 gap-1">
+        {pesosSeguros.map((fila, rIdx) =>
+          (Array.isArray(fila) ? fila : [0, 0, 0]).map((val, cIdx) => (
+            <div key={`${rIdx}-${cIdx}`} className="p-2 rounded-lg bg-black/30 text-center font-mono text-[10px] text-slate-200">
+              {Number.isFinite(Number(val)) ? Math.round(Number(val)) : 0}
+            </div>
+          ))
+        )}
+      </div>
+      <p className="text-[11px] text-emerald-300 font-mono">
+        xG: {xgL} vs {xgV} · Incidencias: {incSeguras.length}
+      </p>
+    </div>
+  );
 }
 
 function formatearRestanteSegundos(iso?: string | null): string {
@@ -760,7 +959,7 @@ export function PanelInicioSeguro({
   const eventos = Array.isArray(safe?.eventos) ? safe.eventos : [];
   const boletin = [...noticias, ...eventos].filter(Boolean);
 
-  const transmisionVivo = safe?.transmision_vivo || null;
+  const transmisionVivo = safe?.vivo_actual || safe?.transmision_vivo || null;
   const vivoActivoPanel = Boolean(
     transmisionVivo &&
       transmisionVivo.activa !== false &&
@@ -1039,9 +1238,136 @@ export function PanelInicioSeguro({
 export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGateProps) {
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
+  const [inicioSubtab, setInicioSubtab] = useState<'resumen' | 'pretemporada_vivo' | 'correos_dt'>('resumen');
   const [toastPresencia, setToastPresencia] = useState<string | null>(null);
+  const [enviandoOferta, setEnviandoOferta] = useState<boolean>(false);
+  const [avisoRedMercado, setAvisoRedMercado] = useState<string | null>(null);
+  const [correosLocal, setCorreosLocal] = useState<CorreoVestuarioDT[]>(
+    Array.isArray(inicioDatos?.correos_vestuario) ? inicioDatos.correos_vestuario : []
+  );
   const presenciaVerificadaRef = useRef<Set<string>>(new Set());
+  const avanceEnCursoRef = useRef<boolean>(false);
+  const enviandoOfertaRef = useRef<boolean>(false);
+  const clavesIdempotenciaRef = useRef<Record<string, string>>({});
+  const respondiendoCorreoRef = useRef<Set<string>>(new Set());
   const usuarioEsAdminAprobado = Boolean(perfil?.es_admin ?? false);
+
+  useEffect(() => {
+    setCorreosLocal(Array.isArray(inicioDatos?.correos_vestuario) ? inicioDatos.correos_vestuario : []);
+  }, [inicioDatos?.correos_vestuario]);
+
+  // Si vivo_actual está activo sin haber llegado al minuto 90, abrir siempre Inicio -> Pretemp. / Vivo en minuto 0
+  useEffect(() => {
+    const vivo = inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo || null;
+    if (!vivo || vivo.activa === false) return;
+    const inicioMs = Number(vivo.inicio_ms || vivo.iniciada_en_ms || 0);
+    const durMs = Math.max(1000, Number(vivo.duracion_ms || 90000));
+    if (inicioMs > 0 && Date.now() - inicioMs < durMs) {
+      setTab('resumen');
+      setInicioSubtab('pretemporada_vivo');
+    }
+  }, [inicioDatos?.vivo_actual?.id, inicioDatos?.transmision_vivo?.id]);
+
+  // Helper protegido de avance de jornada (+1 estricto con ref local en try/finally)
+  const ejecutarAvanceLocalProtegido = async (
+    accion: () => Promise<void>
+  ): Promise<boolean> => {
+    if (avanceEnCursoRef.current) return false;
+    const vivo = inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo || null;
+    if (vivo && vivo.activa !== false) {
+      const ini = Number(vivo.inicio_ms || vivo.iniciada_en_ms || 0);
+      const dur = Math.max(1000, Number(vivo.duracion_ms || 90000));
+      if (ini > 0 && Date.now() - ini < dur) {
+        setTab('resumen');
+        setInicioSubtab('pretemporada_vivo');
+        return false;
+      }
+    }
+    avanceEnCursoRef.current = true;
+    try {
+      await accion();
+      return true;
+    } finally {
+      avanceEnCursoRef.current = false;
+    }
+  };
+
+  // Helper idempotente para ofertas, contraofertas y publicaciones en Mercado
+  const enviarOfertaConIdempotencia = async (params: {
+    formScope: string;
+    jugadorId: string;
+    tipoOperacion: string;
+    enviar: (claveIdempotencia: string) => Promise<void>;
+  }): Promise<boolean> => {
+    if (enviandoOfertaRef.current || enviandoOferta) return false;
+    const clubId = inicioDatos?.club_id || 'club';
+    const jornadaAct = Number(inicioDatos?.jornada_actual || 1);
+    const clave =
+      clavesIdempotenciaRef.current[params.formScope] ||
+      crearClaveIdempotenciaOferta(clubId, params.jugadorId, params.tipoOperacion, jornadaAct);
+    clavesIdempotenciaRef.current[params.formScope] = clave;
+
+    enviandoOfertaRef.current = true;
+    setEnviandoOferta(true);
+    setAvisoRedMercado(null);
+    try {
+      await params.enviar(clave);
+      delete clavesIdempotenciaRef.current[params.formScope];
+      return true;
+    } catch {
+      setAvisoRedMercado('Sin respuesta de red, reintentá');
+      return false;
+    } finally {
+      enviandoOfertaRef.current = false;
+      setEnviandoOferta(false);
+    }
+  };
+
+  // Respuesta optimista instantánea para Correos DT (actualiza únicamente correos_vestuario del club actual)
+  const responderCorreoDTOptimista = async (
+    correoId: string,
+    accion: AccionCorreoVestuarioDT,
+    persistirCorreosClub?: (clubId: string, correosUpd: CorreoVestuarioDT[]) => Promise<void>
+  ) => {
+    if (!correoId || respondiendoCorreoRef.current.has(correoId)) return;
+    const clubId = inicioDatos?.club_id || '';
+    const idx = correosLocal.findIndex((c) => c?.id === correoId);
+    if (idx === -1 || correosLocal[idx]?.respondido) return;
+
+    respondiendoCorreoRef.current.add(correoId);
+    const prevLista = correosLocal.map((c) => ({ ...c }));
+    const etiqueta =
+      accion === 'SATISFECHO'
+        ? '«Satisfecho»'
+        : accion === 'ANIMAR'
+        ? '«Animar»'
+        : accion === 'EXIGIR_MAS'
+        ? '«Exigir más»'
+        : '«Charla privada»';
+
+    const nextLista = correosLocal.map((c) =>
+      c.id === correoId
+        ? {
+            ...c,
+            respondido: true,
+            respuesta: etiqueta,
+            efecto_resumen: 'Ajuste de moral/armonía aplicado al instante.',
+          }
+        : c
+    );
+    setCorreosLocal(nextLista);
+
+    try {
+      if (persistirCorreosClub && clubId) {
+        await persistirCorreosClub(clubId, nextLista);
+      }
+    } catch {
+      setCorreosLocal(prevLista);
+      setToastPresencia('Sin respuesta de red, reintentá la respuesta al DT.');
+    } finally {
+      respondiendoCorreoRef.current.delete(correoId);
+    }
+  };
 
   useEffect(() => {
     const pd = inicioDatos?.presencia_diaria;
@@ -1079,7 +1405,13 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   }
 
   return (
-    <div data-auth-mode={modo} data-admin={usuarioEsAdminAprobado ? 'true' : 'false'} className="hidden">
+    <div
+      data-auth-mode={modo}
+      data-admin={usuarioEsAdminAprobado ? 'true' : 'false'}
+      data-enviando-oferta={enviandoOferta ? 'true' : 'false'}
+      data-inicio-subtab={inicioSubtab}
+      className="hidden"
+    >
       <header className="h-14 flex items-center justify-between px-4">
         <div className="font-bold text-white truncate">{inicioDatos?.club_nombre || 'FutCel'}</div>
         <nav className="hidden md:flex items-center gap-1">
@@ -1092,8 +1424,46 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       </header>
       <main>
         <ErrorBoundary onReload={onRecargarDatos}>
-          {tab === 'resumen' ? (
-            <PanelInicioSeguro datos={inicioDatos} usuarioEsAdminAprobado={usuarioEsAdminAprobado} />
+          {tab === 'resumen' && inicioSubtab === 'pretemporada_vivo' ? (
+            <ErrorBoundary
+              fallbackTitle="No se pudo mostrar el partido en vivo"
+              buttonLabel="Volver a Resumen"
+              onReload={() => setInicioSubtab('resumen')}
+            >
+              <PanelVivoSeguro
+                vivo={inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo}
+                mapaCalor={inicioDatos?.mapa_calor_vivo}
+                xg={inicioDatos?.xg_ultimo_partido}
+                incidencias={[]}
+                onVolverResumen={() => setInicioSubtab('resumen')}
+              />
+            </ErrorBoundary>
+          ) : tab === 'resumen' ? (
+            <PanelInicioSeguro datos={{ ...inicioDatos, correos_vestuario: correosLocal }} usuarioEsAdminAprobado={usuarioEsAdminAprobado} />
+          ) : tab === 'mercado' ? (
+            <div className="p-4 space-y-2">
+              {avisoRedMercado ? <p className="text-xs text-rose-300">{avisoRedMercado}</p> : null}
+              <button
+                type="button"
+                disabled={enviandoOferta}
+                onClick={() =>
+                  void enviarOfertaConIdempotencia({
+                    formScope: 'default',
+                    jugadorId: 'default',
+                    tipoOperacion: 'OFERTA',
+                    enviar: async () => {},
+                  })
+                }
+              >
+                {enviandoOferta ? 'Enviando...' : 'Enviar oferta'}
+              </button>
+              <button type="button" onClick={() => void ejecutarAvanceLocalProtegido(async () => {})}>
+                Avanzar
+              </button>
+              <button type="button" onClick={() => void responderCorreoDTOptimista(correosLocal[0]?.id || '', 'ANIMAR')}>
+                Animar
+              </button>
+            </div>
           ) : null}
         </ErrorBoundary>
       </main>
