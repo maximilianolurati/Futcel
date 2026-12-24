@@ -4185,6 +4185,8 @@ const state = {
   preTemporadaOpcionVistaId: null,
   tacticaSeleccionadoId: null,
   plantillaSubtab: 'equipo',
+  plantillaFiltroGrupo: 'TODOS',
+  plantillaGruposAbiertos: { TITULAR: true, CONVOCADO: true, RESERVA: true },
   plantillaFiltroPos: 'TODOS',
   plantillaFiltroEdad: 'TODAS',
   plantillaOrden: 'default',
@@ -4945,8 +4947,74 @@ function normalizarAtributosJugador(j) {
   const pubSalaMatch = obtenerPublicacionesMercadoSala(state.sala).find((p) => p.jugador_id === j.id);
   const diasResExt = Math.max(0, Math.round(Number(dirClub.residencia_extranjera?.[j.id] ?? j.dias_residencia_extranjera ?? 0)));
   const dobleNac = Boolean(dirClub.dobles_nacionalidades?.[j.id] || j.doble_nacionalidad || diasResExt >= 730);
-  const cesionAfiliado = dirClub.cesiones_afiliados?.[j.id] || null;
-  const resumenCesion = dirClub.resumenes_cesion?.[j.id] || j.resumen_cesion || null;
+  const cesionAfiliado = dirClub.cesiones_afiliados?.[j.id] || j.cesion_afiliado || null;
+  const resumenCesionBase = dirClub.resumenes_cesion?.[j.id] || j.resumen_cesion || j.atributos?.resumen_cesion || null;
+  const resumenCesion =
+    resumenCesionBase && typeof resumenCesionBase === 'object'
+      ? { ...resumenCesionBase }
+      : null;
+  const prestActivoNorm = obtenerPrestamoActivoJugador(j.id);
+  const copropSalaNorm = obtenerCopropiedadJugador(j.id);
+  const clubOrigenNorm =
+    j.club_origen ??
+    j.atributos?.club_origen ??
+    j.cedido_desde ??
+    prestActivoNorm?.club_cedente_id ??
+    null;
+  const clubDuenoIdNorm =
+    j.club_dueno_id ??
+    j.atributos?.club_dueno_id ??
+    prestActivoNorm?.club_cedente_id ??
+    (clubOrigenNorm && typeof clubOrigenNorm === 'string' ? clubOrigenNorm : null) ??
+    copropSalaNorm?.club_federativo_id ??
+    null;
+  const cedidoDesdeNorm =
+    j.cedido_desde ??
+    j.atributos?.cedido_desde ??
+    (prestActivoNorm ? (prestActivoNorm.club_cedente_nombre || prestActivoNorm.club_cedente_id || clubOrigenNorm) : null) ??
+    (cesionAfiliado ? cesionAfiliado.club_nombre || null : null);
+  const copropRaw = j.copropiedad ?? j.atributos?.copropiedad ?? copropSalaNorm ?? null;
+  const copropNorm =
+    copropRaw && typeof copropRaw === 'object'
+      ? { ...copropRaw }
+      : null;
+  const pctPaseRaw =
+    j.porcentaje_pase ??
+    j.atributos?.porcentaje_pase ??
+    copropSalaNorm?.pct_federativo ??
+    copropNorm?.pct_federativo ??
+    copropNorm?.pct_club_a ??
+    null;
+  const porcentajePaseNorm =
+    pctPaseRaw !== null && pctPaseRaw !== undefined && Number.isFinite(Number(pctPaseRaw))
+      ? clampNum(Number(pctPaseRaw), 0, 100)
+      : null;
+  const condPubRaw = j.condiciones_publicacion ?? j.atributos?.condiciones_publicacion ?? pubSalaMatch?.condiciones_publicacion ?? null;
+  const condPubNorm =
+    condPubRaw && typeof condPubRaw === 'object'
+      ? { ...condPubRaw }
+      : null;
+  const xpPrestamoNorm = Math.max(
+    0,
+    Number(
+      j.xp_prestamo_acumulada ??
+        j.atributos?.xp_prestamo_acumulada ??
+        resumenCesion?.xp_prestamo_acumulada ??
+        resumenCesion?.crecimiento_acum ??
+        0
+    )
+  );
+  const grupoRaw = String(
+    dirClub.grupos_plantel?.[j.id] ??
+      j.grupo_plantel ??
+      j.atributos?.grupo_plantel ??
+      ''
+  ).toUpperCase();
+  const grupoPlantelNorm = ['TITULAR', 'CONVOCADO', 'RESERVA'].includes(grupoRaw)
+    ? grupoRaw
+    : j.titular
+    ? 'TITULAR'
+    : null;
   return {
     ...j,
     nacionalidad: nacionalidadDef,
@@ -4954,6 +5022,14 @@ function normalizarAtributosJugador(j) {
     doble_nacionalidad: dobleNac,
     cesion_afiliado: cesionAfiliado,
     resumen_cesion: resumenCesion,
+    xp_prestamo_acumulada: xpPrestamoNorm,
+    club_origen: clubOrigenNorm,
+    club_dueno_id: clubDuenoIdNorm,
+    cedido_desde: cedidoDesdeNorm,
+    porcentaje_pase: porcentajePaseNorm,
+    copropiedad: copropNorm,
+    condiciones_publicacion: condPubNorm,
+    grupo_plantel: grupoPlantelNorm,
     representante_id: obtenerRepresentanteEntidad(j, 'JUGADOR').id,
     dorsal: dorsalFinal,
     valor: valorBase,
@@ -4987,6 +5063,267 @@ function normalizarAtributosJugador(j) {
       ? 0
       : Math.max(100000, Math.round(Number(j.clausula_rescision ?? clausulaDefecto))),
   };
+}
+
+const CUPO_TITULARES_MAX = 11;
+const CUPO_CONVOCADOS_BANCO = 9;
+const CLAVES_JSON_BLINDADAS_JUGADOR = [
+  'atributos',
+  'resumen_cesion',
+  'copropiedad',
+  'condiciones_publicacion',
+  'cesion_afiliado',
+];
+const CLAVES_CESION_COPROP_BLINDADAS = [
+  'club_origen',
+  'club_dueno_id',
+  'cedido_desde',
+  'porcentaje_pase',
+  'copropiedad',
+  'condiciones_publicacion',
+  'resumen_cesion',
+  'dias_residencia_extranjera',
+  'xp_prestamo_acumulada',
+  'grupo_plantel',
+];
+
+function fusionarActualizacionJugadorSegura(actual, cambiosRaw) {
+  if (!cambiosRaw || typeof cambiosRaw !== 'object') return {};
+  const permitirLimpiar = Boolean(cambiosRaw._permitirLimpiarCesionCoprop);
+  const out = {};
+  for (const [k, v] of Object.entries(cambiosRaw)) {
+    if (k === '_permitirLimpiarCesionCoprop') continue;
+    out[k] = v;
+  }
+  if (!actual || typeof actual !== 'object') return out;
+
+  for (const kJson of CLAVES_JSON_BLINDADAS_JUGADOR) {
+    const prevVal = actual[kJson];
+    const hasNext = Object.prototype.hasOwnProperty.call(out, kJson);
+    const nextVal = out[kJson];
+    if (prevVal && typeof prevVal === 'object' && !Array.isArray(prevVal) && Object.keys(prevVal).length > 0) {
+      if (!hasNext) continue;
+      if (nextVal && typeof nextVal === 'object' && !Array.isArray(nextVal)) {
+        if (Object.keys(nextVal).length === 0 && !permitirLimpiar) {
+          out[kJson] = { ...prevVal };
+        } else {
+          out[kJson] = { ...prevVal, ...nextVal };
+        }
+      } else if ((nextVal === null || nextVal === undefined) && !permitirLimpiar) {
+        out[kJson] = { ...prevVal };
+      }
+    }
+  }
+
+  if (!permitirLimpiar) {
+    for (const kProt of CLAVES_CESION_COPROP_BLINDADAS) {
+      if (actual[kProt] === undefined || actual[kProt] === null || actual[kProt] === '') continue;
+      const hasNext = Object.prototype.hasOwnProperty.call(out, kProt);
+      if (!hasNext) continue;
+      const nextVal = out[kProt];
+      const estaVacio =
+        nextVal === null ||
+        nextVal === undefined ||
+        nextVal === '' ||
+        (typeof nextVal === 'object' && !Array.isArray(nextVal) && Object.keys(nextVal).length === 0);
+      if (estaVacio) {
+        out[kProt] =
+          typeof actual[kProt] === 'object' && actual[kProt] !== null
+            ? { ...actual[kProt] }
+            : actual[kProt];
+      }
+    }
+  }
+  return out;
+}
+
+function obtenerGrupoPlantelJugador(j, club, convocadosDefaultSet = null) {
+  if (!j) return 'RESERVA';
+  const dir = club ? obtenerDirectivaPresidente(club) : {};
+  const gGuardado = String(
+    dir?.grupos_plantel?.[j.id] ??
+      j.grupo_plantel ??
+      j.atributos?.grupo_plantel ??
+      ''
+  ).toUpperCase();
+  if (gGuardado === 'TITULAR' || gGuardado === 'CONVOCADO' || gGuardado === 'RESERVA') {
+    if (gGuardado === 'TITULAR' && !j.titular && !dir?.grupos_plantel?.[j.id]) {
+      return convocadosDefaultSet?.has(j.id) ? 'CONVOCADO' : 'RESERVA';
+    }
+    return gGuardado;
+  }
+  if (j.titular) return 'TITULAR';
+  if (convocadosDefaultSet instanceof Set) {
+    return convocadosDefaultSet.has(j.id) ? 'CONVOCADO' : 'RESERVA';
+  }
+  return 'RESERVA';
+}
+
+function resolverNombreClubBadge(refClub, clubPorId = null) {
+  if (!refClub) return '';
+  if (typeof refClub === 'object') {
+    return refClub.nombre || refClub.club_nombre || '';
+  }
+  const s = String(refClub).trim();
+  if (!s) return '';
+  const fromMap = clubPorId instanceof Map ? clubPorId.get(s) : null;
+  if (fromMap?.nombre) return fromMap.nombre;
+  const fromState = (state.clubes || []).find((c) => c.id === s || c.codigo === s);
+  if (fromState?.nombre) return fromState.nombre;
+  if (typeof catalogoClubPorCodigo === 'function') {
+    const fromCat = catalogoClubPorCodigo(s);
+    if (fromCat?.nombre) return fromCat.nombre;
+  }
+  return s;
+}
+
+function obtenerInfoCesionJugador(j, clubPorId = null) {
+  if (!j) return { enPrestamo: false };
+  const prest = j.id ? obtenerPrestamoActivoJugador(j.id) : null;
+  const cedidoDesdeRaw = j.cedido_desde || j.atributos?.cedido_desde || null;
+  const clubOrigenRaw = j.club_origen || j.atributos?.club_origen || j.club_dueno_id || j.atributos?.club_dueno_id || null;
+  const cedidoFilialOrigen = j.cesion_afiliado?.club_nombre ? j.cesion_afiliado : null;
+  const refOrigen = prest
+    ? (prest.es_catalogo
+        ? catalogoClubPorCodigo(prest.cat_club_codigo)?.nombre || prest.cat_club_nombre || 'Club Exterior'
+        : prest.club_cedente_id || prest.club_cedente_nombre)
+    : cedidoDesdeRaw || clubOrigenRaw;
+  const enPrestamo = Boolean(prest || cedidoDesdeRaw || (clubOrigenRaw && String(clubOrigenRaw) !== String(j.club_id || '')));
+  if (!enPrestamo) {
+    return { enPrestamo: false, cedidoAFilial: Boolean(cedidoFilialOrigen), clubDestinoFilial: cedidoFilialOrigen?.club_nombre || '' };
+  }
+  const clubOrigenNombre = resolverNombreClubBadge(refOrigen, clubPorId) || 'Club de Origen';
+  return {
+    enPrestamo: true,
+    prestamoId: prest?.id || null,
+    clubOrigenNombre,
+    opcionCompra: Number(prest?.opcion_compra_monto || 0),
+    obligacionTipo: prest?.obligacion_compra_tipo || 'NINGUNA',
+    obligacionMeta: Number(prest?.obligacion_compra_meta || 0),
+    clausulaRepesca: Boolean(prest?.clausula_repesca || j.cesion_afiliado?.clausula_repesca || false),
+    temporadaFin: Number(prest?.temporada_fin || state.sala?.temporada_actual || 1),
+    pctSueldoReceptor: Number(prest?.pct_sueldo_receptor ?? 100),
+  };
+}
+
+function obtenerInfoCopropiedadJugador(j, clubPorId = null) {
+  if (!j) return { activa: false };
+  const cop = (j.id ? obtenerCopropiedadJugador(j.id) : null) || j.copropiedad || j.atributos?.copropiedad || null;
+  const pctDirecto = j.porcentaje_pase ?? j.atributos?.porcentaje_pase ?? null;
+  let pctA = null;
+  let pctB = null;
+  let clubANombre = '';
+  let clubBNombre = '';
+
+  if (cop && typeof cop === 'object') {
+    pctA = Number(cop.pct_federativo ?? cop.pct_club_a ?? pctDirecto ?? 0);
+    pctB = Number(cop.pct_socio ?? cop.pct_club_b ?? (pctA > 0 && pctA < 100 ? 100 - pctA : 0));
+    clubANombre = resolverNombreClubBadge(cop.club_federativo_id || cop.club_federativo_nombre || cop.club_a || j.club_id, clubPorId) || 'Club A';
+    clubBNombre = resolverNombreClubBadge(cop.socio_id || cop.socio_nombre || cop.club_b || j.club_origen, clubPorId) || 'Socio';
+  } else if (pctDirecto !== null && pctDirecto !== undefined && Number.isFinite(Number(pctDirecto))) {
+    pctA = Number(pctDirecto);
+    pctB = 100 - pctA;
+    clubANombre = resolverNombreClubBadge(j.club_id || j.club_nombre, clubPorId) || 'Club';
+    clubBNombre = resolverNombreClubBadge(j.club_origen || j.club_dueno_id || j.cedido_desde, clubPorId) || 'Copropietario';
+  }
+
+  if (pctA === null || !Number.isFinite(pctA) || pctA < 1 || pctA > 99) {
+    return { activa: false };
+  }
+  const pAR = Math.round(pctA);
+  const pBR = Math.max(1, 100 - pAR);
+  return {
+    activa: true,
+    pctA: pAR,
+    pctB: pBR,
+    clubANombre: clubANombre || 'Club A',
+    clubBNombre: clubBNombre || 'Club B',
+  };
+}
+
+function renderInsigniasCesionCopropHTML(j, clubPorId = null) {
+  const ces = obtenerInfoCesionJugador(j, clubPorId);
+  const cop = obtenerInfoCopropiedadJugador(j, clubPorId);
+  const tags = [];
+  if (ces.enPrestamo) {
+    tags.push(
+      `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-sky-950/75 border border-sky-400/45 text-[10px] font-semibold text-sky-200 max-w-full truncate">Cedido desde ${esc(ces.clubOrigenNombre)}</span>`
+    );
+  }
+  if (cop.activa) {
+    tags.push(
+      `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-950/75 border border-amber-400/45 text-[10px] font-semibold text-amber-200 max-w-full truncate">Copropiedad: ${cop.pctA}% ${esc(cop.clubANombre)} / ${cop.pctB}% ${esc(cop.clubBNombre)}</span>`
+    );
+  }
+  if (tags.length === 0) return '';
+  return `<div class="flex flex-wrap items-center gap-1 mt-1">${tags.join('')}</div>`;
+}
+
+async function cambiarGrupoPlantelJugador(jugadorId, nuevoGrupo, { desdeModal = false } = {}) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  if (!club || !state.sala || !jugadorId) return false;
+  const target = String(nuevoGrupo || '').toUpperCase();
+  if (!['TITULAR', 'CONVOCADO', 'RESERVA'].includes(target)) return false;
+
+  const plantel = state.jugadores
+    .filter((x) => x.club_id === club.id && !x.retirado)
+    .map(normalizarAtributosJugador);
+  const jug = plantel.find((x) => x.id === jugadorId);
+  if (!jug) return false;
+
+  const dir = obtenerDirectivaPresidente(club);
+  const gruposMap = { ...(dir.grupos_plantel && typeof dir.grupos_plantel === 'object' ? dir.grupos_plantel : {}) };
+  const noTitularesOrd = plantel
+    .filter((x) => !x.titular && !esJugadorCedidoAFilial(x.id, club))
+    .slice()
+    .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
+  const convDefaultSet = new Set(noTitularesOrd.slice(0, CUPO_CONVOCADOS_BANCO).map((x) => x.id));
+
+  const actualGrupo = obtenerGrupoPlantelJugador(jug, club, convDefaultSet);
+  if (actualGrupo === target) return true;
+
+  const conteoTitulares = plantel.filter((x) => obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'TITULAR').length;
+  const conteoConvocados = plantel.filter((x) => obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'CONVOCADO').length;
+
+  if (target === 'TITULAR' && conteoTitulares >= CUPO_TITULARES_MAX) {
+    toast(`Límite alcanzado: ya tenés ${CUPO_TITULARES_MAX} Titulares. Pasá otro a Convocado o Reserva primero.`, 'error');
+    return false;
+  }
+  if (target === 'CONVOCADO' && conteoConvocados >= CUPO_CONVOCADOS_BANCO) {
+    toast(`Cupo del banco completo (${CUPO_CONVOCADOS_BANCO} Convocados). Liberá un lugar antes.`, 'error');
+    return false;
+  }
+
+  gruposMap[jugadorId] = target;
+  const nextDir = { ...dir, grupos_plantel: gruposMap };
+  const esTitularNuevo = target === 'TITULAR';
+
+  club.directiva_presidente = nextDir;
+  const idxLocal = state.jugadores.findIndex((x) => x.id === jugadorId);
+  if (idxLocal !== -1) {
+    state.jugadores[idxLocal] = {
+      ...state.jugadores[idxLocal],
+      titular: esTitularNuevo,
+      grupo_plantel: target,
+    };
+  }
+
+  try {
+    await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir });
+    await db.actualizarPorId('jugadores', jugadorId, { titular: esTitularNuevo });
+  } catch (err) {
+    toast(`No se pudo guardar el cambio de grupo: ${err?.message || 'reintentá'}`, 'error');
+    return false;
+  }
+
+  const labelGrupo = target === 'TITULAR' ? 'Titulares (11)' : target === 'CONVOCADO' ? 'Convocados (Banco)' : 'No convocados / Reserva';
+  toast(`${jug.nombre} → ${labelGrupo}.`);
+  if (state.tab === 'plantilla') renderPlantilla();
+  if (desdeModal) {
+    const jugAct = state.jugadores.find((x) => x.id === jugadorId);
+    if (jugAct) abrirModalFichaJugador(jugAct);
+  }
+  return true;
 }
 
 function calcularArmoniaVestuario(club, xiOverride = null) {
@@ -6469,9 +6806,14 @@ const db = {
   async actualizarPorId(tabla, id, cambios, salaIdScope = null, condicionesExtra = null) {
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     const tieneCond = condicionesExtra && typeof condicionesExtra === 'object' && Object.keys(condicionesExtra).length > 0;
+    const prevJugMem = tablaReal === 'jugadores' ? (state.jugadores || []).find((x) => x.id === id) || null : null;
+    const cambiosProtegidos =
+      tablaReal === 'jugadores'
+        ? fusionarActualizacionJugadorSegura(prevJugMem, cambios)
+        : cambios;
     if (USAR_SUPABASE) {
-      const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambios) : cambios;
-      const scopeId = TABLAS_SALA_SCOPED.has(tablaReal) ? (salaIdScope || cambios?.sala_id || state.sala?.id || null) : null;
+      const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambiosProtegidos) : cambiosProtegidos;
+      const scopeId = TABLAS_SALA_SCOPED.has(tablaReal) ? (salaIdScope || cambiosProtegidos?.sala_id || state.sala?.id || null) : null;
       const buildQ = (payload) => {
         let q = sbClient.from(tablaReal).update(payload).eq('id', id);
         if (scopeId) q = q.eq('sala_id', scopeId);
@@ -6513,7 +6855,11 @@ const db = {
       return true;
     });
     if (idx !== -1) {
-      store[keyLocal][idx] = { ...store[keyLocal][idx], ...cambios };
+      const cambiosLocal =
+        tablaReal === 'jugadores'
+          ? fusionarActualizacionJugadorSegura(store[keyLocal][idx], cambios)
+          : cambios;
+      store[keyLocal][idx] = { ...store[keyLocal][idx], ...cambiosLocal };
       await guardarLocalDB(store);
       return store[keyLocal][idx];
     }
@@ -6523,15 +6869,20 @@ const db = {
   async actualizarLote(tabla, listaActualizaciones, salaIdScope = null) {
     if (!listaActualizaciones || listaActualizaciones.length === 0) return;
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
+    const jugMemMap = tablaReal === 'jugadores' ? new Map((state.jugadores || []).map((x) => [x.id, x])) : null;
     if (USAR_SUPABASE) {
       const lote = 40;
       for (let i = 0; i < listaActualizaciones.length; i += lote) {
         const slice = listaActualizaciones.slice(i, i + lote);
         await Promise.all(
           slice.map(async ({ id, _salaScope, ...cambios }) => {
-            const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambios) : cambios;
+            const cambiosSeg =
+              tablaReal === 'jugadores'
+                ? fusionarActualizacionJugadorSegura(jugMemMap?.get(id) || null, cambios)
+                : cambios;
+            const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambiosSeg) : cambiosSeg;
             const scopeId = TABLAS_SALA_SCOPED.has(tablaReal)
-              ? (salaIdScope || _salaScope || cambios.sala_id || state.sala?.id || null)
+              ? (salaIdScope || _salaScope || cambiosSeg.sala_id || state.sala?.id || null)
               : null;
             const buildQ = (payload) => {
               let q = sbClient.from(tablaReal).update(payload).eq('id', id);
@@ -6558,7 +6909,15 @@ const db = {
     const mapa = new Map(
       listaActualizaciones.map(({ _salaScope, ...rest }) => [rest.id, rest])
     );
-    store[keyLocal] = store[keyLocal].map((item) => (mapa.has(item.id) ? { ...item, ...mapa.get(item.id) } : item));
+    store[keyLocal] = store[keyLocal].map((item) => {
+      if (!mapa.has(item.id)) return item;
+      const cambiosItem = mapa.get(item.id);
+      const cambiosSeg =
+        tablaReal === 'jugadores'
+          ? fusionarActualizacionJugadorSegura(item, cambiosItem)
+          : cambiosItem;
+      return { ...item, ...cambiosSeg };
+    });
     await guardarLocalDB(store);
   },
 
@@ -9419,6 +9778,10 @@ async function ejecutarOpcionCompraPrestamo(prestamoId, recargar = true) {
   await db.actualizarPorId('jugadores', jug.id, {
     anios_contrato: 3,
     clausula_rescision: Math.max(calcularClausulaDefecto(jug.valor, jug.media), Math.round((monto * 1.5) / 50000) * 50000),
+    club_origen: null,
+    club_dueno_id: null,
+    cedido_desde: null,
+    _permitirLimpiarCesionCoprop: true,
   });
   await db.insertar('movimientos_financieros', movs);
   await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
@@ -9949,6 +10312,7 @@ async function ejecutarCompraVentaCopropiedad({
       titular: false,
       pedir_continuidad: false,
       dorsal: d,
+      ...(consolidado ? { porcentaje_pase: 100, copropiedad: null, _permitirLimpiarCesionCoprop: true } : {}),
     });
   }
 
@@ -29064,6 +29428,7 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
             ${crisisInfo.enCrisis ? '<span class="text-rose-400">· Crisis -50%</span>' : ''}
           </p>
           <h3 class="font-display text-2xl font-bold text-white leading-tight mt-0.5">${esc(j.nombre)}</h3>
+          ${renderInsigniasCesionCopropHTML(j, new Map((state.clubes || []).map((c) => [c.id, c])))}
           <p class="text-[11px] text-slate-300 mt-0.5">
             Rol táctico: <strong class="${colorCompRol}">${esc(compRolFicha.rol.nombre)}</strong> (${esc(compRolFicha.etiqueta)} c/ ${esc(ESTILOS_JUEGO[clubDueno?.estilo_juego || 'EQUILIBRADO']?.nombre || 'Equilibrado')})
           </p>
@@ -29479,51 +29844,49 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
       </div>
 
       ${
-        prestActivo
-          ? (() => {
-              const cedNom = prestActivo.es_catalogo
-                ? catalogoClubPorCodigo(prestActivo.cat_club_codigo)?.nombre || 'Club Exterior'
-                : state.clubes.find((c) => c.id === prestActivo.club_cedente_id)?.nombre || 'Club Cedente';
-              const recNom = state.clubes.find((c) => c.id === prestActivo.club_receptor_id)?.nombre || 'Club Receptor';
-              const minPact = Number(prestActivo.minutos_min_partido || 0);
-              const obligTipo = prestActivo.obligacion_compra_tipo || 'NINGUNA';
-              const obligMeta = Number(prestActivo.obligacion_compra_meta || 0);
-              const obligTexto =
-                obligTipo === 'PARTIDOS'
-                  ? `Obligatoria al jugar ${prestActivo.partidos_jugados_prestamo || 0}/${obligMeta} PJ`
-                  : obligTipo === 'GOLES'
-                  ? `Obligatoria al anotar ${prestActivo.goles_prestamo || 0}/${obligMeta} goles`
-                  : obligTipo === 'ASCENSO'
-                  ? 'Obligatoria si asciende a 1ª División'
-                  : '';
-              return `<div class="p-3 rounded-xl bg-sky-950/30 border border-sky-500/30 text-xs text-sky-100 space-y-1 tabular-nums">
-                <p><strong>Préstamo Activo (1 Temp.):</strong> cedido por <strong>${esc(cedNom)}</strong> a <strong>${esc(recNom)}</strong>.</p>
-                <p class="text-slate-300">Reparto de sueldo: <strong>${prestActivo.pct_sueldo_receptor}%</strong> receptor · ${
-                  prestActivo.opcion_compra_monto > 0
-                    ? `Opción de compra: <strong class="text-emerald-300">${formatoDinero(prestActivo.opcion_compra_monto)}</strong>`
-                    : 'Sin opción de compra'
-                }</p>
-                ${
-                  minPact > 0
-                    ? `<p class="text-[11px] text-amber-200">Minutos pactados: <strong>${minPact}'/partido</strong> · Acumulado: ${prestActivo.partidos_jugados_prestamo || 0} PJ (${prestActivo.minutos_prestamo || 0}')${prestActivo.incumplimientos_minutos > 0 ? ` · <span class="text-rose-300 font-semibold">${prestActivo.incumplimientos_minutos} incumplimiento(s)</span>` : ''}</p>`
-                    : ''
-                }
-                ${obligTexto ? `<p class="text-[11px] text-emerald-300 font-semibold">${esc(obligTexto)}</p>` : ''}
-              </div>`;
-            })()
-          : ''
-      }
-
-      ${
-        copropActiva
-          ? (() => {
-              const fedNom = state.clubes.find((c) => c.id === copropActiva.club_federativo_id)?.nombre || 'Club';
-              const socNom = state.clubes.find((c) => c.id === copropActiva.socio_id)?.nombre || 'Socio';
-              return `<div class="p-3 rounded-xl bg-amber-950/25 border border-amber-500/30 text-xs text-amber-100 space-y-1 tabular-nums">
-                <p><strong>Copropiedad Vigente:</strong> ${esc(fedNom)} <strong>${copropActiva.pct_federativo}%</strong> (federativo) · ${esc(socNom)} <strong>${copropActiva.pct_socio}%</strong>.</p>
-              </div>`;
-            })()
-          : ''
+        (() => {
+          const clubPorIdFicha = new Map((state.clubes || []).map((c) => [c.id, c]));
+          const infoCesFicha = obtenerInfoCesionJugador(j, clubPorIdFicha);
+          const infoCopFicha = obtenerInfoCopropiedadJugador(j, clubPorIdFicha);
+          const bloquesExtra = [];
+          if (prestActivo || infoCesFicha.enPrestamo) {
+            const cedNom = infoCesFicha.clubOrigenNombre || 'Club Cedente';
+            const recNom = prestActivo
+              ? state.clubes.find((c) => c.id === prestActivo.club_receptor_id)?.nombre || 'Club Receptor'
+              : clubDueno?.nombre || 'Club Receptor';
+            const minPact = Number(prestActivo?.minutos_min_partido || 0);
+            const obligTipo = infoCesFicha.obligacionTipo || 'NINGUNA';
+            const obligMeta = Number(infoCesFicha.obligacionMeta || 0);
+            const obligTexto =
+              obligTipo === 'PARTIDOS'
+                ? `Obligatoria al jugar ${prestActivo?.partidos_jugados_prestamo || 0}/${obligMeta} PJ`
+                : obligTipo === 'GOLES'
+                ? `Obligatoria al anotar ${prestActivo?.goles_prestamo || 0}/${obligMeta} goles`
+                : obligTipo === 'ASCENSO'
+                ? 'Obligatoria si asciende a 1ª División'
+                : '';
+            bloquesExtra.push(`<div class="p-3 rounded-xl bg-sky-950/30 border border-sky-500/30 text-xs text-sky-100 space-y-1 tabular-nums">
+              <p><strong>Préstamo Activo:</strong> Cedido desde <strong>${esc(cedNom)}</strong> a <strong>${esc(recNom)}</strong>.</p>
+              <p class="text-slate-300">Reparto de sueldo: <strong>${infoCesFicha.pctSueldoReceptor}%</strong> receptor · ${
+                infoCesFicha.opcionCompra > 0
+                  ? `Opción de compra: <strong class="text-emerald-300">${formatoDinero(infoCesFicha.opcionCompra)}</strong>`
+                  : 'Sin opción de compra'
+              }${infoCesFicha.clausulaRepesca ? ' · <strong class="text-amber-300">Con cláusula de repesca</strong>' : ''}</p>
+              ${
+                minPact > 0
+                  ? `<p class="text-[11px] text-amber-200">Minutos pactados: <strong>${minPact}'/partido</strong> · Acumulado: ${prestActivo?.partidos_jugados_prestamo || 0} PJ (${prestActivo?.minutos_prestamo || 0}')${prestActivo?.incumplimientos_minutos > 0 ? ` · <span class="text-rose-300 font-semibold">${prestActivo.incumplimientos_minutos} incumplimiento(s)</span>` : ''}</p>`
+                  : ''
+              }
+              ${obligTexto ? `<p class="text-[11px] text-emerald-300 font-semibold">${esc(obligTexto)}</p>` : ''}
+            </div>`);
+          }
+          if (infoCopFicha.activa) {
+            bloquesExtra.push(`<div class="p-3 rounded-xl bg-amber-950/25 border border-amber-500/30 text-xs text-amber-100 space-y-1 tabular-nums">
+              <p><strong>Copropiedad Vigente:</strong> ${esc(infoCopFicha.clubANombre)} <strong>${infoCopFicha.pctA}%</strong> · ${esc(infoCopFicha.clubBNombre)} <strong>${infoCopFicha.pctB}%</strong>.</p>
+            </div>`);
+          }
+          return bloquesExtra.join('');
+        })()
       }
 
       ${
@@ -29552,7 +29915,33 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
       <div class="flex flex-col sm:flex-row flex-wrap gap-2 pt-1">
         ${
           esMio
-            ? `
+            ? `${(() => {
+                const plantelGrupoF = state.jugadores.filter((x) => x.club_id === miClub.id && !x.retirado).map(normalizarAtributosJugador);
+                const convDefF = new Set(
+                  plantelGrupoF
+                    .filter((x) => !x.titular && !esJugadorCedidoAFilial(x.id, miClub))
+                    .sort((a, b) => Number(b.media || 0) - Number(a.media || 0))
+                    .slice(0, CUPO_CONVOCADOS_BANCO)
+                    .map((x) => x.id)
+                );
+                const grpActF = obtenerGrupoPlantelJugador(j, miClub, convDefF);
+                return `<div class="w-full flex items-center gap-1.5 p-2 rounded-xl bg-panel/70 border border-white/10">
+                  <span class="text-[10px] font-semibold text-slate-400 shrink-0 mr-1">Grupo:</span>
+                  ${[
+                    { k: 'TITULAR', l: 'Titular (11)' },
+                    { k: 'CONVOCADO', l: 'Convocado' },
+                    { k: 'RESERVA', l: 'Reserva' },
+                  ]
+                    .map(
+                      (g) => `<button type="button" data-ficha-grupo="${g.k}" class="btn-ficha-mover-grupo flex-1 min-h-[34px] px-2 rounded-lg text-[11px] font-semibold border transition-colors ${
+                        grpActF === g.k
+                          ? 'bg-emerald-600 border-emerald-400 text-white'
+                          : 'bg-canvas border-white/10 text-slate-300 hover:text-white'
+                      }">${g.l}</button>`
+                    )
+                    .join('')}
+                </div>`;
+              })()}
               <button id="btn-ficha-continuidad" class="flex-1 min-h-[44px] px-3 rounded-xl ${
                 j.pedir_continuidad || obtenerContinuidadClubSet(miClub).has(j.id)
                   ? 'bg-sky-600/25 hover:bg-sky-600/35 border border-sky-400/50 text-sky-200'
@@ -29834,6 +30223,13 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
       if (jugAct) abrirModalFichaJugador(jugAct);
     };
   }
+
+  document.querySelectorAll('.btn-ficha-mover-grupo').forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      await cambiarGrupoPlantelJugador(j.id, b.dataset.fichaGrupo, { desdeModal: true });
+    };
+  });
 
   const btnCont = document.getElementById('btn-ficha-continuidad');
   if (btnCont) {
@@ -36155,7 +36551,7 @@ function renderPlantilla() {
   const busquedaGratis = juvCfg.ultima_busqueda_gratis_temp < state.sala.temporada_actual;
 
   if (state.plantillaSubtab === 'juveniles') state.plantillaSubtab = 'promesas';
-  const plTab = ['equipo', 'tactica', 'entrenamiento', 'parte_medico', 'promesas'].includes(state.plantillaSubtab)
+  const plTab = ['equipo', 'tactica', 'entrenamiento', 'parte_medico', 'altas_cesiones', 'promesas'].includes(state.plantillaSubtab)
     ? state.plantillaSubtab
     : 'equipo';
   state.plantillaSubtab = plTab;
@@ -36551,15 +36947,36 @@ function renderPlantilla() {
       </div>
     `;
   } else {
+    const clubPorIdPl = new Map((state.clubes || []).map((c) => [c.id, c]));
+    const convDefaultSetPl = new Set(
+      jugadores
+        .filter((j) => !j.titular && !esJugadorCedidoAFilial(j.id, club))
+        .slice()
+        .sort((a, b) => Number(b.media || 0) - Number(a.media || 0))
+        .slice(0, CUPO_CONVOCADOS_BANCO)
+        .map((j) => j.id)
+    );
+    const grupoPorJugadorId = new Map(
+      jugadores.map((j) => [j.id, obtenerGrupoPlantelJugador(j, club, convDefaultSetPl)])
+    );
+    const totalTitularesPl = jugadores.filter((j) => grupoPorJugadorId.get(j.id) === 'TITULAR').length;
+    const totalConvocadosPl = jugadores.filter((j) => grupoPorJugadorId.get(j.id) === 'CONVOCADO').length;
+    const totalReservaPl = jugadores.filter((j) => grupoPorJugadorId.get(j.id) === 'RESERVA').length;
+
+    const filtroGrupoPl = ['TODOS', 'TITULAR', 'CONVOCADO', 'RESERVA'].includes(state.plantillaFiltroGrupo)
+      ? state.plantillaFiltroGrupo
+      : 'TODOS';
     const filtroPosPl = ['TODOS', 'POR', 'DEF', 'MED', 'DEL'].includes(state.plantillaFiltroPos) ? state.plantillaFiltroPos : 'TODOS';
     const filtroEdadPl = ['TODAS', 'SUB20', 'PRIME', 'VET'].includes(state.plantillaFiltroEdad) ? state.plantillaFiltroEdad : 'TODAS';
     const ordenPl = String(state.plantillaOrden || 'default');
-    const hayFiltroPlActivo = filtroPosPl !== 'TODOS' || filtroEdadPl !== 'TODAS' || ordenPl !== 'default';
+    const hayFiltroPlActivo =
+      filtroGrupoPl !== 'TODOS' || filtroPosPl !== 'TODOS' || filtroEdadPl !== 'TODAS' || ordenPl !== 'default';
 
-    const firmaPlantelLista = `${club?.id || ''}|${obtenerFirmaJugadoresPerf(jugadores)}|pos${filtroPosPl}|ed${filtroEdadPl}|ord${ordenPl}`;
+    const firmaPlantelLista = `${club?.id || ''}|${obtenerFirmaJugadoresPerf(jugadores)}|grp${filtroGrupoPl}|pos${filtroPosPl}|ed${filtroEdadPl}|ord${ordenPl}`;
     const jugadoresLista = memoizarCalculoPerf(`plantel_lista_${club?.id || ''}`, firmaPlantelLista, () =>
       jugadores
         .filter((j) => {
+          if (filtroGrupoPl !== 'TODOS' && grupoPorJugadorId.get(j.id) !== filtroGrupoPl) return false;
           if (filtroPosPl !== 'TODOS' && j.posicion !== filtroPosPl) return false;
           const ed = Number(j.edad || 0);
           if (filtroEdadPl === 'SUB20' && ed > 20) return false;
@@ -36585,6 +37002,153 @@ function renderPlantilla() {
         })
     );
 
+    const gruposAbiertos = state.plantillaGruposAbiertos || { TITULAR: true, CONVOCADO: true, RESERVA: true };
+    const bloquesConfig = [
+      { key: 'TITULAR', titulo: 'Titulares (11)', cupoTxt: `${totalTitularesPl}/${CUPO_TITULARES_MAX}`, colorBorde: 'border-emerald-500/35', colorTit: 'text-emerald-300' },
+      { key: 'CONVOCADO', titulo: 'Convocados (Banco)', cupoTxt: `${totalConvocadosPl}/${CUPO_CONVOCADOS_BANCO}`, colorBorde: 'border-sky-500/35', colorTit: 'text-sky-300' },
+      { key: 'RESERVA', titulo: 'No convocados / Reserva', cupoTxt: `${totalReservaPl}`, colorBorde: 'border-white/15', colorTit: 'text-slate-300' },
+    ];
+
+    const renderFilaJugadorPl = (j) => {
+      const fArrow = indicadorFlechaEstado(j.forma, 'forma');
+      const aArrow = indicadorFlechaEstado(j.animo, 'animo');
+      const porVencerJug = j.anios_contrato <= 1;
+      const pideCont = Boolean(j.pedir_continuidad || continuidadSet.has(j.id));
+      const enFilial = esJugadorCedidoAFilial(j.id, club);
+      const esPrestamo = esJugadorPrestamoRecibido(j, club);
+      const prestMkt = obtenerPrestamoActivoJugador(j.id);
+      const copMkt = obtenerCopropiedadJugador(j.id);
+      const enCrisis = esJugadorEnCrisis(j.id, club);
+      const interesPl = calcularInteresMercadoJugador(j, club);
+      const stPl = interesPl.stats;
+      const lesPl = interesPl.lesion;
+      const compRolPl = evaluarCompatibilidadRolJugador(j, club.estilo_juego || 'EQUILIBRADO');
+      const esCapPl = Boolean(j.es_capitan || (capClubPl && capClubPl.id === j.id));
+      const afectoPl = clasificarAfectoHinchada(j.afecto_hinchada);
+      const cuotaPl = CUOTAS_MINUTOS[j.cuota_minutos] || CUOTAS_MINUTOS.AUTO;
+      const grpJugPl = grupoPorJugadorId.get(j.id) || 'RESERVA';
+      const posColorPl =
+        j.posicion === 'POR'
+          ? 'text-amber-300'
+          : j.posicion === 'DEF'
+          ? 'text-sky-300'
+          : j.posicion === 'MED'
+          ? 'text-emerald-300'
+          : 'text-rose-300';
+      const colorRolPl =
+        compRolPl.etiqueta === 'Óptimo'
+          ? 'text-emerald-300'
+          : compRolPl.etiqueta === 'Compatible'
+          ? 'text-sky-300'
+          : 'text-amber-300';
+      const ctoCorto = esPrestamo || prestMkt ? 'Préstamo' : `${j.anios_contrato}a`;
+      const estadoResumen = [
+        grpJugPl === 'TITULAR' ? '<span class="text-emerald-300 font-semibold">Titular</span>' : grpJugPl === 'CONVOCADO' ? '<span class="text-sky-300 font-semibold">Banco</span>' : '<span class="text-slate-400">Reserva</span>',
+        esCapPl ? '<span class="text-amber-300 font-semibold">© Capitán</span>' : '',
+        porVencerJug && !esPrestamo && !prestMkt ? '<span class="text-amber-300">Vence</span>' : '',
+        lesPl ? `<span class="text-rose-400">Lesión ${lesPl.fechas}f</span>` : '',
+        enCrisis ? '<span class="text-rose-400">Crisis</span>' : '',
+        enFilial ? '<span class="text-amber-300">En Filial</span>' : '',
+        esPrestamo ? '<span class="text-sky-300">Cedido Filial</span>' : '',
+        copMkt ? `<span class="text-amber-300">Cop. ${copMkt.pct_federativo}%</span>` : '',
+        pideCont ? '<span class="text-sky-300">Cont.</span>' : '',
+        mentoriaPorJuv.has(j.id) ? `<span class="text-amber-300">Mentoría</span>` : '',
+        afectoPl.etiqueta !== 'Aceptado' ? `<span class="${afectoPl.color}">${esc(afectoPl.etiqueta)}</span>` : '',
+        stPl.notasCount > 0 ? `<span class="text-slate-300">Nota ${stPl.avgNota.toFixed(1)}</span>` : '',
+      ]
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(' · ');
+
+      return `
+        <div data-ficha-id="${esc(j.id)}" role="button" tabindex="0" class="card-ficha-pl cursor-pointer px-3.5 py-2.5 hover:bg-panel/65 active:bg-panel transition-colors ${enCrisis ? 'bg-rose-950/15' : esCapPl ? 'bg-amber-950/10' : ''}">
+          <div class="flex items-center gap-2 sm:gap-3 min-h-[44px]">
+            <div class="relative w-9 h-9 rounded-xl ${grpJugPl === 'TITULAR' ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300' : grpJugPl === 'CONVOCADO' ? 'bg-sky-600/15 border-sky-500/35 text-sky-300' : 'bg-panel border-white/10 text-slate-300'} border flex items-center justify-center font-mono text-sm font-bold shrink-0 tabular-nums">
+              ${j.media}
+              ${esCapPl ? '<span title="Capitán" class="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-400 text-slate-950 font-mono text-[8px] font-black flex items-center justify-center">C</span>' : ''}
+            </div>
+            <span class="w-7 text-center font-mono text-xs font-semibold text-slate-400 shrink-0 tabular-nums">#${j.dorsal || 19}</span>
+            <span class="w-8 text-center font-mono text-[11px] font-bold ${posColorPl} shrink-0">${j.posicion}</span>
+            <div class="min-w-0 flex-1">
+              <p class="text-sm font-semibold text-white truncate">${esc(j.nombre)}</p>
+              <p class="text-[11px] text-slate-400 truncate tabular-nums">
+                <span class="${colorRolPl}">${esc(compRolPl.rol.nombre)}</span> · ${esc(j.nacionalidad || 'Argentina')} · ${j.edad}a · <span class="${porVencerJug && !esPrestamo ? 'text-amber-300 font-semibold' : ''}">${ctoCorto}</span>${
+                  ordenPl.startsWith('salario')
+                    ? ` · <strong class="text-emerald-300">${formatoDinero(j.salario)}/f</strong>`
+                    : ordenPl.startsWith('valor')
+                    ? ` · <strong class="text-amber-300">${formatoDinero(j.valor || calcularValorJugador(j.media, j.edad))}</strong>`
+                    : ` · ${j.minutos_temporada || 0}'`
+                }
+              </p>
+              ${renderInsigniasCesionCopropHTML(j, clubPorIdPl)}
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0 font-mono text-xs font-bold tabular-nums pl-1">
+              <span class="${fArrow.color}" title="Forma física: ${esc(fArrow.etiqueta)}">F${fArrow.simbolo}</span>
+              <span class="${aArrow.color}" title="Estado de ánimo: ${esc(aArrow.etiqueta)}">A${aArrow.simbolo}</span>
+              <span class="text-slate-500 text-xs ml-0.5" aria-hidden="true">›</span>
+            </div>
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2 mt-1.5 pt-1.5 border-t border-white/5 pl-11">
+            <p class="text-[11px] text-slate-400 truncate tabular-nums min-w-0 flex-1">
+              ${estadoResumen}
+            </p>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <div class="inline-flex rounded-lg overflow-hidden border border-white/10 bg-canvas" role="group" aria-label="Mover grupo">
+                ${[
+                  { k: 'TITULAR', l: 'Tit' },
+                  { k: 'CONVOCADO', l: 'Conv' },
+                  { k: 'RESERVA', l: 'Res' },
+                ]
+                  .map(
+                    (gBtn) => `<button type="button" data-mover-jug="${esc(j.id)}" data-mover-grupo="${gBtn.k}" class="btn-pl-mover-grupo min-h-[34px] px-2 text-[10px] font-bold transition-colors ${
+                      grpJugPl === gBtn.k
+                        ? gBtn.k === 'TITULAR'
+                          ? 'bg-emerald-600 text-white'
+                          : gBtn.k === 'CONVOCADO'
+                          ? 'bg-sky-600 text-white'
+                          : 'bg-slate-600 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }">${gBtn.l}</button>`
+                  )
+                  .join('')}
+              </div>
+              ${
+                !esPrestamo && !enFilial
+                  ? `<select data-cuota-pl="${esc(j.id)}" aria-label="Cuota de minutos de ${esc(j.nombre)}" class="sel-cuota-pl min-h-[34px] w-[112px] sm:w-[136px] px-2 rounded-lg bg-canvas border border-white/15 text-[10px] font-medium ${cuotaPl.clave !== 'AUTO' ? 'text-sky-300 border-sky-500/40' : 'text-slate-300'}">
+                      ${Object.values(CUOTAS_MINUTOS)
+                        .map((c) => `<option value="${esc(c.clave)}" ${cuotaPl.clave === c.clave ? 'selected' : ''}>${esc(c.nombre)}</option>`)
+                        .join('')}
+                    </select>`
+                  : `<span class="inline-flex items-center min-h-[34px] px-2 rounded-lg bg-panel/70 border border-white/10 text-[10px] font-medium text-slate-300">${enFilial ? 'Filial' : 'Cedido'}</span>`
+              }
+            </div>
+          </div>
+        </div>`;
+    };
+
+    const bloquesRender = bloquesConfig
+      .filter((b) => filtroGrupoPl === 'TODOS' || filtroGrupoPl === b.key)
+      .map((b) => {
+        const items = jugadoresLista.filter((j) => grupoPorJugadorId.get(j.id) === b.key);
+        const abierto = filtroGrupoPl !== 'TODOS' ? true : Boolean(gruposAbiertos[b.key] !== false);
+        return `
+          <details data-pl-grupo-box="${b.key}" ${abierto ? 'open' : ''} class="rounded-2xl bg-surface border ${b.colorBorde} overflow-hidden">
+            <summary class="cursor-pointer list-none px-3.5 py-2.5 bg-panel/50 hover:bg-panel/80 flex items-center justify-between gap-2 select-none">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-xs font-bold ${b.colorTit}">${b.titulo}</span>
+                <span class="font-mono text-[10px] px-1.5 py-0.5 rounded bg-canvas border border-white/10 text-slate-300 tabular-nums">${items.length}${filtroGrupoPl === 'TODOS' ? ` · Cupo ${b.cupoTxt}` : ''}</span>
+              </div>
+              <span class="text-[11px] text-slate-400">▾</span>
+            </summary>
+            ${
+              items.length === 0
+                ? `<div class="p-4 text-center text-[11px] text-slate-400">Sin jugadores en este bloque con los filtros actuales.</div>`
+                : `<div class="divide-y divide-white/5">${items.map(renderFilaJugadorPl).join('')}</div>`
+            }
+          </details>`;
+      })
+      .join('');
+
     cuerpoPlantilla = `
       ${
         porVencer.length > 0
@@ -36601,6 +37165,22 @@ function renderPlantilla() {
       }
 
       <div class="p-2.5 sm:p-3 rounded-2xl bg-surface border border-white/10 space-y-2">
+        <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          ${[
+            { k: 'TODOS', l: `Todos (${jugadores.length})` },
+            { k: 'TITULAR', l: `Titulares (11)` },
+            { k: 'CONVOCADO', l: `Convocados (${totalConvocadosPl})` },
+            { k: 'RESERVA', l: `No convocados / Reserva (${totalReservaPl})` },
+          ]
+            .map(
+              (fg) => `<button type="button" data-pl-grupo="${fg.k}" class="btn-pl-grupo min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold shrink-0 whitespace-nowrap border transition-colors ${
+                filtroGrupoPl === fg.k
+                  ? 'bg-sky-600 border-sky-400 text-white'
+                  : 'bg-panel/70 border-white/10 text-slate-300 hover:text-white'
+              }">${fg.l}</button>`
+            )
+            .join('')}
+        </div>
         <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
           ${[
             { k: 'TODOS', l: 'Todos' },
@@ -36645,108 +37225,12 @@ function renderPlantilla() {
         </div>
       </div>
 
-      <div class="rounded-2xl bg-surface border border-white/10 divide-y divide-white/5 overflow-hidden">
+      <div class="space-y-3">
         ${
           jugadoresLista.length === 0
-            ? `<div class="p-6 text-center text-xs text-slate-400">Ningún futbolista coincide con el filtro actual. Tocá <strong>Limpiar</strong> para ver todo el plantel.</div>`
-            : jugadoresLista
-                .map((j) => {
-            const fArrow = indicadorFlechaEstado(j.forma, 'forma');
-            const aArrow = indicadorFlechaEstado(j.animo, 'animo');
-            const porVencerJug = j.anios_contrato <= 1;
-            const pideCont = Boolean(j.pedir_continuidad || continuidadSet.has(j.id));
-            const enFilial = esJugadorCedidoAFilial(j.id, club);
-            const esPrestamo = esJugadorPrestamoRecibido(j, club);
-            const prestMkt = obtenerPrestamoActivoJugador(j.id);
-            const copMkt = obtenerCopropiedadJugador(j.id);
-            const enCrisis = esJugadorEnCrisis(j.id, club);
-            const interesPl = calcularInteresMercadoJugador(j, club);
-            const stPl = interesPl.stats;
-            const lesPl = interesPl.lesion;
-            const compRolPl = evaluarCompatibilidadRolJugador(j, club.estilo_juego || 'EQUILIBRADO');
-            const esCapPl = Boolean(j.es_capitan || (capClubPl && capClubPl.id === j.id));
-            const afectoPl = clasificarAfectoHinchada(j.afecto_hinchada);
-            const cuotaPl = CUOTAS_MINUTOS[j.cuota_minutos] || CUOTAS_MINUTOS.AUTO;
-            const posColorPl =
-              j.posicion === 'POR'
-                ? 'text-amber-300'
-                : j.posicion === 'DEF'
-                ? 'text-sky-300'
-                : j.posicion === 'MED'
-                ? 'text-emerald-300'
-                : 'text-rose-300';
-            const colorRolPl =
-              compRolPl.etiqueta === 'Óptimo'
-                ? 'text-emerald-300'
-                : compRolPl.etiqueta === 'Compatible'
-                ? 'text-sky-300'
-                : 'text-amber-300';
-            const ctoCorto = esPrestamo || prestMkt ? 'Préstamo' : `${j.anios_contrato}a`;
-            const estadoResumen = [
-              j.titular ? '<span class="text-emerald-300 font-semibold">XI Titular</span>' : '<span class="text-slate-400">Suplente</span>',
-              esCapPl ? '<span class="text-amber-300 font-semibold">© Capitán</span>' : '',
-              porVencerJug && !esPrestamo && !prestMkt ? '<span class="text-amber-300">Vence</span>' : '',
-              lesPl ? `<span class="text-rose-400">Lesión ${lesPl.fechas}f</span>` : '',
-              enCrisis ? '<span class="text-rose-400">Crisis</span>' : '',
-              enFilial ? '<span class="text-amber-300">En Filial</span>' : '',
-              esPrestamo ? '<span class="text-sky-300">Cedido Filial</span>' : '',
-              prestMkt ? '<span class="text-sky-300">Préstamo</span>' : '',
-              copMkt ? `<span class="text-amber-300">Cop. ${copMkt.pct_federativo}%</span>` : '',
-              pideCont ? '<span class="text-sky-300">Cont.</span>' : '',
-              mentoriaPorJuv.has(j.id) ? `<span class="text-amber-300">Mentoría</span>` : '',
-              afectoPl.etiqueta !== 'Aceptado' ? `<span class="${afectoPl.color}">${esc(afectoPl.etiqueta)}</span>` : '',
-              stPl.notasCount > 0 ? `<span class="text-slate-300">Nota ${stPl.avgNota.toFixed(1)}</span>` : '',
-            ]
-              .filter(Boolean)
-              .slice(0, 3)
-              .join(' · ');
-
-            return `
-              <div data-ficha-id="${esc(j.id)}" role="button" tabindex="0" class="card-ficha-pl cursor-pointer px-3.5 py-2.5 hover:bg-panel/65 active:bg-panel transition-colors ${enCrisis ? 'bg-rose-950/15' : esCapPl ? 'bg-amber-950/10' : ''}">
-                <div class="flex items-center gap-2 sm:gap-3 min-h-[44px]">
-                  <div class="relative w-9 h-9 rounded-xl ${j.titular ? 'bg-emerald-600/20 border-emerald-500/40 text-emerald-300' : 'bg-panel border-white/10 text-slate-300'} border flex items-center justify-center font-mono text-sm font-bold shrink-0 tabular-nums">
-                    ${j.media}
-                    ${esCapPl ? '<span title="Capitán" class="absolute -top-1 -right-1 w-3.5 h-3.5 rounded-full bg-amber-400 text-slate-950 font-mono text-[8px] font-black flex items-center justify-center">C</span>' : ''}
-                  </div>
-                  <span class="w-7 text-center font-mono text-xs font-semibold text-slate-400 shrink-0 tabular-nums">#${j.dorsal || 19}</span>
-                  <span class="w-8 text-center font-mono text-[11px] font-bold ${posColorPl} shrink-0">${j.posicion}</span>
-                  <div class="min-w-0 flex-1">
-                    <p class="text-sm font-semibold text-white truncate">${esc(j.nombre)}</p>
-                    <p class="text-[11px] text-slate-400 truncate tabular-nums">
-                      <span class="${colorRolPl}">${esc(compRolPl.rol.nombre)}</span> · ${esc(j.nacionalidad || 'Argentina')} · ${j.edad}a · <span class="${porVencerJug && !esPrestamo ? 'text-amber-300 font-semibold' : ''}">${ctoCorto}</span>${
-                        ordenPl.startsWith('salario')
-                          ? ` · <strong class="text-emerald-300">${formatoDinero(j.salario)}/f</strong>`
-                          : ordenPl.startsWith('valor')
-                          ? ` · <strong class="text-amber-300">${formatoDinero(j.valor || calcularValorJugador(j.media, j.edad))}</strong>`
-                          : ` · ${j.minutos_temporada || 0}'`
-                      }
-                    </p>
-                  </div>
-                  <div class="flex items-center gap-1.5 shrink-0 font-mono text-xs font-bold tabular-nums pl-1">
-                    <span class="${fArrow.color}" title="Forma física: ${esc(fArrow.etiqueta)}">F${fArrow.simbolo}</span>
-                    <span class="${aArrow.color}" title="Estado de ánimo: ${esc(aArrow.etiqueta)}">A${aArrow.simbolo}</span>
-                    <span class="text-slate-500 text-xs ml-0.5" aria-hidden="true">›</span>
-                  </div>
-                </div>
-                <div class="flex items-center justify-between gap-2 mt-1.5 pt-1.5 border-t border-white/5 pl-11">
-                  <p class="text-[11px] text-slate-400 truncate tabular-nums min-w-0">
-                    ${estadoResumen}
-                  </p>
-                  <div class="shrink-0">
-                    ${
-                      !esPrestamo && !enFilial
-                        ? `<select data-cuota-pl="${esc(j.id)}" aria-label="Cuota de minutos de ${esc(j.nombre)}" class="sel-cuota-pl min-h-[44px] w-[148px] sm:w-[172px] px-2.5 rounded-xl bg-canvas border border-white/15 text-[11px] font-medium ${cuotaPl.clave !== 'AUTO' ? 'text-sky-300 border-sky-500/40' : 'text-slate-300'}">
-                            ${Object.values(CUOTAS_MINUTOS)
-                              .map((c) => `<option value="${esc(c.clave)}" ${cuotaPl.clave === c.clave ? 'selected' : ''}>${esc(c.nombre)}</option>`)
-                              .join('')}
-                          </select>`
-                        : `<span class="inline-flex items-center min-h-[44px] px-2.5 rounded-xl bg-panel/70 border border-white/10 text-[11px] font-medium text-slate-300">${enFilial ? 'Fogueo Filial' : 'Cedido Filial'}</span>`
-                    }
-                  </div>
-                </div>
-              </div>`;
-          })
-          .join('')}
+            ? `<div class="p-6 rounded-2xl bg-surface border border-white/10 text-center text-xs text-slate-400">Ningún futbolista coincide con el filtro actual. Tocá <strong>Limpiar</strong> para ver todo el plantel.</div>`
+            : bloquesRender
+        }
       </div>
     `;
   }
@@ -36807,6 +37291,182 @@ function renderPlantilla() {
     `;
   }
 
+  if (plTab === 'altas_cesiones') {
+    const clubPorIdAC = new Map((state.clubes || []).map((c) => [c.id, c]));
+    const traspasosPendAC = obtenerTraspasosPendientesSala().filter(
+      (t) => t && (t.club_comprador_id === club.id || t.club_destino_id === club.id || t.club_id === club.id)
+    );
+    const prestamosSalientesAC = obtenerPrestamosActivosSala().filter(
+      (pr) => pr && pr.club_cedente_id === club.id
+    );
+    const cesionesAfilAC = Object.entries(dirPl.cesiones_afiliados || {})
+      .map(([jugId, info]) => ({ jugId, info, jug: jugadores.find((x) => x.id === jugId) }))
+      .filter((x) => x.info && x.jug);
+    const jugadoresCedidosIdsAC = new Set([
+      ...prestamosSalientesAC.map((p) => p.jugador_id),
+      ...cesionesAfilAC.map((x) => x.jugId),
+    ]);
+    const cedidosProgresoAC = Array.from(jugadoresCedidosIdsAC)
+      .map((jugId) => {
+        const jRaw = (state.jugadores || []).find((x) => x.id === jugId);
+        if (!jRaw) return null;
+        const jNorm = normalizarAtributosJugador(jRaw);
+        const rc = dirPl.resumenes_cesion?.[jugId] || jNorm.resumen_cesion || null;
+        const prInfo = prestamosSalientesAC.find((p) => p.jugador_id === jugId) || null;
+        const afInfo = dirPl.cesiones_afiliados?.[jugId] || null;
+        const destNom =
+          rc?.club_nombre ||
+          afInfo?.club_nombre ||
+          (prInfo ? resolverNombreClubBadge(prInfo.club_receptor_id || prInfo.club_receptor_nombre, clubPorIdAC) : 'Destino');
+        return { jug: jNorm, rc, prInfo, afInfo, destNom };
+      })
+      .filter(Boolean);
+
+    cuerpoPlantilla = `
+      <div class="space-y-4">
+        <div class="p-4 rounded-2xl bg-surface border border-emerald-500/25 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="font-display text-xl font-bold text-white">Próximas contrataciones</h3>
+              <p class="text-[11px] text-slate-400">Traspasos acordados pendientes de arribo al club.</p>
+            </div>
+            <span class="font-mono text-xs px-2 py-0.5 rounded-lg bg-emerald-950/60 border border-emerald-500/40 text-emerald-300 tabular-nums">${traspasosPendAC.length}</span>
+          </div>
+          ${
+            traspasosPendAC.length === 0
+              ? `<p class="text-xs text-slate-400 py-2">No hay incorporaciones pendientes de llegada en esta ventana.</p>`
+              : `<div class="space-y-2">
+                  ${traspasosPendAC
+                    .map((t) => {
+                      const origNom = t.club_origen_nombre || resolverNombreClubBadge(t.club_vendedor_id || t.club_origen_id || t.cat_club_codigo, clubPorIdAC) || 'Exterior';
+                      const pctAdq = Number(t.porcentaje_adquirido ?? t.pct_pase ?? t.porcentaje ?? 100);
+                      const llegadaTxt = t.fecha_llegada || t.ventana_etiqueta || t.ventana || `Temp. ${t.temporada_llegada || (Number(state.sala?.temporada_actual || 1) + 1)}`;
+                      const montoT = Number(t.monto_total ?? t.monto ?? 0);
+                      return `<div class="p-3 rounded-xl bg-panel/70 border border-white/10 flex flex-wrap items-center justify-between gap-2">
+                        <div class="min-w-0">
+                          <p class="text-sm font-semibold text-white truncate">${esc(t.jugador_nombre || t.nombre || 'Refuerzo')}</p>
+                          <p class="text-[11px] text-slate-400">Origen: <strong class="text-slate-200">${esc(origNom)}</strong> · Llegada: <strong class="text-sky-300">${esc(llegadaTxt)}</strong></p>
+                        </div>
+                        <div class="text-right font-mono text-xs tabular-nums shrink-0">
+                          <p class="font-bold text-emerald-300">${montoT > 0 ? formatoDinero(montoT) : 'Libre ($0)'}</p>
+                          <p class="text-[10px] text-amber-300">${pctAdq}% pase</p>
+                        </div>
+                      </div>`;
+                    })
+                    .join('')}
+                </div>`
+          }
+        </div>
+
+        <div class="p-4 rounded-2xl bg-surface border border-sky-500/25 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="font-display text-xl font-bold text-white">Vuelven de préstamo</h3>
+              <p class="text-[11px] text-slate-400">Jugadores propios cedidos, fecha de retorno, repesca y opción/obligación de compra.</p>
+            </div>
+            <span class="font-mono text-xs px-2 py-0.5 rounded-lg bg-sky-950/60 border border-sky-500/40 text-sky-300 tabular-nums">${prestamosSalientesAC.length + cesionesAfilAC.length}</span>
+          </div>
+          ${
+            prestamosSalientesAC.length === 0 && cesionesAfilAC.length === 0
+              ? `<p class="text-xs text-slate-400 py-2">No tenés futbolistas propios cedidos a préstamo actualmente.</p>`
+              : `<div class="space-y-2">
+                  ${prestamosSalientesAC
+                    .map((pr) => {
+                      const jP = (state.jugadores || []).find((x) => x.id === pr.jugador_id);
+                      const recNom = resolverNombreClubBadge(pr.club_receptor_id || pr.club_receptor_nombre, clubPorIdAC) || 'Club Receptor';
+                      const opMonto = Number(pr.opcion_compra_monto || 0);
+                      const obligTipo = pr.obligacion_compra_tipo || 'NINGUNA';
+                      const obligTxt =
+                        obligTipo !== 'NINGUNA'
+                          ? `Obligación (${obligTipo}${pr.obligacion_compra_meta ? `: ${pr.obligacion_compra_meta}` : ''})`
+                          : opMonto > 0
+                          ? `Opción: ${formatoDinero(opMonto)}`
+                          : 'Sin opción de compra';
+                      return `<div class="p-3 rounded-xl bg-panel/70 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                        <div class="min-w-0">
+                          <button type="button" data-ficha-id="${esc(pr.jugador_id)}" class="btn-ac-ver-ficha text-sm font-semibold text-white hover:text-emerald-300 text-left truncate">${esc(jP?.nombre || pr.jugador_nombre || 'Jugador')}</button>
+                          <p class="text-[11px] text-slate-400">En: <strong class="text-sky-300">${esc(recNom)}</strong> · Retorno: <strong class="text-slate-200">Fin Temp. ${pr.temporada_fin || state.sala?.temporada_actual || 1}</strong></p>
+                          <p class="text-[10px] ${obligTipo !== 'NINGUNA' ? 'text-amber-300' : opMonto > 0 ? 'text-emerald-300' : 'text-slate-400'}">${esc(obligTxt)}${pr.clausula_repesca ? ' · Cláusula de repesca activa' : ''}</p>
+                        </div>
+                        ${
+                          pr.clausula_repesca
+                            ? `<span class="px-2.5 py-1.5 rounded-lg bg-amber-950/50 border border-amber-500/40 text-[10px] font-semibold text-amber-200 shrink-0">Repesca disponible</span>`
+                            : ''
+                        }
+                      </div>`;
+                    })
+                    .join('')}
+                  ${cesionesAfilAC
+                    .map(({ jugId, info, jug }) => `<div class="p-3 rounded-xl bg-panel/70 border border-indigo-500/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <button type="button" data-ficha-id="${esc(jugId)}" class="btn-ac-ver-ficha text-sm font-semibold text-white hover:text-emerald-300 text-left truncate">${esc(jug.nombre)}</button>
+                        <p class="text-[11px] text-slate-400">Afiliado: <strong class="text-indigo-300">${esc(info.club_nombre)}</strong> (${esc(info.pais || 'Local')}) · Retorno: <strong class="text-slate-200">Fin Temp. ${state.sala?.temporada_actual || 1}</strong></p>
+                        <p class="text-[10px] text-slate-300">Sin opción de compra${info.clausula_repesca ? ' · Con cláusula de repesca' : ''}</p>
+                      </div>
+                      ${
+                        info.clausula_repesca
+                          ? `<button type="button" data-ac-repescar="${esc(jugId)}" class="btn-ac-repescar-afil min-h-[36px] px-3 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/45 text-[11px] font-semibold text-amber-200 shrink-0">Repescar</button>`
+                          : ''
+                      }
+                    </div>`)
+                    .join('')}
+                </div>`
+          }
+        </div>
+
+        <div class="p-4 rounded-2xl bg-surface border border-amber-500/25 space-y-3">
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="font-display text-xl font-bold text-white">Progreso de cedidos</h3>
+              <p class="text-[11px] text-slate-400">Seguimiento fecha a fecha de rendimiento, experiencia acumulada y residencia extranjera.</p>
+            </div>
+            <span class="font-mono text-xs px-2 py-0.5 rounded-lg bg-amber-950/60 border border-amber-500/40 text-amber-300 tabular-nums">${cedidosProgresoAC.length}</span>
+          </div>
+          ${
+            cedidosProgresoAC.length === 0
+              ? `<p class="text-xs text-slate-400 py-2">Cuando cedas jugadores a otros clubes o filiales vas a ver acá su evolución fecha a fecha.</p>`
+              : `<div class="space-y-2">
+                  ${cedidosProgresoAC
+                    .map(({ jug, rc, destNom }) => {
+                      const pj = Number(rc?.pj || 0);
+                      const mins = Number(rc?.minutos || 0);
+                      const g = Number(rc?.goles || 0);
+                      const a = Number(rc?.asistencias || 0);
+                      const nota = Number(rc?.nota_media || 6.5).toFixed(1);
+                      const xp = Number(jug.xp_prestamo_acumulada ?? rc?.crecimiento_acum ?? 0).toFixed(2);
+                      const diasRes = Number(jug.dias_residencia_extranjera || 0);
+                      return `<div class="p-3 rounded-xl bg-panel/70 border ${rc?.liga_chica ? 'border-amber-500/45' : 'border-white/10'} space-y-1.5 tabular-nums">
+                        <div class="flex flex-wrap items-center justify-between gap-2">
+                          <button type="button" data-ficha-id="${esc(jug.id)}" class="btn-ac-ver-ficha text-sm font-semibold text-white hover:text-emerald-300">${esc(jug.nombre)}</button>
+                          <span class="text-[11px] text-sky-300 font-semibold">${esc(destNom)}</span>
+                        </div>
+                        <div class="grid grid-cols-2 sm:grid-cols-5 gap-1.5 text-[11px] font-mono">
+                          <div class="px-2 py-1 rounded bg-canvas border border-white/5"><span class="text-slate-400">PJ</span> <strong class="text-white">${pj}</strong></div>
+                          <div class="px-2 py-1 rounded bg-canvas border border-white/5"><span class="text-slate-400">Min</span> <strong class="text-sky-300">${mins}'</strong></div>
+                          <div class="px-2 py-1 rounded bg-canvas border border-white/5"><span class="text-slate-400">G/A</span> <strong class="text-emerald-300">${g}/${a}</strong></div>
+                          <div class="px-2 py-1 rounded bg-canvas border border-white/5"><span class="text-slate-400">Nota</span> <strong class="text-white">${nota}</strong></div>
+                          <div class="px-2 py-1 rounded bg-canvas border border-white/5"><span class="text-slate-400">XP</span> <strong class="text-amber-300">+${xp}</strong></div>
+                        </div>
+                        ${
+                          diasRes > 0 || jug.doble_nacionalidad
+                            ? `<p class="text-[10px] text-indigo-200">Residencia extranjera: <strong>${diasRes}/730 días</strong>${jug.doble_nacionalidad ? ' · Doble nacionalidad desbloqueada' : ''}</p>`
+                            : ''
+                        }
+                        ${
+                          rc?.liga_chica
+                            ? `<p class="text-[10px] font-semibold text-amber-300">⚠️ La categoría le queda chica: crecimiento técnico ×0.5. Conviene considerar la repesca.</p>`
+                            : ''
+                        }
+                      </div>`;
+                    })
+                    .join('')}
+                </div>`
+          }
+        </div>
+      </div>
+    `;
+  }
+
   root.innerHTML = `
     <div class="space-y-4">
       <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -36841,6 +37501,11 @@ function renderPlantilla() {
           plTab === 'parte_medico' ? 'bg-rose-600 text-white' : 'text-slate-300 hover:text-white'
         }">
           Parte Médico
+        </button>
+        <button data-pl-tab="altas_cesiones" class="btn-pl-subtab min-h-[40px] px-3 rounded-lg text-[11px] sm:text-xs font-semibold whitespace-nowrap shrink-0 ${
+          plTab === 'altas_cesiones' ? 'bg-sky-600 text-white' : 'text-slate-300 hover:text-white'
+        }">
+          Altas y Cesiones
         </button>
         <button data-pl-tab="promesas" class="btn-pl-subtab min-h-[40px] px-3 rounded-lg text-[11px] sm:text-xs font-semibold whitespace-nowrap shrink-0 ${
           plTab === 'promesas' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300 hover:text-white'
@@ -36972,6 +37637,37 @@ function renderPlantilla() {
     };
   });
 
+  document.querySelectorAll('.btn-pl-grupo').forEach((b) => {
+    b.onclick = () => {
+      state.plantillaFiltroGrupo = b.dataset.plGrupo || 'TODOS';
+      renderPlantilla();
+    };
+  });
+  document.querySelectorAll('details[data-pl-grupo-box]').forEach((det) => {
+    det.ontoggle = () => {
+      if (!state.plantillaGruposAbiertos || typeof state.plantillaGruposAbiertos !== 'object') {
+        state.plantillaGruposAbiertos = { TITULAR: true, CONVOCADO: true, RESERVA: true };
+      }
+      state.plantillaGruposAbiertos[det.dataset.plGrupoBox] = det.open;
+    };
+  });
+  document.querySelectorAll('.btn-pl-mover-grupo').forEach((b) => {
+    b.onclick = async (e) => {
+      e.stopPropagation();
+      b.disabled = true;
+      await cambiarGrupoPlantelJugador(b.dataset.moverJug, b.dataset.moverGrupo);
+    };
+  });
+  document.querySelectorAll('.btn-ac-repescar-afil').forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      await repescarJugadorDeAfiliado(b.dataset.acRepescar);
+    };
+  });
+  document.querySelectorAll('.btn-ac-ver-ficha').forEach((b) => {
+    b.onclick = () => abrirModalFichaJugador(b.dataset.fichaId);
+  });
+
   document.querySelectorAll('.btn-pl-pos').forEach((b) => {
     b.onclick = () => {
       state.plantillaFiltroPos = b.dataset.plPos || 'TODOS';
@@ -36995,6 +37691,7 @@ function renderPlantilla() {
   const btnPlLimpiar = document.getElementById('btn-pl-filtros-limpiar');
   if (btnPlLimpiar) {
     btnPlLimpiar.onclick = () => {
+      state.plantillaFiltroGrupo = 'TODOS';
       state.plantillaFiltroPos = 'TODOS';
       state.plantillaFiltroEdad = 'TODAS';
       state.plantillaOrden = 'default';
@@ -37661,6 +38358,7 @@ function renderMercado() {
                                 : esc(j._clubNombre)
                             }${j._esHumano ? ' (Usuario)' : !j._esLibre ? ` · ${esc(j._pais)}${j._catClub?.division === 'SEGUNDA' ? ' (2ª)' : ''}` : ''}
                           </p>
+                          ${!j._esCatalogo ? renderInsigniasCesionCopropHTML(jNorm, clubPorId) : ''}
                           ${
                             cantPujasCola > 0
                               ? `<p class="text-[11px] text-sky-300 mt-0.5 tabular-nums">${cantPujasCola} oferta(s) en puja al cierre</p>`
@@ -38501,6 +39199,11 @@ function renderMercado() {
                           <span class="text-xs text-slate-400">${esc(p.posicion)} · ${p.edad}a · ${p.media} MED · ${esc(persTxt)}</span>
                         </div>
                         <p class="text-xs text-slate-300">Club: <strong>${esc(p.club_nombre)}</strong> · Publicado J${p.jornada_publicado || 1}</p>
+                        ${(() => {
+                          const jugPubRaw = p.jugador_id ? jugPorId.get(p.jugador_id) : null;
+                          const jugPubNorm = jugPubRaw ? normalizarAtributosJugador(jugPubRaw) : p;
+                          return renderInsigniasCesionCopropHTML(jugPubNorm, clubPorId);
+                        })()}
                         <p class="text-[11px] font-medium text-emerald-200/95 bg-canvas/70 border border-white/10 rounded-lg px-2.5 py-1 inline-block">
                           ${esc(condTxt)}
                         </p>
