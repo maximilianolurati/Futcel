@@ -794,6 +794,84 @@ export interface SupabaseUpdateQueryResult {
   error?: { message?: string; code?: string } | null;
 }
 
+export interface PartidoVivoItem {
+  id: string | number;
+  local_id?: string | number | null;
+  visitante_id?: string | number | null;
+  local_nombre?: string | null;
+  visitante_nombre?: string | null;
+  local?: string | null;
+  visitante?: string | null;
+  local_es_humano?: boolean;
+  visitante_es_humano?: boolean;
+}
+
+export interface VivoEnPantallaEstado {
+  id: string;
+  activa: boolean;
+  es_pretemporada: boolean;
+  temporada: number;
+  jornada: number;
+  minuto: number;
+  inicio_ms: number;
+  iniciada_en_ms: number;
+  duracion_ms: number;
+  partido_ids: string[];
+  partidos: PartidoVivoItem[];
+  indiceActivo: number;
+  cerradoPorUsuario: boolean;
+}
+
+export function seleccionarIndicePartidoVivo(
+  partidos: PartidoVivoItem[],
+  miClubId?: string | number | null,
+  miClubNombre?: string | null,
+  clubesHumanosIds?: Set<string>,
+  clubesHumanosNombres?: Set<string>
+): number {
+  const lista = Array.isArray(partidos) ? partidos.filter(Boolean) : [];
+  if (lista.length === 0) return 0;
+  const miIdStr = miClubId !== null && miClubId !== undefined ? String(miClubId) : '';
+  const miNom = String(miClubNombre || '').trim().toLowerCase();
+
+  // 1. Coincidencia normalizada por ID (String)
+  if (miIdStr) {
+    const byId = lista.findIndex(
+      (m) => String(m?.local_id ?? '') === miIdStr || String(m?.visitante_id ?? '') === miIdStr
+    );
+    if (byId >= 0) return byId;
+  }
+
+  // 2. Fallback por nombre normalizado del club
+  if (miNom) {
+    const byName = lista.findIndex(
+      (m) =>
+        String(m?.local_nombre || m?.local || '').trim().toLowerCase() === miNom ||
+        String(m?.visitante_nombre || m?.visitante || '').trim().toLowerCase() === miNom
+    );
+    if (byName >= 0) return byName;
+  }
+
+  // 3. Fallback si quedó libre o no jugó (ej. Copa): priorizar cruce entre clubes humanos
+  const byHumanClash = lista.findIndex((m) => {
+    const locNom = String(m?.local_nombre || m?.local || '').trim().toLowerCase();
+    const visNom = String(m?.visitante_nombre || m?.visitante || '').trim().toLowerCase();
+    const locH =
+      Boolean(m?.local_es_humano) ||
+      Boolean(clubesHumanosIds?.has(String(m?.local_id ?? ''))) ||
+      Boolean(clubesHumanosNombres?.has(locNom));
+    const visH =
+      Boolean(m?.visitante_es_humano) ||
+      Boolean(clubesHumanosIds?.has(String(m?.visitante_id ?? ''))) ||
+      Boolean(clubesHumanosNombres?.has(visNom));
+    return locH && visH;
+  });
+  if (byHumanClash >= 0) return byHumanClash;
+
+  // 4. Fallback obligatorio: partido principal de la fecha
+  return 0;
+}
+
 export async function ejecutarAvanceUnaJornadaSegura(params: {
   salaId: string;
   jornadaActual: number;
@@ -807,8 +885,14 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
     jornadaActualEsperada: number;
     cambios: Record<string, unknown>;
   }) => Promise<SupabaseUpdateQueryResult>;
-  simularUnicaJornada: (siguienteJornada: number) => Promise<Array<{ id: string }>>;
-}): Promise<{ ok: boolean; motivo?: string; siguienteJornada?: number; vivoActual?: TransmisionVivoConfig }> {
+  simularUnicaJornada: (siguienteJornada: number) => Promise<PartidoVivoItem[]>;
+}): Promise<{
+  ok: boolean;
+  motivo?: string;
+  siguienteJornada?: number;
+  vivoActual?: TransmisionVivoConfig;
+  partidosSimulados?: PartidoVivoItem[];
+}> {
   const {
     salaId,
     jornadaActual,
@@ -864,12 +948,13 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
     return { ok: false, motivo: 'No se pudo bloquear la jornada (posible avance concurrente).' };
   }
 
+  let actualizacionFinalOk = false;
   try {
     // Paso 2: simular exactamente esa única jornada
     const partidosSimulados = await simularUnicaJornada(siguienteJornada);
     const nowVivo = Date.now();
     const idsPartidos = Array.isArray(partidosSimulados)
-      ? partidosSimulados.map((p) => String(p?.id || '')).filter(Boolean)
+      ? partidosSimulados.map((p) => String(p?.id ?? '')).filter(Boolean)
       : [];
     const vivoActual: TransmisionVivoConfig = {
       id: `${esPretemporada ? 'pre' : 'ofi'}_T${temporada}_J${jornadaActual}_${nowVivo}`,
@@ -892,7 +977,8 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
       transmision_vivo: vivoActual,
     };
 
-    await actualizarSalaCondicional({
+    // UNA sola escritura: jornada_actual + config_competiciones.vivo_actual + liberación de candado
+    const finalRes = await actualizarSalaCondicional({
       id: salaId,
       jornadaActualEsperada: jornadaActual,
       cambios: {
@@ -900,19 +986,25 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
         config_competiciones: cfgFinal,
       },
     });
+    if (!finalRes?.error) {
+      actualizacionFinalOk = true;
+    }
 
-    return { ok: true, siguienteJornada, vivoActual };
+    return { ok: true, siguienteJornada, vivoActual, partidosSimulados };
   } finally {
-    await actualizarSalaCondicional({
-      id: salaId,
-      jornadaActualEsperada: siguienteJornada,
-      cambios: {
-        config_competiciones: {
-          ...cfgLock,
-          avanzando_lock_hasta: null,
+    // Solo liberar el candado si la escritura única final NO ocurrió (nunca pisar vivo_actual tras guardarlo).
+    if (!actualizacionFinalOk) {
+      await actualizarSalaCondicional({
+        id: salaId,
+        jornadaActualEsperada: jornadaActual,
+        cambios: {
+          config_competiciones: {
+            ...cfgLock,
+            avanzando_lock_hasta: null,
+          },
         },
-      },
-    }).catch(() => {});
+      }).catch(() => {});
+    }
   }
 }
 
@@ -954,9 +1046,9 @@ export function PanelVivoSeguro({
         <button
           type="button"
           onClick={onVolverResumen}
-          className="min-h-[34px] px-3 rounded-xl bg-white/10 hover:bg-white/15 text-slate-100 text-[11px] font-semibold shrink-0"
+          className="min-h-[34px] px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-[11px] font-bold shrink-0"
         >
-          Volver a Resumen
+          Cerrar Resumen Final
         </button>
       </div>
       <div className="grid grid-cols-3 gap-1">
@@ -1416,12 +1508,66 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     return mercadoFiltradoMemo.slice(start, start + MERCADO_PAGE_SIZE);
   }, [mercadoFiltradoMemo, paginaMercadoActual]);
 
+  const [vivoEnPantalla, setVivoEnPantalla] = useState<VivoEnPantallaEstado | null>(null);
+  const vivoEnPantallaRef = useRef<VivoEnPantallaEstado | null>(null);
+
+  const abrirVivoEnPantalla = (
+    partidosSimulados: PartidoVivoItem[],
+    opts?: {
+      id?: string;
+      esPretemporada?: boolean;
+      temporada?: number;
+      jornada?: number;
+      duracionMs?: number;
+    }
+  ): VivoEnPantallaEstado => {
+    const lista = Array.isArray(partidosSimulados) ? partidosSimulados.filter(Boolean) : [];
+    const nowMs = Date.now();
+    const temporada = Number(opts?.temporada ?? inicioDatos?.temporada_actual ?? 1);
+    const jornada = Number(opts?.jornada ?? inicioDatos?.jornada_actual ?? 1);
+    const esPre = Boolean(opts?.esPretemporada);
+    const indiceActivo = seleccionarIndicePartidoVivo(lista, inicioDatos?.club_id, inicioDatos?.club_nombre);
+    const nextVivo: VivoEnPantallaEstado = {
+      id: opts?.id || `${esPre ? 'pre' : 'ofi'}_T${temporada}_J${jornada}_${nowMs}`,
+      activa: true,
+      es_pretemporada: esPre,
+      temporada,
+      jornada,
+      minuto: 0,
+      inicio_ms: nowMs,
+      iniciada_en_ms: nowMs,
+      duracion_ms: Math.max(1000, Number(opts?.duracionMs || 90000)),
+      partido_ids: lista.map((p) => String(p?.id ?? '')).filter(Boolean),
+      partidos: lista,
+      indiceActivo,
+      cerradoPorUsuario: false,
+    };
+    vivoEnPantallaRef.current = nextVivo;
+    setVivoEnPantalla(nextVivo);
+    setTab('resumen');
+    setInicioSubtab('pretemporada_vivo');
+    return nextVivo;
+  };
+
+  const cerrarResumenFinalVivo = () => {
+    if (vivoEnPantallaRef.current) {
+      vivoEnPantallaRef.current = { ...vivoEnPantallaRef.current, cerradoPorUsuario: true, activa: false };
+    }
+    vivoEnPantallaRef.current = null;
+    setVivoEnPantalla(null);
+    setInicioSubtab('resumen');
+  };
+
   useEffect(() => {
     setCorreosLocal(Array.isArray(inicioDatos?.correos_vestuario) ? inicioDatos.correos_vestuario : []);
   }, [inicioDatos?.correos_vestuario]);
 
-  // Si vivo_actual está activo sin haber llegado al minuto 90, abrir siempre Inicio -> Pretemp. / Vivo en minuto 0
+  // Fuente única de verdad en memoria: mientras vivoEnPantallaRef.current no sea null y no haya sido cerrado por el usuario,
+  // ningún fetch/polling/Realtime de salas o partidos puede ponerlo en null, cambiar de pestaña ni darlo por terminado.
   useEffect(() => {
+    if (vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario) {
+      return;
+    }
     const vivo = inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo || null;
     if (!vivo || vivo.activa === false) return;
     const inicioMs = Number(vivo.inicio_ms || vivo.iniciada_en_ms || 0);
@@ -1434,9 +1580,14 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
 
   // Helper protegido de avance de jornada (+1 estricto con ref local en try/finally)
   const ejecutarAvanceLocalProtegido = async (
-    accion: () => Promise<void>
+    accion: () => Promise<PartidoVivoItem[] | void>
   ): Promise<boolean> => {
     if (avanceEnCursoRef.current) return false;
+    if (vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario) {
+      setTab('resumen');
+      setInicioSubtab('pretemporada_vivo');
+      return false;
+    }
     const vivo = inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo || null;
     if (vivo && vivo.activa !== false) {
       const ini = Number(vivo.inicio_ms || vivo.iniciada_en_ms || 0);
@@ -1449,7 +1600,10 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     }
     avanceEnCursoRef.current = true;
     try {
-      await accion();
+      const partidosRes = await accion();
+      if (Array.isArray(partidosRes) && partidosRes.length > 0) {
+        abrirVivoEnPantalla(partidosRes);
+      }
       return true;
     } finally {
       avanceEnCursoRef.current = false;
@@ -1588,18 +1742,18 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       </header>
       <main>
         <ErrorBoundary onReload={onRecargarDatos}>
-          {tab === 'resumen' && inicioSubtab === 'pretemporada_vivo' ? (
+          {(tab === 'resumen' && inicioSubtab === 'pretemporada_vivo') || (vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario) ? (
             <ErrorBoundary
               fallbackTitle="No se pudo mostrar el partido en vivo"
               buttonLabel="Volver a Resumen"
-              onReload={() => setInicioSubtab('resumen')}
+              onReload={cerrarResumenFinalVivo}
             >
               <PanelVivoSeguro
-                vivo={inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo}
+                vivo={vivoEnPantallaRef.current || vivoEnPantalla || inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo}
                 mapaCalor={inicioDatos?.mapa_calor_vivo}
                 xg={inicioDatos?.xg_ultimo_partido}
                 incidencias={[]}
-                onVolverResumen={() => setInicioSubtab('resumen')}
+                onVolverResumen={cerrarResumenFinalVivo}
               />
             </ErrorBoundary>
           ) : tab === 'resumen' ? (
