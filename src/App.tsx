@@ -608,6 +608,12 @@ export interface JugadorPlantelResumen {
   resumen_cesion?: ResumenCesionJugador | null;
   xp_prestamo_acumulada?: number | null;
   dias_residencia_extranjera?: number | null;
+  anios_contrato?: number | null;
+  contrato_vence_en?: string | null;
+  afecto_clubes?: Record<string, number> | null;
+  vinculos_jugadores?: Record<string, number> | null;
+  retiro_pospuesto_hasta?: string | null;
+  riesgo_recaida_fechas?: number | null;
   atributos?: Record<string, unknown> | null;
   _permitirLimpiarCesionCoprop?: boolean;
 }
@@ -968,6 +974,8 @@ export interface CorreoVestuarioDT {
   efecto_resumen?: string | null;
 }
 
+export type LesionGravedad = 'LEVE' | 'MODERADA' | 'GRAVE';
+
 export interface ParteMedicoJugador {
   jugador_id: string;
   nombre: string;
@@ -977,6 +985,144 @@ export interface ParteMedicoJugador {
   carga_minutos_recientes: number;
   historial_lesiones_count: number;
   recomendacion: string;
+  gravedad?: LesionGravedad | null;
+  dias_virtuales?: number | null;
+  riesgo_recaida_fechas?: number | null;
+}
+
+export const DURACIONES_CONTRATO_PASOS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5] as const;
+
+export function formatearDuracionContrato(anios: number): string {
+  const n = Math.max(1, Math.min(5, Math.round(Number(anios || 1) * 2) / 2));
+  const ent = Math.floor(n);
+  const media = Math.abs(n - ent - 0.5) < 0.01;
+  const base = ent === 1 ? '1 año' : `${ent} años`;
+  return media ? `${base} y 1/2` : base;
+}
+
+export function calcularFechaVenceContratoISO(anios: number, fechaBaseISO = '2026-04-15'): string {
+  const m = String(fechaBaseISO || '2026-04-15').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const base = m
+    ? new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])))
+    : new Date(Date.UTC(2026, 3, 15));
+  const dias = Math.round(Math.max(0.5, Math.min(5, Number(anios || 1))) * 365);
+  base.setUTCDate(base.getUTCDate() + dias);
+  return base.toISOString().slice(0, 10);
+}
+
+export function diasRestantesContratoVirtual(
+  jugador: { contrato_vence_en?: string | null; anios_contrato?: number | null; atributos?: Record<string, unknown> | null },
+  fechaVirtualISO = '2026-04-15'
+): number {
+  const venceRaw =
+    jugador?.contrato_vence_en ||
+    (typeof jugador?.atributos?.contrato_vence_en === 'string' ? jugador.atributos.contrato_vence_en : null);
+  if (venceRaw && /^\d{4}-\d{2}-\d{2}/.test(venceRaw)) {
+    const a = new Date(`${fechaVirtualISO.slice(0, 10)}T00:00:00Z`).getTime();
+    const b = new Date(`${venceRaw.slice(0, 10)}T00:00:00Z`).getTime();
+    if (Number.isFinite(a) && Number.isFinite(b)) {
+      return Math.max(0, Math.round((b - a) / 86_400_000));
+    }
+  }
+  const anios = Number(jugador?.atributos?.anios_contrato_exacto ?? jugador?.anios_contrato ?? 2);
+  return Math.max(0, Math.round(anios * 365));
+}
+
+export function detectarAvalExCompanero(
+  objetivo: { id?: string; club_id?: string | null; club_origen?: string | null; vinculos_jugadores?: Record<string, number> | null; atributos?: Record<string, unknown> | null },
+  plantelActual: Array<{ id: string; nombre: string; club_origen?: string | null; vinculos_jugadores?: Record<string, number> | null; atributos?: Record<string, unknown> | null }>
+): { jugador_id: string; nombre: string; vinculo: number; bonoPredisposicion: number } | null {
+  const vincObj = (objetivo?.vinculos_jugadores ?? objetivo?.atributos?.vinculos_jugadores ?? {}) as Record<string, number>;
+  let mejor: { jugador_id: string; nombre: string; vinculo: number; bonoPredisposicion: number } | null = null;
+  for (const comp of plantelActual) {
+    if (!comp?.id || comp.id === objetivo?.id) continue;
+    const vincComp = (comp?.vinculos_jugadores ?? comp?.atributos?.vinculos_jugadores ?? {}) as Record<string, number>;
+    const v = Math.max(Number(vincObj[comp.id] ?? 0), Number(vincComp[String(objetivo?.id || '')] ?? 0));
+    if (v >= 40 && (!mejor || v > mejor.vinculo)) {
+      mejor = { jugador_id: comp.id, nombre: comp.nombre, vinculo: v, bonoPredisposicion: Math.round(8 + (v - 40) * 0.25) };
+    }
+  }
+  return mejor;
+}
+
+export function evaluarRiesgoRetiroJugador(
+  jugador: {
+    edad: number;
+    club_id?: string | null;
+    afecto_clubes?: Record<string, number> | null;
+    retiro_pospuesto_hasta?: string | null;
+    atributos?: Record<string, unknown> | null;
+  },
+  lesionesGravesPrevias = 0,
+  fechaVirtualISO = '2026-04-15'
+): { evaluaRetiro: boolean; aviso6Meses: boolean; motivo: string; afectoClub: number; puedeSeguirUnAnio: boolean } {
+  const afectos = (jugador.afecto_clubes ?? jugador.atributos?.afecto_clubes ?? {}) as Record<string, number>;
+  const afectoClub = Number(jugador.club_id ? (afectos[jugador.club_id] ?? 0) : 0);
+  const posp = jugador.retiro_pospuesto_hasta || (typeof jugador.atributos?.retiro_pospuesto_hasta === 'string' ? jugador.atributos.retiro_pospuesto_hasta : null);
+  if (posp && /^\d{4}-\d{2}-\d{2}/.test(posp)) {
+    const d = Math.round((new Date(`${posp.slice(0, 10)}T00:00:00Z`).getTime() - new Date(`${fechaVirtualISO.slice(0, 10)}T00:00:00Z`).getTime()) / 86_400_000);
+    if (d > 90) {
+      return { evaluaRetiro: false, aviso6Meses: false, motivo: `Retiro pospuesto hasta ${posp}`, afectoClub, puedeSeguirUnAnio: afectoClub >= 30 };
+    }
+  }
+  const porEdad = Number(jugador.edad || 0) >= 35;
+  const porLesiones = Number(jugador.edad || 0) >= 30 && lesionesGravesPrevias >= 2;
+  if (!porEdad && !porLesiones) {
+    return { evaluaRetiro: false, aviso6Meses: false, motivo: '', afectoClub, puedeSeguirUnAnio: afectoClub >= 30 };
+  }
+  return {
+    evaluaRetiro: true,
+    aviso6Meses: true,
+    motivo: porEdad ? `${jugador.edad} años (evaluación natural de fin de carrera)` : `${lesionesGravesPrevias} lesiones graves acumuladas`,
+    afectoClub,
+    puedeSeguirUnAnio: afectoClub >= 30,
+  };
+}
+
+export function generarDetalleLesionJugador(
+  opts: { fatiga?: number; cargaMinutos?: number; cespedPct?: number; edad?: number; recaida?: boolean; rnd?: number } = {}
+): { gravedad: LesionGravedad; dias_virtuales: number; fechas: number; tipo: string } {
+  const fatiga = Number(opts.fatiga ?? 10);
+  const carga = Number(opts.cargaMinutos ?? 0);
+  const cesped = Number(opts.cespedPct ?? 85);
+  const edad = Number(opts.edad ?? 25);
+  const recaida = Boolean(opts.recaida);
+  const r = typeof opts.rnd === 'number' ? Math.max(0, Math.min(0.9999, opts.rnd)) : Math.random();
+  const sesgoGrave =
+    (fatiga >= 30 ? 0.08 : 0) +
+    (carga >= 270 ? 0.06 : 0) +
+    (cesped < 65 ? 0.07 : 0) +
+    (edad >= 31 ? 0.05 : 0) +
+    (recaida ? 0.14 : 0);
+  const pGrave = Math.min(0.45, 0.14 + sesgoGrave);
+  const pMod = Math.min(0.78, 0.48 + sesgoGrave * 0.5);
+  if (r < pGrave) {
+    const dias = 35 + Math.floor(r * 1000) % 56;
+    return { gravedad: 'GRAVE', dias_virtuales: Math.min(90, Math.max(35, dias)), fechas: Math.max(5, Math.round(dias / 7)), tipo: 'Rotura muscular / ligamentaria' };
+  }
+  if (r < pMod) {
+    const dias = 12 + Math.floor(r * 1000) % 17;
+    return { gravedad: 'MODERADA', dias_virtuales: Math.min(28, Math.max(12, dias)), fechas: Math.max(2, Math.round(dias / 7)), tipo: 'Desgarro grado I' };
+  }
+  const dias = 4 + Math.floor(r * 1000) % 7;
+  return { gravedad: 'LEVE', dias_virtuales: Math.min(10, Math.max(4, dias)), fechas: Math.max(1, Math.round(dias / 7)), tipo: 'Sobrecarga muscular' };
+}
+
+export function calcularCostoSeguroMedicoClub(nominaTotal: number): number {
+  return Math.max(25_000, Math.round(Math.max(0, Number(nominaTotal || 0)) * 0.015));
+}
+
+export function calcularCostoAcelerarRecuperacion(
+  diasVirtualesRestantes: number,
+  salarioJugador: number,
+  seguroMedicoActivo = false
+): { costoBase: number; costoFinal: number; descuentoSeguro: number; diasReducidos: number; diasRestantes: number } {
+  const dias = Math.max(1, Math.round(Number(diasVirtualesRestantes || 7)));
+  const diasReducidos = Math.max(1, Math.floor(dias * 0.35));
+  const diasRestantes = Math.max(1, dias - diasReducidos);
+  const costoBase = Math.max(35_000, Math.round((Math.max(15_000, Number(salarioJugador || 30_000)) * 0.8 + diasReducidos * 9_500) / 5_000) * 5_000);
+  const descuentoSeguro = seguroMedicoActivo ? Math.round(costoBase * 0.5) : 0;
+  return { costoBase, costoFinal: costoBase - descuentoSeguro, descuentoSeguro, diasReducidos, diasRestantes };
 }
 
 export interface OpinionAficionDesglose {
