@@ -845,7 +845,433 @@ function sellarRecesoCompeticiones(cfg, { recesoNombre, temporada, clubes = stat
     participantes,
     competiciones
   );
+  // Evaluación de retiros en cada receso (desde los 35 años o lesiones graves repetidas)
+  const fechaVirtReceso = out.calendario?.fecha_virtual_iso || '2026-04-15';
+  const avisosRetiroMap = out.retiro_avisos && typeof out.retiro_avisos === 'object' ? { ...out.retiro_avisos } : {};
+  const clubesUpdatesRetiro = [];
+  for (const clH of (clubes || []).filter((c) => c && c.es_humano)) {
+    const dirH = clH.directiva_presidente && typeof clH.directiva_presidente === 'object' ? { ...clH.directiva_presidente } : {};
+    const correosH = Array.isArray(dirH.correos_vestuario) ? [...dirH.correos_vestuario] : [];
+    let huboCorreoRet = false;
+    const plantelH = (jugadores || []).filter((j) => j && j.club_id === clH.id && !j.retirado);
+    for (const jRaw of plantelH) {
+      const evRet = evaluarRiesgoRetiroJugador(jRaw, { config_competiciones: out });
+      if (!evRet.aviso6Meses) continue;
+      const claveAviso = `${jRaw.id}_T${temp}`;
+      if (avisosRetiroMap[claveAviso]) continue;
+      avisosRetiroMap[claveAviso] = {
+        jugador_id: jRaw.id,
+        club_id: clH.id,
+        nombre: jRaw.nombre,
+        edad: Number(jRaw.edad || 0),
+        temporada: temp,
+        receso: recesoNombre,
+        motivo: evRet.motivo,
+        afecto_club: evRet.afectoClub,
+        puede_extender: evRet.puedeSeguirUnAnio,
+        fecha_aviso: fechaVirtReceso,
+        fecha_retiro_est: sumarDiasFechaYMD(fechaVirtReceso, 180),
+      };
+      const yaCorreo = correosH.some((c) => c && c.tipo_alerta === 'AVISO_RETIRO' && c.jugador_id === jRaw.id);
+      if (!yaCorreo) {
+        const dtNom = clH.entrenador?.nombre || 'Director Técnico';
+        correosH.unshift({
+          id: uuid(),
+          tipo_alerta: 'AVISO_RETIRO',
+          fecha_jornada: Number(state.sala?.jornada_actual || 1),
+          dt_nombre: dtNom,
+          dt_estilo: clH.estilo_juego || 'EQUILIBRADO',
+          jugador_id: jRaw.id,
+          jugador_nombre: jRaw.nombre,
+          jugador_personalidad: jRaw.personalidad || 'PROFESIONAL',
+          asunto: `Posible retiro en 6 meses: ${jRaw.nombre} (${jRaw.edad}a)`,
+          mensaje: `${jRaw.nombre} evalúa retirarse en aproximadamente 6 meses virtuales (${evRet.motivo}). ${evRet.puedeSeguirUnAnio ? `Por su gran afecto con el club (${evRet.afectoClub >= 0 ? '+' : ''}${evRet.afectoClub}), podés ofrecerle seguir 1 año o 1 año y 1/2 desde su ficha.` : `Afecto actual con el club: ${evRet.afectoClub >= 0 ? '+' : ''}${evRet.afectoClub} (necesita >= +30 para considerar seguir 1 año más).`}`,
+          sugerencia: 'SATISFECHO',
+          respondido: false,
+          respuesta: null,
+          efecto_resumen: null,
+        });
+        huboCorreoRet = true;
+      }
+    }
+    if (huboCorreoRet) {
+      clubesUpdatesRetiro.push({
+        id: clH.id,
+        directiva_presidente: {
+          ...dirH,
+          correos_vestuario: correosH.slice(0, 14),
+        },
+      });
+    }
+  }
+  out.retiro_avisos = avisosRetiroMap;
+  if (clubesUpdatesRetiro.length > 0 && state._pendientesCorreosRetiro) {
+    state._pendientesCorreosRetiro.push(...clubesUpdatesRetiro);
+  } else if (clubesUpdatesRetiro.length > 0) {
+    state._pendientesCorreosRetiro = clubesUpdatesRetiro;
+  }
   return { cfg: out, jugadoresProgresoUpdates: resRes.jugadoresProgresoUpdates };
+}
+
+// ============================================================================
+// CLUBES FAVORITOS, VÍNCULOS, CONTRATOS 1-5A (0.5), RETIROS Y ECONOMÍA MÉDICA
+// ============================================================================
+const DURACIONES_CONTRATO_PASOS = [1, 1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5];
+
+function formatearDuracionContrato(anios) {
+  const n = clampNum(Math.round(Number(anios || 1) * 2) / 2, 0, 5);
+  if (n <= 0) return 'Sin contrato';
+  if (n === 1) return '1 año';
+  const ent = Math.floor(n);
+  const tieneMedio = Math.abs(n - ent - 0.5) < 0.01;
+  if (tieneMedio) return `${ent} ${ent === 1 ? 'año' : 'años'} y 1/2`;
+  return `${ent} años`;
+}
+
+function renderOptionsDuracionContrato(seleccionado = 3) {
+  const selNorm = clampNum(Math.round(Number(seleccionado || 3) * 2) / 2, 1, 5);
+  return DURACIONES_CONTRATO_PASOS.map(
+    (v) => `<option value="${v}" ${Math.abs(selNorm - v) < 0.01 ? 'selected' : ''}>${formatearDuracionContrato(v)}</option>`
+  ).join('');
+}
+
+function obtenerFechaVirtualActualISO(sala = state.sala) {
+  const iso = sala?.config_competiciones?.calendario?.fecha_virtual_iso;
+  if (typeof iso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(iso)) return iso;
+  return '2026-04-15';
+}
+
+function calcularFechaVenceContratoISO(anios, fechaBaseIso = null) {
+  const base = typeof fechaBaseIso === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fechaBaseIso)
+    ? fechaBaseIso
+    : obtenerFechaVirtualActualISO();
+  const dias = Math.max(0, Math.round(Number(anios || 0) * 365));
+  return sumarDiasFechaYMD(base, dias);
+}
+
+function diferenciaDiasYMD(desdeIso, hastaIso) {
+  if (!desdeIso || !hastaIso) return 0;
+  const d1 = new Date(`${String(desdeIso).slice(0, 10)}T12:00:00Z`).getTime();
+  const d2 = new Date(`${String(hastaIso).slice(0, 10)}T12:00:00Z`).getTime();
+  if (!Number.isFinite(d1) || !Number.isFinite(d2)) return 0;
+  return Math.round((d2 - d1) / 86400000);
+}
+
+function diasRestantesContratoVirtual(j, sala = state.sala) {
+  if (!j || !j.club_id) return 0;
+  const venceIso = j.contrato_vence_en || j.atributos?.contrato_vence_en || null;
+  if (venceIso && /^\d{4}-\d{2}-\d{2}$/.test(String(venceIso).slice(0, 10))) {
+    return Math.max(0, diferenciaDiasYMD(obtenerFechaVirtualActualISO(sala), String(venceIso).slice(0, 10)));
+  }
+  const anios = Number(j.anios_contrato ?? 2);
+  return Math.max(0, Math.round(anios * 365));
+}
+
+function obtenerAfectoClubesJugador(j) {
+  const raw = j?.afecto_clubes && typeof j.afecto_clubes === 'object'
+    ? j.afecto_clubes
+    : j?.atributos?.afecto_clubes && typeof j.atributos.afecto_clubes === 'object'
+    ? j.atributos.afecto_clubes
+    : {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k && Number.isFinite(Number(v))) out[k] = clampNum(Math.round(Number(v)), -100, 100);
+  }
+  const clubFormado = j?.club_origen || j?.club_id || null;
+  if (clubFormado && j?.es_canterano && out[clubFormado] === undefined) {
+    out[clubFormado] = 60;
+  } else if (j?.club_id && out[j.club_id] === undefined) {
+    const base = j.es_canterano ? 60 : j.es_capitan ? 35 : clampNum(Math.round(Number(j.afecto_hinchada ?? 10) * 0.45), -40, 45);
+    out[j.club_id] = base;
+  }
+  return out;
+}
+
+function obtenerEtiquetaAfectoClub(valor) {
+  const v = clampNum(Math.round(Number(valor || 0)), -100, 100);
+  if (v >= 60) return { texto: 'Hincha / Formado en el club', color: 'text-emerald-300', badge: 'bg-emerald-950/60 border-emerald-500/45 text-emerald-200' };
+  if (v >= 30) return { texto: 'Gran afecto', color: 'text-sky-300', badge: 'bg-sky-950/55 border-sky-500/40 text-sky-200' };
+  if (v >= 5) return { texto: 'Buen vínculo', color: 'text-slate-200', badge: 'bg-panel border-white/15 text-slate-200' };
+  if (v > -15) return { texto: 'Neutral', color: 'text-slate-400', badge: 'bg-panel border-white/10 text-slate-400' };
+  if (v > -45) return { texto: 'Distante / Molesto', color: 'text-amber-300', badge: 'bg-amber-950/45 border-amber-500/40 text-amber-200' };
+  return { texto: 'Conflicto / Salida forzada', color: 'text-rose-300', badge: 'bg-rose-950/55 border-rose-500/45 text-rose-200' };
+}
+
+function ajustarAfectoClubMapa(jRaw, clubId, delta) {
+  const prev = obtenerAfectoClubesJugador(jRaw);
+  if (!clubId) return prev;
+  const cur = Number(prev[clubId] ?? (jRaw?.es_canterano ? 60 : 10));
+  prev[clubId] = clampNum(Math.round(cur + Number(delta || 0)), -100, 100);
+  return prev;
+}
+
+function obtenerVinculosJugadores(j, plantelClub = null) {
+  const raw = j?.vinculos_jugadores && typeof j.vinculos_jugadores === 'object'
+    ? j.vinculos_jugadores
+    : j?.atributos?.vinculos_jugadores && typeof j.atributos.vinculos_jugadores === 'object'
+    ? j.atributos.vinculos_jugadores
+    : {};
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (k && k !== j?.id && Number.isFinite(Number(v))) {
+      out[k] = clampNum(Math.round(Number(v)), -100, 100);
+    }
+  }
+  const lista = Array.isArray(plantelClub)
+    ? plantelClub
+    : (state.jugadores || []).filter((x) => x && !x.retirado && x.id !== j?.id && (x.club_id === j?.club_id || (j?.club_origen && x.club_id === j.club_origen)));
+  for (const otro of lista.slice(0, 14)) {
+    if (!otro?.id || otro.id === j?.id || out[otro.id] !== undefined) continue;
+    const h = hashTextoUnidad(`${[String(j.id || j.nombre), String(otro.id || otro.nombre)].sort().join('|')}|vinc`);
+    const mismoClub = Boolean(j?.club_id && otro.club_id && j.club_id === otro.club_id);
+    if (mismoClub && h >= 0.72) out[otro.id] = clampNum(Math.round(40 + (h - 0.72) * 160), 40, 88);
+    else if (mismoClub && h <= 0.08) out[otro.id] = -clampNum(Math.round(15 + (0.08 - h) * 320), 15, 45);
+    else if (j?.club_origen && otro.club_id === j.club_origen && h >= 0.62) out[otro.id] = clampNum(Math.round(42 + (h - 0.62) * 120), 42, 82);
+  }
+  return out;
+}
+
+function detectarAvalExCompanero(jug, miClub, todosJugadores = state.jugadores) {
+  if (!jug || !miClub || jug.club_id === miClub.id) return null;
+  const miPlantel = (todosJugadores || []).filter((x) => x && x.club_id === miClub.id && !x.retirado && x.id !== jug.id);
+  if (miPlantel.length === 0) return null;
+  const vincs = obtenerVinculosJugadores(jug, miPlantel);
+  let mejor = null;
+  for (const comp of miPlantel) {
+    const valDirecto = Number(vincs[comp.id] ?? 0);
+    const valInverso = Number(comp?.atributos?.vinculos_jugadores?.[jug.id] ?? comp?.vinculos_jugadores?.[jug.id] ?? 0);
+    const val = Math.max(valDirecto, valInverso);
+    if (val >= 40 && (!mejor || val > mejor.vinculo)) {
+      mejor = { jugador_id: comp.id, nombre: comp.nombre, vinculo: val, bonoPredisposicion: Math.round(8 + (val - 40) * 0.25) };
+    }
+  }
+  if (!mejor && jug.club_origen && jug.club_origen !== miClub.id) {
+    const exComp = miPlantel.find((c) => (c.club_origen || c.atributos?.club_origen) === jug.club_origen);
+    if (exComp) {
+      mejor = { jugador_id: exComp.id, nombre: exComp.nombre, vinculo: 52, bonoPredisposicion: 11 };
+    }
+  }
+  return mejor;
+}
+
+function calcularModQuimicaPorVinculos(listaBase = []) {
+  if (!Array.isArray(listaBase) || listaBase.length < 2) return 0;
+  let suma = 0;
+  let pares = 0;
+  for (let i = 0; i < listaBase.length; i++) {
+    const v = obtenerVinculosJugadores(listaBase[i], listaBase);
+    for (let k = i + 1; k < listaBase.length; k++) {
+      const otro = listaBase[k];
+      if (!otro?.id || v[otro.id] === undefined) continue;
+      suma += Number(v[otro.id] || 0);
+      pares += 1;
+    }
+  }
+  if (pares === 0) return 0;
+  const avg = suma / pares;
+  return clampNum((avg / 100) * 0.04, -0.025, 0.045);
+}
+
+function evaluarRiesgoRetiroJugador(jRaw, sala = state.sala) {
+  if (!jRaw) return { evaluaRetiro: false, aviso6Meses: false, motivo: '', afectoClub: 0, puedeSeguirUnAnio: false };
+  const edad = Number(jRaw.edad || 0);
+  const hist = Array.isArray(jRaw.historial_lesiones)
+    ? jRaw.historial_lesiones
+    : Array.isArray(sala?.config_competiciones?.historial_lesiones_jugadores?.[jRaw.id])
+    ? sala.config_competiciones.historial_lesiones_jugadores[jRaw.id]
+    : [];
+  const graves = hist.filter((l) => String(l?.gravedad || '').toUpperCase() === 'GRAVE' || Number(l?.fechas || 0) >= 5 || Number(l?.dias_virtuales || 0) >= 35).length;
+  const afectos = obtenerAfectoClubesJugador(jRaw);
+  const afectoClub = Number(afectos[jRaw.club_id] ?? 0);
+  const pospuestoHasta = jRaw.retiro_pospuesto_hasta || jRaw.atributos?.retiro_pospuesto_hasta || null;
+  const fechaHoy = obtenerFechaVirtualActualISO(sala);
+  if (pospuestoHasta && diferenciaDiasYMD(fechaHoy, pospuestoHasta) > 90) {
+    return { evaluaRetiro: false, aviso6Meses: false, motivo: `Retiro pospuesto hasta ${pospuestoHasta}`, afectoClub, puedeSeguirUnAnio: afectoClub >= 30 };
+  }
+  const porEdad = edad >= 35;
+  const porLesiones = edad >= 30 && graves >= 2;
+  if (!porEdad && !porLesiones) {
+    return { evaluaRetiro: false, aviso6Meses: false, motivo: '', afectoClub, puedeSeguirUnAnio: afectoClub >= 30 };
+  }
+  const motivo = porEdad
+    ? `${edad} años (evaluación natural de fin de carrera)`
+    : `${graves} lesiones graves acumuladas (${edad} años)`;
+  return {
+    evaluaRetiro: true,
+    aviso6Meses: true,
+    motivo,
+    afectoClub,
+    puedeSeguirUnAnio: afectoClub >= 30,
+  };
+}
+
+function generarDetalleLesionJugador(jug, { cespedPct = 90 } = {}) {
+  const forma = clampNum(Number(jug?.forma ?? 3), 1, 5);
+  const carga = Math.max(0, Number(jug?.carga_minutos_recientes ?? 0));
+  const edad = Number(jug?.edad || 24);
+  const recaida = Number(jug?.riesgo_recaida_fechas ?? jug?.atributos?.riesgo_recaida_fechas ?? 0) > 0;
+  const score =
+    (6 - forma) * 10 +
+    (carga >= 300 ? 22 : carga >= 200 ? 12 : 4) +
+    (cespedPct < 60 ? 20 : 0) +
+    (edad >= 31 ? 10 : 0) +
+    (recaida ? 28 : 0) +
+    Math.random() * 35;
+  let gravedad = 'LEVE';
+  let dias = 4 + Math.floor(Math.random() * 7); // 4-10 días virtuales
+  let motivos = ['Contractura leve', 'Golpe fuerte', 'Fatiga muscular'];
+  if (score >= 76) {
+    gravedad = 'GRAVE';
+    dias = 35 + Math.floor(Math.random() * 56); // 35-90 días virtuales
+    motivos = ['Desgarro severo', 'Rotura de ligamento', 'Fractura por estrés'];
+  } else if (score >= 48) {
+    gravedad = 'MODERADA';
+    dias = 12 + Math.floor(Math.random() * 17); // 12-28 días virtuales
+    motivos = ['Desgarro muscular', 'Esguince de tobillo', 'Distensión ligamentaria'];
+  }
+  const fechas = Math.max(1, Math.round(dias / 7));
+  const motivo = motivos[Math.floor(Math.random() * motivos.length)];
+  return { gravedad, dias_virtuales: dias, fechas, motivo, recaida };
+}
+
+function calcularCostoSeguroMedicoClub(club) {
+  if (!club) return 0;
+  const masa = (state.jugadores || [])
+    .filter((j) => j && j.club_id === club.id && !j.retirado)
+    .reduce((s, j) => s + Number(j.salario || calcularSalarioEsperado(j.media, j.edad)), 0);
+  return Math.max(15000, Math.round((masa * 0.015) / 1000) * 1000);
+}
+
+function calcularCostoAcelerarRecuperacion(jug, lesion, club) {
+  if (!jug || !lesion) return { costoBase: 0, descuentoSeguro: 0, costoFinal: 0, diasAhorrados: 0, nuevosDias: 0, nuevasFechas: 0 };
+  const diasAct = Math.max(2, Number(lesion.dias_virtuales || Number(lesion.fechas || 1) * 7));
+  const diasAhorrados = Math.max(1, Math.round(diasAct * 0.35));
+  const nuevosDias = Math.max(1, diasAct - diasAhorrados);
+  const nuevasFechas = Math.max(1, Math.round(nuevosDias / 7));
+  const sal = Number(jug.salario || calcularSalarioEsperado(jug.media, jug.edad));
+  const multGrav = lesion.gravedad === 'GRAVE' ? 2.6 : lesion.gravedad === 'MODERADA' ? 1.6 : 1.0;
+  const costoBase = Math.max(25000, Math.round((sal * multGrav * 1.1) / 5000) * 5000);
+  const seguroActivo = Boolean(obtenerDirectivaPresidente(club).seguro_medico_activo);
+  const descuentoSeguro = seguroActivo ? Math.round(costoBase * 0.5) : 0;
+  return {
+    costoBase,
+    descuentoSeguro,
+    costoFinal: Math.max(10000, costoBase - descuentoSeguro),
+    diasAhorrados,
+    nuevosDias,
+    nuevasFechas,
+    seguroActivo,
+  };
+}
+
+async function acelerarRecuperacionJugador(jugadorId) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  const jugRaw = state.jugadores.find((j) => j.id === jugadorId && j.club_id === club?.id && !j.retirado);
+  if (!club || !jugRaw || !state.sala) return false;
+  const lesiones = { ...(state.sala.config_competiciones?.lesiones_activas || {}) };
+  const lesion = lesiones[jugadorId];
+  if (!lesion || Number(lesion.fechas || 0) <= 0) {
+    toast('El jugador no tiene una lesión activa.', 'error');
+    return false;
+  }
+  if (lesion.acelerada) {
+    toast('Ya aceleraste la recuperación de esta lesión.', 'info');
+    return false;
+  }
+  const calc = calcularCostoAcelerarRecuperacion(normalizarAtributosJugador(jugRaw), lesion, club);
+  if (club.presupuesto < calc.costoFinal) {
+    toast(`Presupuesto insuficiente: necesitás ${formatoDinero(calc.costoFinal)}.`, 'error');
+    return false;
+  }
+  lesiones[jugadorId] = {
+    ...lesion,
+    dias_virtuales: calc.nuevosDias,
+    fechas: calc.nuevasFechas,
+    acelerada: true,
+    riesgo_recaida_fechas: 3,
+  };
+  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+    cfg.lesiones_activas = lesiones;
+    return cfg;
+  });
+  const nuevoPres = club.presupuesto - calc.costoFinal;
+  await db.actualizarPorId('clubes', club.id, { presupuesto: nuevoPres });
+  club.presupuesto = nuevoPres;
+  await registrarMovimientoFinanciero(
+    club.id,
+    'GASTO_MEDICO',
+    -calc.costoFinal,
+    `Tratamiento acelerado: ${jugRaw.nombre} (-${calc.diasAhorrados}d virt.${calc.seguroActivo ? ' · 50% cubierto por seguro' : ''})`
+  );
+  const prevAtr = jugRaw.atributos && typeof jugRaw.atributos === 'object' ? { ...jugRaw.atributos } : {};
+  const nextAtr = { ...prevAtr, riesgo_recaida_fechas: 3 };
+  await db.actualizarPorId('jugadores', jugRaw.id, { atributos: nextAtr });
+  jugRaw.atributos = nextAtr;
+  jugRaw.riesgo_recaida_fechas = 3;
+  toast(`Recuperación acelerada de ${jugRaw.nombre}: -${calc.diasAhorrados} días virtuales. Riesgo de recaída elevado por 3 fechas.`);
+  renderPlantilla();
+  return true;
+}
+
+async function ofrecerContinuidadPorRetiro(jugadorId, aniosExtra = 1) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  const jugRaw = state.jugadores.find((j) => j.id === jugadorId && j.club_id === club?.id && !j.retirado);
+  if (!club || !jugRaw || !state.sala) return false;
+  const jug = normalizarAtributosJugador(jugRaw);
+  const ev = evaluarRiesgoRetiroJugador(jug, state.sala);
+  if (!ev.puedeSeguirUnAnio) {
+    toast(`${jug.nombre} necesita afecto >= +30 con el club para aceptar seguir (actual: ${ev.afectoClub}).`, 'error');
+    return false;
+  }
+  const extra = clampNum(Math.round(Number(aniosExtra || 1) * 2) / 2, 1, 1.5);
+  const nuevaFecha = calcularFechaVenceContratoISO(extra);
+  const nuevoAnios = clampNum(Math.round(Math.max(Number(jug.anios_contrato || 0), extra) * 2) / 2, 1, 5);
+  const afectosNext = ajustarAfectoClubMapa(jug, club.id, 10);
+  const prevAtr = jugRaw.atributos && typeof jugRaw.atributos === 'object' ? { ...jugRaw.atributos } : {};
+  const nextAtr = {
+    ...prevAtr,
+    contrato_vence_en: nuevaFecha,
+    anios_contrato_exacto: nuevoAnios,
+    retiro_pospuesto_hasta: nuevaFecha,
+    afecto_clubes: afectosNext,
+  };
+  await db.actualizarPorId('jugadores', jugRaw.id, {
+    anios_contrato: nuevoAnios,
+    atributos: nextAtr,
+  });
+  jugRaw.anios_contrato = nuevoAnios;
+  jugRaw.atributos = nextAtr;
+  jugRaw.contrato_vence_en = nuevaFecha;
+  jugRaw.retiro_pospuesto_hasta = nuevaFecha;
+  jugRaw.afecto_clubes = afectosNext;
+  await publicarNoticiaChat(
+    state.sala.id,
+    club,
+    club.nombre,
+    `🤝 ${jug.nombre} aceptó seguir ${formatearDuracionContrato(extra)} más por su afecto con el club (${ev.afectoClub >= 0 ? '+' : ''}${ev.afectoClub}).`,
+    'RENOVACION'
+  );
+  toast(`¡${jug.nombre} acepta posponer su retiro y seguir ${formatearDuracionContrato(extra)} más!`);
+  abrirModalFichaJugador(jugRaw.id);
+  return true;
+}
+
+async function alternarSeguroMedicoClub() {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  if (!club) return false;
+  const dir = obtenerDirectivaPresidente(club);
+  const nuevoEstado = !Boolean(dir.seguro_medico_activo);
+  const nextDir = { ...dir, seguro_medico_activo: nuevoEstado };
+  await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir });
+  club.directiva_presidente = nextDir;
+  const cuota = calcularCostoSeguroMedicoClub(club);
+  toast(
+    nuevoEstado
+      ? `Seguro médico activado (${formatoDinero(cuota)}/fecha · cubre 70% sueldo en bajas Moderadas/Graves y 50% al acelerar).`
+      : 'Seguro médico desactivado.'
+  );
+  renderClub();
+  return true;
 }
 
 function esCodigoPrimeraDivision(cod) {
@@ -2154,8 +2580,13 @@ function calcularParteMedicoJugador(jRaw, club = null) {
       : riesgo === 'MODERADO'
       ? 'bg-amber-950/45 border-amber-500/40 text-amber-300'
       : 'bg-emerald-950/45 border-emerald-500/40 text-emerald-300';
+  const gravTxt = lesionActiva?.gravedad ? ` [${lesionActiva.gravedad}]` : '';
+  const diasTxt = lesionActiva?.dias_virtuales ? `${lesionActiva.dias_virtuales} días virt.` : `${lesionActiva?.fechas || 1} fecha/s`;
+  const recaidaFechas = Math.max(0, Number(lesionActiva?.riesgo_recaida_fechas ?? j.riesgo_recaida_fechas ?? j.atributos?.riesgo_recaida_fechas ?? 0));
   const recomendacion = lesionActiva
-    ? `De baja por ${lesionActiva.tipo || 'molestia'} (${lesionActiva.fechas || 1} fecha/s restante/s).`
+    ? `De baja${gravTxt} por ${lesionActiva.tipo || 'molestia'} (${diasTxt} · ${lesionActiva.fechas || 1} fecha/s).`
+    : recaidaFechas > 0
+    ? `Atención: riesgo de recaída elevado durante ${recaidaFechas} fecha(s) tras recuperación acelerada.`
     : riesgo === 'ALTO'
     ? 'Dosificar cargas o rotar en la próxima fecha: riesgo elevado de desgarro/sobrecarga.'
     : riesgo === 'MODERADO'
@@ -2171,6 +2602,7 @@ function calcularParteMedicoJugador(jRaw, club = null) {
     lesionesTotal,
     ultimasLesiones: hist.slice(-3).reverse(),
     lesionActiva,
+    recaidaFechas,
     recomendacion,
   };
 }
@@ -5506,8 +5938,16 @@ function normalizarAtributosJugador(j) {
     salario: Math.max(5000, Number(j.salario ?? salarioEsperado)),
     salarioEsperado,
     anios_contrato: j.club_id
-      ? clampNum(Math.round(Number(j.anios_contrato ?? defaultContrato)), 0, 4)
+      ? clampNum(Math.round(Number(j.atributos?.anios_contrato_exacto ?? j.anios_contrato ?? defaultContrato) * 2) / 2, 0, 5)
       : 0,
+    contrato_vence_en:
+      j.contrato_vence_en ||
+      j.atributos?.contrato_vence_en ||
+      (j.club_id ? calcularFechaVenceContratoISO(Number(j.atributos?.anios_contrato_exacto ?? j.anios_contrato ?? defaultContrato)) : null),
+    afecto_clubes: obtenerAfectoClubesJugador(j),
+    vinculos_jugadores: obtenerVinculosJugadores(j),
+    riesgo_recaida_fechas: Math.max(0, Number(j.riesgo_recaida_fechas ?? j.atributos?.riesgo_recaida_fechas ?? 0)),
+    retiro_pospuesto_hasta: j.retiro_pospuesto_hasta || j.atributos?.retiro_pospuesto_hasta || null,
     minutos_temporada: Math.max(0, Math.round(Number(j.minutos_temporada ?? 0))),
     pedir_continuidad: Boolean(j.pedir_continuidad),
     clausula_rescision: esLibreSinClub
@@ -6659,26 +7099,35 @@ function evaluarReputacionFichaje(miClub, jug, { clubOrigen = null, catClub = nu
 
   const enSegunda = !esClubPrimeraDivision(miClub);
   const repMiClub = calcularReputacionClub(miClub);
+  const avalEx = detectarAvalExCompanero(jug, miClub);
+  const afectosJug = obtenerAfectoClubesJugador(jug);
+  const afectoRegreso = Number(afectosJug[miClub.id] ?? 0);
+  const bonoRep = (avalEx ? 3 : 0) + (afectoRegreso >= 30 ? 4 : afectoRegreso >= 15 ? 2 : 0) - (afectoRegreso <= -25 ? 4 : 0);
+  const repEfectiva = clampNum(repMiClub + bonoRep, 35, 99);
   const esLibre = !clubOrigen && !catClub;
 
   if (esLibre) {
-    if (enSegunda && jug.media >= 78) {
+    if (enSegunda && jug.media >= 78 && afectoRegreso < 45) {
       return {
         aceptado: false,
         repClub: repMiClub,
         repRequerida: 72,
+        avalEx,
+        afectoRegreso,
         motivo: `${jug.nombre} (${jug.media} MED) rechazó la propuesta: exige jugar en Primera División.`,
       };
     }
-    if (jug.media >= 82 && repMiClub < 74) {
+    if (jug.media >= 82 && repEfectiva < 74) {
       return {
         aceptado: false,
         repClub: repMiClub,
         repRequerida: 74,
+        avalEx,
+        afectoRegreso,
         motivo: `${jug.nombre} (${jug.media} MED) busca un proyecto de mayor prestigio (Reputación ≥ 74; tu club tiene ${repMiClub}).`,
       };
     }
-    return { aceptado: true, motivo: '', repClub: repMiClub, repRequerida: 0 };
+    return { aceptado: true, motivo: '', repClub: repMiClub, repRequerida: 0, avalEx, afectoRegreso };
   }
 
   const repOrigen = catClub
@@ -6686,32 +7135,38 @@ function evaluarReputacionFichaje(miClub, jug, { clubOrigen = null, catClub = nu
     : calcularReputacionClub(clubOrigen);
   const nombreOrigen = catClub?.nombre || clubOrigen?.nombre || 'su club';
 
-  if (enSegunda && (jug.media >= 76 || repOrigen >= 78)) {
+  if (enSegunda && (jug.media >= 76 || repOrigen >= 78) && afectoRegreso < 45) {
     return {
       aceptado: false,
       repClub: repMiClub,
       repRequerida: 72,
+      avalEx,
+      afectoRegreso,
       motivo: `${jug.nombre} (${jug.media} MED) y ${nombreOrigen} rechazan ofertas de clubes en Segunda División.`,
     };
   }
-  if (jug.media >= 80 && repMiClub < 75) {
+  if (jug.media >= 80 && repEfectiva < 75) {
     return {
       aceptado: false,
       repClub: repMiClub,
       repRequerida: 75,
+      avalEx,
+      afectoRegreso,
       motivo: `${jug.nombre} es figura de élite y exige un club con Reputación ≥ 75 (tu club tiene ${repMiClub}).`,
     };
   }
-  if (repOrigen >= 82 && repMiClub < repOrigen - 14) {
+  if (repOrigen >= 82 && repEfectiva < repOrigen - 14) {
     const req = repOrigen - 14;
     return {
       aceptado: false,
       repClub: repMiClub,
       repRequerida: req,
+      avalEx,
+      afectoRegreso,
       motivo: `${nombreOrigen} (Rep ${repOrigen}) no negocia estrellas con clubes de reputación menor a ${req}.`,
     };
   }
-  return { aceptado: true, motivo: '', repClub: repMiClub, repRequerida: 0 };
+  return { aceptado: true, motivo: '', repClub: repMiClub, repRequerida: 0, avalEx, afectoRegreso };
 }
 
 function evaluarReputacionClausula(miClub, jug, { clubOrigen = null, catClub = null } = {}) {
@@ -13193,7 +13648,7 @@ function abrirModalTransmisionEnVivo() {
       });
     const rivInfo = metaEst?.rivalidad || evaluarRivalidadPartido(clubMap.get(m.local_id), clubMap.get(m.visitante_id));
     const eventosRaw = cronicaAll.filter(
-      (ev) => ev && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO' && Number(ev.min || 0) <= minAct
+      (ev) => ev && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO' && !(ev.tipo === 'LESION' && Number(ev.min || 0) < 3) && Number(ev.min || 0) <= minAct
     );
     const eventos = [
       ...eventosRaw,
@@ -19704,7 +20159,8 @@ function calcularPoderLineasParaLista(
   for (const p of ['POR', 'DEF', 'MED', 'DEL']) {
     desajuste += Math.abs((form.cupos[p] || 0) - (conteo[p] || 0));
   }
-  const factorQuimica = Math.max(0.84, 1 - desajuste * 0.025);
+  const bonoQuimicaVinculos = calcularModQuimicaPorVinculos(baseNorm);
+  const factorQuimica = clampNum(Math.max(0.84, 1 - desajuste * 0.025) + bonoQuimicaVinculos, 0.82, 1.06);
 
   const dtInfo = ENTRENADOR_BONOS[dt.estrellas] || ENTRENADOR_BONOS[2];
   const afinidadDt = dt.estilo_preferido === estiloKey ? ESTILO_AFINIDAD_BONO : 0;
@@ -19877,9 +20333,14 @@ function obtenerLesionJugador(jugId, sala = state.sala) {
   if (!jugId) return null;
   const info = obtenerLesionesSala(sala)[jugId];
   if (!info || Number(info.fechas || 0) <= 0) return null;
+  const fechas = Math.max(1, Math.round(Number(info.fechas)));
   return {
-    fechas: Math.max(1, Math.round(Number(info.fechas))),
+    fechas,
+    dias_virtuales: Math.max(1, Math.round(Number(info.dias_virtuales || fechas * 7))),
+    gravedad: String(info.gravedad || (fechas >= 5 ? 'GRAVE' : fechas >= 2 ? 'MODERADA' : 'LEVE')).toUpperCase(),
     tipo: info.tipo || 'Lesión muscular',
+    acelerada: Boolean(info.acelerada),
+    riesgo_recaida_fechas: Math.max(0, Number(info.riesgo_recaida_fechas || 0)),
   };
 }
 
@@ -21229,17 +21690,18 @@ function calcularBalanceLineas(clubId) {
 
   if (plantilla.length > 0) {
     const usarDtVirtual = Boolean(state.dtVirtualClubIds && state.dtVirtualClubIds.has(String(clubId)));
-    const aptos = plantilla.filter((j) => !obtenerLesionJugador(j.id) && !obtenerSuspensionJugador(j.id));
-    const pool = aptos.length >= 11 ? aptos : plantilla.filter((j) => !obtenerLesionJugador(j.id));
-    const poolFinal = pool.length >= 11 ? pool : plantilla;
+    const sanos = plantilla.filter((j) => !obtenerLesionJugador(j.id));
+    const aptos = sanos.filter((j) => !obtenerSuspensionJugador(j.id));
+    // Excluir SIEMPRE lesionados previos del once inicial y banco (local y visitante)
+    const poolFinal = aptos.length >= 11 ? aptos : sanos.length >= 7 ? sanos : plantilla;
     if (usarDtVirtual) {
-      base = elegirMejorOnceDT(club, plantilla, state.sala);
+      base = elegirMejorOnceDT(club, poolFinal, state.sala);
     } else {
-      const titularesSanos = poolFinal.filter((j) => j.titular).slice(0, 11);
+      const titularesSanos = poolFinal.filter((j) => j.titular && !obtenerLesionJugador(j.id)).slice(0, 11);
       const idsTit = new Set(titularesSanos.map((j) => j.id));
       if (titularesSanos.length < 11) {
         const rellenos = poolFinal
-          .filter((j) => !idsTit.has(j.id))
+          .filter((j) => !idsTit.has(j.id) && !obtenerLesionJugador(j.id))
           .sort((a, b) => b.media - a.media);
         for (const r of rellenos) {
           if (titularesSanos.length >= 11) break;
@@ -21250,7 +21712,7 @@ function calcularBalanceLineas(clubId) {
       base = titularesSanos.length >= 7 ? titularesSanos : poolFinal.slice(0, 11);
     }
     const idsBase = new Set(base.map((j) => j.id));
-    suplentes = poolFinal.filter((j) => !idsBase.has(j.id));
+    suplentes = poolFinal.filter((j) => !idsBase.has(j.id) && !obtenerLesionJugador(j.id));
   } else if (club) {
     const catClub = catalogoClubPorCodigo(club.codigo_externo);
     const { fichados, vendidos } = obtenerConfigSalaCatalogo();
@@ -21792,46 +22254,68 @@ function simularPartidoIndividual(partido) {
       }
     }
 
-    if (eq.lesiones.length === 0 && eq.enCancha.length > 8 && Math.random() < 0.00042 * factorLesionCesped) {
-      const lesionables = eq.enCancha.filter((j) => j.posicion !== 'POR' && j.id);
+    // Regla estricta: jamás generar lesiones antes del minuto 3 ni sobre lesionados previos
+    const minLesion = Math.round(Number(min || 0));
+    const tieneRiesgoRecaida = eq.enCancha.some((j) => Number(j.riesgo_recaida_fechas || j.atributos?.riesgo_recaida_fechas || 0) > 0);
+    const multRecaida = tieneRiesgoRecaida ? 1.85 : 1.0;
+    if (minLesion >= 3 && eq.lesiones.length === 0 && eq.enCancha.length > 8 && Math.random() < 0.00042 * factorLesionCesped * multRecaida) {
+      const lesionables = eq.enCancha.filter((j) => j.posicion !== 'POR' && j.id && !obtenerLesionJugador(j.id));
       if (lesionables.length > 0) {
-        const les = lesionables[Math.floor(Math.random() * lesionables.length)];
-        const fechas = 1 + (Math.random() < 0.45 ? 1 : 0) + (Math.random() < 0.25 ? 1 : 0);
-        const motivos = ['Sobrecarga muscular', 'Esguince de tobillo', 'Contractura', 'Golpe fuerte'];
-        const motivo = motivos[Math.floor(Math.random() * motivos.length)];
-        eq.lesiones.push({ jugador_id: les.id, nombre: les.nombre, club_id: eq.clubId, fechas, tipo: motivo });
+        const ponderadosLes = [];
+        for (const cand of lesionables) {
+          let w = 1;
+          if (Number(cand.forma ?? 3) <= 2) w += 2;
+          if (Number(cand.carga_minutos_recientes || 0) >= 260) w += 2;
+          if (Number(cand.riesgo_recaida_fechas || cand.atributos?.riesgo_recaida_fechas || 0) > 0) w += 4;
+          for (let k = 0; k < w; k++) ponderadosLes.push(cand);
+        }
+        const les = ponderadosLes[Math.floor(Math.random() * ponderadosLes.length)] || lesionables[0];
+        const detLes = generarDetalleLesionJugador(les, { cespedPct: datosEstadio.cesped_estado_pct });
+        const fechas = detLes.fechas;
+        const motivo = detLes.motivo;
+        eq.lesiones.push({
+          jugador_id: les.id,
+          nombre: les.nombre,
+          club_id: eq.clubId,
+          fechas,
+          dias_virtuales: detLes.dias_virtuales,
+          gravedad: detLes.gravedad,
+          tipo: motivo,
+        });
         cronica.push({
           tipo: 'LESION',
-          min,
+          min: minLesion,
           lado: eq.lado,
           jugador: les.nombre,
           jugador_id: les.id,
           fechas,
+          dias_virtuales: detLes.dias_virtuales,
+          gravedad: detLes.gravedad,
           motivo,
         });
         const idxLes = eq.enCancha.findIndex((j) => j.id === les.id);
         if (idxLes !== -1) eq.enCancha.splice(idxLes, 1);
-        eq.minutosJugados.set(les.id, Math.max(1, min - (les._entroMin || 0)));
+        eq.minutosJugados.set(les.id, Math.max(1, minLesion - (les._entroMin || 0)));
 
-        const supPool = eq.banco.filter((b) => b.posicion !== 'POR');
+        const supPool = eq.banco.filter((b) => b.posicion !== 'POR' && !obtenerLesionJugador(b.id));
         if (eq.cambiosHechos < 5 && supPool.length > 0) {
           supPool.sort((a, b) => b.media - a.media);
           const entra = supPool[0];
           const idxSup = eq.banco.findIndex((b) => b.id === entra.id && b.nombre === entra.nombre);
           if (idxSup !== -1) eq.banco.splice(idxSup, 1);
-          const entraObj = { ...entra, _entroMin: min };
+          const entraObj = { ...entra, _entroMin: minLesion };
           eq.enCancha.push(entraObj);
           eq.cambiosHechos += 1;
-          if (entraObj.id) eq.minutosJugados.set(entraObj.id, Math.max(1, 90 - min));
+          if (entraObj.id) eq.minutosJugados.set(entraObj.id, Math.max(1, 90 - minLesion));
           cronica.push({
             tipo: 'CAMBIO',
-            min,
+            min: minLesion,
             lado: eq.lado,
             sale: les.nombre,
             entra: entraObj.nombre,
             sale_id: les.id,
             entra_id: entraObj.id || null,
-            motivo: `Cambio obligado (${motivo})`,
+            motivo: `Cambio obligado (${motivo} · ${detLes.gravedad})`,
           });
         }
       }
@@ -23335,6 +23819,30 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       sumarCaja(cid, -gastoFecha, 'SALARIOS_PLANTILLA', `Nómina salarial (${countPartidos} fecha/s)`);
     }
 
+    // Seguro médico de lesiones: cuota periódica proporcional + reintegro 70% sueldo en bajas Moderadas/Graves
+    const dirSegCid = obtenerDirectivaPresidente(club);
+    if (dirSegCid.seguro_medico_activo) {
+      const cuotaSeg = Math.max(15000, Math.round((masaSalarial * 0.015 * countPartidos) / 1000) * 1000);
+      sumarCaja(cid, -cuotaSeg, 'SEGURO_MEDICO', `Seguro médico de lesiones (${countPartidos} fecha/s)`);
+      const lesionadosMapSeg = obtenerLesionesSala(state.sala);
+      let reintegroTotal = 0;
+      let countCubiertos = 0;
+      for (const p of state.jugadores) {
+        if (!p || p.club_id !== cid || p.retirado) continue;
+        const infoL = lesionadosMapSeg[p.id];
+        if (!infoL || Number(infoL.fechas || 0) <= 0) continue;
+        const grav = String(infoL.gravedad || (Number(infoL.fechas) >= 5 ? 'GRAVE' : Number(infoL.fechas) >= 2 ? 'MODERADA' : 'LEVE')).toUpperCase();
+        if (grav === 'MODERADA' || grav === 'GRAVE') {
+          const salP = Number(p.salario || calcularSalarioEsperado(p.media, p.edad));
+          reintegroTotal += Math.round((salP * 0.14 * 0.7 * countPartidos) / 1000) * 1000;
+          countCubiertos += 1;
+        }
+      }
+      if (reintegroTotal > 0) {
+        sumarCaja(cid, reintegroTotal, 'REINTEGRO_SEGURO_MEDICO', `Reintegro seguro médico (70% sueldo · ${countCubiertos} baja/s Mod./Grave)`);
+      }
+    }
+
     // Venta de camisetas por ídolos y dorsales icónicos
     const camStats = calcularVentaCamisetasClub(club);
     const camIngreso = Math.round(camStats.total * countPartidos);
@@ -24292,24 +24800,50 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   let cambioLesiones = false;
   for (const [jid, infoLes] of Object.entries(lesionesAct)) {
     const rem = Number(infoLes?.fechas || 0) - 1;
+    const diasRem = Math.max(0, Number(infoLes?.dias_virtuales || Number(infoLes?.fechas || 1) * 7) - 7);
     if (rem <= 0) {
       delete lesionesAct[jid];
       cambioLesiones = true;
     } else {
-      lesionesAct[jid] = { ...infoLes, fechas: rem };
+      lesionesAct[jid] = {
+        ...infoLes,
+        fechas: rem,
+        dias_virtuales: Math.max(1, diasRem),
+        ...(Number(infoLes?.riesgo_recaida_fechas || 0) > 0
+          ? { riesgo_recaida_fechas: Math.max(0, Number(infoLes.riesgo_recaida_fechas) - 1) }
+          : {}),
+      };
       cambioLesiones = true;
     }
   }
+  const updRecaidaJug = [];
+  for (const jRec of mundoPost.jugadores || []) {
+    const rAct = Number(jRec?.atributos?.riesgo_recaida_fechas ?? jRec?.riesgo_recaida_fechas ?? 0);
+    if (rAct <= 0) continue;
+    const rNext = Math.max(0, rAct - 1);
+    const nextAtr = { ...(jRec.atributos && typeof jRec.atributos === 'object' ? jRec.atributos : {}), riesgo_recaida_fechas: rNext };
+    jRec.atributos = nextAtr;
+    jRec.riesgo_recaida_fechas = rNext;
+    updRecaidaJug.push({ id: jRec.id, atributos: nextAtr });
+  }
+  if (updRecaidaJug.length > 0) {
+    await db.actualizarLote('jugadores', updRecaidaJug);
+  }
   for (const les of nuevasLesionesLote) {
     if (!les.jugador_id) continue;
+    const gravLes = String(les.gravedad || (Number(les.fechas || 1) >= 5 ? 'GRAVE' : Number(les.fechas || 1) >= 2 ? 'MODERADA' : 'LEVE')).toUpperCase();
+    const diasLes = Math.max(4, Number(les.dias_virtuales || Number(les.fechas || 1) * 7));
     lesionesAct[les.jugador_id] = {
       fechas: les.fechas,
+      dias_virtuales: diasLes,
+      gravedad: gravLes,
       tipo: les.tipo,
+      club_id: les.club_id || null,
       desde_jornada: mundoPost.sala.jornada_actual || 1,
     };
     cambioLesiones = true;
     if (les.club_id === state.miClubId) {
-      mercadoNotifsMiClub.push(`Parte médico: ${les.nombre} estará de baja ${les.fechas} fecha(s) (${les.tipo}).`);
+      mercadoNotifsMiClub.push(`Parte médico [${gravLes}]: ${les.nombre} estará de baja ${diasLes} días virt. (~${les.fechas} fecha/s · ${les.tipo}).`);
     }
   }
   const histLesGlobal = {
@@ -24322,7 +24856,13 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     const prevH = Array.isArray(histLesGlobal[les.jugador_id]) ? histLesGlobal[les.jugador_id] : [];
     histLesGlobal[les.jugador_id] = [
       ...prevH,
-      { tipo: les.tipo || 'Sobrecarga', fechas: Number(les.fechas || 1), jornada: mundoPost.sala.jornada_actual || 1 },
+      {
+        tipo: les.tipo || 'Sobrecarga',
+        gravedad: les.gravedad || 'LEVE',
+        dias_virtuales: Number(les.dias_virtuales || Number(les.fechas || 1) * 7),
+        fechas: Number(les.fechas || 1),
+        jornada: mundoPost.sala.jornada_actual || 1,
+      },
     ].slice(-8);
   }
   cfgSalaAct.historial_lesiones_jugadores = histLesGlobal;
@@ -24490,6 +25030,45 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
           entH[jh.id] = { ...ent, restantes: rest };
         }
         huboCambioH = true;
+      }
+    }
+
+    // Aviso a Correos DT entre 12 y 15 meses virtuales antes del vencimiento (365–455 días)
+    for (const jRawCont of plantelH) {
+      const jNormC = normalizarAtributosJugador(jRawCont);
+      const diasVence = diasRestantesContratoVirtual(jNormC, mundoPost.sala);
+      if (diasVence >= 365 && diasVence <= 455) {
+        const yaAvisoCont = correosH.some((c) => c && c.tipo_alerta === 'CONTRATO_12_15M' && c.jugador_id === jNormC.id);
+        if (!yaAvisoCont) {
+          const dtHC = normalizarEntrenadorClub(clH);
+          const afectosC = obtenerAfectoClubesJugador(jNormC);
+          const afClubC = Number(afectosC[clH.id] ?? 0);
+          const quiereRenovar = afClubC >= -10 && (jNormC.titular || Number(jNormC.minutos_temporada || 0) >= 360 || Number(jNormC.animo || 3) >= 3);
+          const motivoRen = quiereRenovar
+            ? afClubC >= 30
+              ? `quiere seguir por su afecto con el club (${afClubC >= 0 ? '+' : ''}${afClubC})`
+              : 'está cómodo con su proyecto y dispuesto a escuchar oferta (1 a 5 años)'
+            : afClubC < -10
+            ? `está distante con el club (${afClubC}) por conflictos previos o salidas`
+            : 'evalúa cambiar de aire por falta de continuidad';
+          correosH.unshift({
+            id: uuid(),
+            tipo_alerta: 'CONTRATO_12_15M',
+            fecha_jornada: siguienteJornada,
+            dt_nombre: dtHC.nombre,
+            dt_estilo: dtHC.estilo || 'EQUILIBRADO',
+            jugador_id: jNormC.id,
+            jugador_nombre: jNormC.nombre,
+            jugador_personalidad: jNormC.personalidad || 'PROFESIONAL',
+            asunto: `Vencimiento en ~${Math.round(diasVence / 30)} meses: ${jNormC.nombre}`,
+            mensaje: `${jNormC.nombre} vence su contrato el ${jNormC.contrato_vence_en} (${diasVence} días virtuales). Postura: ${quiereRenovar ? 'Quiere renovar' : 'No desea renovar por ahora'} — ${motivoRen}.`,
+            sugerencia: 'SATISFECHO',
+            respondido: false,
+            respuesta: null,
+            efecto_resumen: null,
+          });
+          huboCambioH = true;
+        }
       }
     }
 
@@ -25484,10 +26063,11 @@ async function avanzarTemporada(confirmadoContratos = false) {
     nuevaMedia = Math.max(45, Math.min(99, nuevaMedia));
     const cambioReal = nuevaMedia - j.media;
 
+    const evRetCierre = evaluarRiesgoRetiroJugador({ ...j, edad: nuevaEdad }, state.sala);
     let seRetira = false;
-    if (nuevaEdad >= 37) seRetira = true;
-    else if (nuevaEdad >= 35 && Math.random() < 0.55) seRetira = true;
-    else if (nuevaEdad === 34 && Math.random() < 0.25) seRetira = true;
+    if (nuevaEdad >= 37 && evRetCierre.evaluaRetiro) seRetira = true;
+    else if (nuevaEdad >= 35 && evRetCierre.evaluaRetiro && Math.random() < 0.55) seRetira = true;
+    else if (nuevaEdad >= 30 && nuevaEdad < 35 && evRetCierre.evaluaRetiro && Math.random() < 0.35) seRetira = true;
 
     if (seRetira && j.club_id) {
       const actuales = conteoPorClub.get(j.club_id) || 0;
@@ -25496,6 +26076,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
     }
 
     if (seRetira) {
+      const clubRetObj = state.clubes.find((c) => c.id === j.club_id);
       retiradosLog.push({
         nombre: j.nombre,
         edad: nuevaEdad,
@@ -25503,6 +26084,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
         posicion: j.posicion,
         club_id: j.club_id,
       });
+      const prevAtrRet = jRaw.atributos && typeof jRaw.atributos === 'object' ? { ...jRaw.atributos } : {};
       jugadoresActualizados.push({
         id: j.id,
         edad: nuevaEdad,
@@ -25513,12 +26095,24 @@ async function avanzarTemporada(confirmadoContratos = false) {
         pedir_continuidad: false,
         anios_contrato: 0,
         minutos_temporada: 0,
+        atributos: {
+          ...prevAtrRet,
+          historial_retiro: {
+            club_id: j.club_id || null,
+            club_nombre: clubRetObj?.nombre || null,
+            edad_retiro: nuevaEdad,
+            temporada_retiro: Number(state.sala?.temporada_actual || 1),
+            media_final: nuevaMedia,
+            posicion: j.posicion,
+            elegible_staff: true,
+          },
+        },
       });
     } else {
       let nuevoClubId = j.club_id;
       let nuevoEnMercado = j.en_mercado;
       let nuevoTitular = j.titular;
-      let nuevoContrato = j.club_id ? Math.max(0, j.anios_contrato - 1) : 0;
+      let nuevoContrato = j.club_id ? Math.round(Math.max(0, Number(j.anios_contrato || 0) - 1) * 2) / 2 : 0;
       let nuevoSalario = j.salario;
       let nuevaContinuidad = Boolean(j.pedir_continuidad);
       let nuevoNombre = j.nombre;
@@ -25546,7 +26140,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
         nuevoEnMercado = false;
         nuevoTitular = false;
         nuevaContinuidad = false;
-        nuevoContrato = clampNum(Number(precontrato.anios_contrato || 3), 1, 4);
+        nuevoContrato = clampNum(Math.round(Number(precontrato.anios_contrato || 3) * 2) / 2, 1, 5);
         nuevoSalario = Math.max(10000, Number(precontrato.salario || calcularSalarioEsperado(nuevaMedia, nuevaEdad)));
         nuevoNombre = String(precontrato.nombre_deseado || j.nombre).trim() || j.nombre;
         if (precontrato.personalidad_deseada && PERSONALIDADES[precontrato.personalidad_deseada]) {
@@ -26650,6 +27244,10 @@ async function avanzarTemporada(confirmadoContratos = false) {
     await db.actualizarLote('jugadores', state._pendientesReservaAnual, state.sala.id);
     state._pendientesReservaAnual = [];
   }
+  if (Array.isArray(state._pendientesCorreosRetiro) && state._pendientesCorreosRetiro.length > 0) {
+    await db.actualizarLote('clubes', state._pendientesCorreosRetiro);
+    state._pendientesCorreosRetiro = [];
+  }
   if (campeonesInternacionales.length > 0) {
     const uclC = campeonesInternacionales.find((x) => x.codigo === 'CHAMPIONS_LEAGUE');
     const uelC = campeonesInternacionales.find((x) => x.codigo === 'EUROPA_LEAGUE');
@@ -27158,6 +27756,15 @@ function abrirModalPujaLibre(jugRaw, miClub) {
         </div>
       </div>
 
+      ${(() => {
+        const aval = detectarAvalExCompanero(jug, miClub);
+        return aval
+          ? `<div class="p-2.5 rounded-xl bg-emerald-950/35 border border-emerald-500/35 text-xs text-emerald-200">
+              Avalado por su ex compañero <strong>${esc(aval.nombre)}</strong> (+${aval.vinculo} · mejor predisposición para firmar)
+            </div>`
+          : '';
+      })()}
+
       <div class="p-3 rounded-xl bg-canvas border border-emerald-500/25 text-xs text-slate-300 space-y-1">
         <p>Las ofertas por agentes libres quedan registradas en <strong class="text-white">ofertas_mercado</strong> y se resuelven al simular la próxima fecha a favor del <strong class="text-emerald-400">mejor postor salarial</strong>.</p>
         ${pujasActivas.length > 0 ? `<p class="text-amber-300 font-semibold tabular-nums">Ofertas activas actualmente: ${pujasActivas.length} · Mayor salario ofrecido: ${formatoDinero(mejorSal)}/fecha</p>` : ''}
@@ -27178,10 +27785,7 @@ function abrirModalPujaLibre(jugRaw, miClub) {
         <div>
           <label for="sel-libre-contrato" class="block text-xs font-semibold text-slate-300 mb-1.5">Duración Contrato</label>
           <select id="sel-libre-contrato" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white">
-            <option value="1" ${miPuja?.anios_contrato === 1 ? 'selected' : ''}>1 año</option>
-            <option value="2" ${miPuja?.anios_contrato === 2 ? 'selected' : ''}>2 años</option>
-            <option value="3" ${!miPuja || miPuja?.anios_contrato === 3 ? 'selected' : ''}>3 años</option>
-            <option value="4" ${miPuja?.anios_contrato === 4 ? 'selected' : ''}>4 años</option>
+            ${renderOptionsDuracionContrato(miPuja?.anios_contrato || 3)}
           </select>
         </div>
       </div>
@@ -27241,7 +27845,7 @@ function abrirModalPujaLibre(jugRaw, miClub) {
   const btnEnviarLibre = document.getElementById('btn-enviar-libre');
   btnEnviarLibre.onclick = async () => {
     const salario = Math.round(Number(document.getElementById('inp-libre-salario').value || 0));
-    const anios = clampNum(Number(document.getElementById('sel-libre-contrato').value || 3), 1, 4);
+    const anios = clampNum(Math.round(Number(document.getElementById('sel-libre-contrato').value || 3) * 2) / 2, 1, 5);
     const nombreDeseado = document.getElementById('inp-libre-nombre').value.trim() || jug.nombre;
     const persDeseada = document.getElementById('sel-libre-pers')?.value || jug.personalidad;
     if (salario < salarioBase) {
@@ -27681,6 +28285,10 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
         <div class="min-w-0">
           <p class="font-semibold text-white truncate">${esc(jug.nombre)}</p>
           <p class="text-xs text-slate-400 tabular-nums">${jug.posicion} · ${jug.edad} años · ${jug.media} MED · Pot ${jug.potencial}</p>
+          ${(() => {
+            const aval = detectarAvalExCompanero(jug, miClub);
+            return aval ? `<p class="mt-1 text-[11px] font-semibold text-emerald-300">Avalado por su ex compañero ${esc(aval.nombre)} (+${aval.vinculo})</p>` : '';
+          })()}
           <button type="button" id="btn-neg-ver-rep" class="mt-1 inline-flex items-center gap-1 text-[11px] underline decoration-white/25 underline-offset-2 text-slate-300 hover:text-white">
             <span>Agente: <strong>${esc(repCpu.nombre)}</strong></span>
             <span class="${afMetaCpu.color}">(${afRepCpu}/100 · ${esc(afMetaCpu.texto)})</span>
@@ -27739,10 +28347,7 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
         <div>
           <label for="sel-cpu-contrato" class="block text-xs font-semibold text-slate-300 mb-1.5">Contrato</label>
           <select id="sel-cpu-contrato" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white">
-            <option value="1" ${miPuja?.anios_contrato === 1 ? 'selected' : ''}>1 año</option>
-            <option value="2" ${miPuja?.anios_contrato === 2 ? 'selected' : ''}>2 años</option>
-            <option value="3" ${!miPuja || miPuja?.anios_contrato === 3 ? 'selected' : ''}>3 años</option>
-            <option value="4" ${miPuja?.anios_contrato === 4 ? 'selected' : ''}>4 años</option>
+            ${renderOptionsDuracionContrato(miPuja?.anios_contrato || 3)}
           </select>
         </div>
         <div>
@@ -27788,7 +28393,7 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
   btnEnviarCpu.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-oferta-cpu').value || 0));
     const nombreDeseado = document.getElementById('inp-cpu-nombre').value.trim() || jug.nombre;
-    const anios = clampNum(Number(document.getElementById('sel-cpu-contrato').value || 3), 1, 4);
+    const anios = clampNum(Math.round(Number(document.getElementById('sel-cpu-contrato').value || 3) * 2) / 2, 1, 5);
     const persDeseada = document.getElementById('sel-cpu-pers')?.value || jug.personalidad;
     if (monto <= 0 || monto > disponible) {
       toast('Monto inválido o superior a tu presupuesto disponible.', 'error');
@@ -27876,6 +28481,15 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
           <p class="text-xs font-semibold text-amber-300">${esc(clubOrigen.manager_nombre || 'Presidente')}</p>
         </div>
       </div>
+
+      ${(() => {
+        const aval = detectarAvalExCompanero(jug, miClub);
+        return aval
+          ? `<div class="p-2.5 rounded-xl bg-emerald-950/35 border border-emerald-500/35 text-xs text-emerald-200">
+              Avalado por su ex compañero <strong>${esc(aval.nombre)}</strong> (+${aval.vinculo} · mejor predisposición)
+            </div>`
+          : '';
+      })()}
 
       ${
         mejorPuja
@@ -28516,10 +29130,7 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
         <div>
           <label for="sel-cat-contrato" class="block text-xs font-semibold text-slate-300 mb-1.5">Contrato</label>
           <select id="sel-cat-contrato" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white">
-            <option value="1" ${miPuja?.anios_contrato === 1 ? 'selected' : ''}>1 año</option>
-            <option value="2" ${miPuja?.anios_contrato === 2 ? 'selected' : ''}>2 años</option>
-            <option value="3" ${!miPuja || miPuja?.anios_contrato === 3 ? 'selected' : ''}>3 años</option>
-            <option value="4" ${miPuja?.anios_contrato === 4 ? 'selected' : ''}>4 años</option>
+            ${renderOptionsDuracionContrato(miPuja?.anios_contrato || 3)}
           </select>
         </div>
         <div>
@@ -28563,7 +29174,7 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
   btnEnviarNegCat.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-oferta-cat').value || 0));
     const nombreDeseado = document.getElementById('inp-cat-nombre').value.trim() || catJug.nombre;
-    const anios = clampNum(Number(document.getElementById('sel-cat-contrato').value || 3), 1, 4);
+    const anios = clampNum(Math.round(Number(document.getElementById('sel-cat-contrato').value || 3) * 2) / 2, 1, 5);
     const persDeseada = document.getElementById('sel-cat-pers')?.value || asignarPersonalidadDefecto(catJug);
     if (monto <= 0 || monto > disponible) {
       toast('Monto inválido o superior a tu presupuesto disponible.', 'error');
@@ -29884,25 +30495,39 @@ async function renovarContratoJugador(jugadorId, { anios = 2, clausula = null, r
   const jugRaw = state.jugadores.find((j) => j.id === jugadorId && j.club_id === club?.id && !j.retirado);
   if (!club || !jugRaw) return false;
   const jug = normalizarAtributosJugador(jugRaw);
-  const duracion = clampNum(Math.round(Number(anios || 2)), 1, 4);
-  const nuevoContrato = clampNum(Math.max(duracion, jug.anios_contrato <= 1 ? duracion : jug.anios_contrato + 1), 1, 4);
+  const duracion = clampNum(Math.round(Number(anios || 2) * 2) / 2, 1, 5);
+  const nuevoContrato = clampNum(Math.round(Math.max(duracion, jug.anios_contrato <= 1 ? duracion : duracion) * 2) / 2, 1, 5);
+  const afectosClub = obtenerAfectoClubesJugador(jug);
+  const afClubVal = Number(afectosClub[club.id] ?? 0);
+  // El afecto con el club reduce o aumenta la prima exigida al negociar renovaciones
+  const modPrimaAfecto = afClubVal >= 60 ? 0.8 : afClubVal >= 30 ? 0.9 : afClubVal <= -30 ? 1.25 : 1.0;
   const nuevoSalario = Math.max(jug.salario, jug.salarioEsperado);
   const nuevaClausula =
     clausula !== null && clausula !== undefined
       ? Math.max(100000, Math.round(Number(clausula) / 50000) * 50000)
       : Math.max(jug.clausula_rescision, calcularClausulaDefecto(jug.valor, jug.media));
-  const primaFirma = Math.max(25000, Math.round((nuevoSalario * 2) / 5000) * 5000);
+  const primaFirma = Math.max(25000, Math.round((nuevoSalario * 2 * modPrimaAfecto) / 5000) * 5000);
   if (club.presupuesto < primaFirma) {
     toast(`Necesitas ${formatoDinero(primaFirma)} de prima para renovar el contrato.`, 'error');
     return false;
   }
 
+  const fechaVence = calcularFechaVenceContratoISO(nuevoContrato);
+  const afectosNext = ajustarAfectoClubMapa(jug, club.id, 6);
+  const prevAtr = jugRaw.atributos && typeof jugRaw.atributos === 'object' ? { ...jugRaw.atributos } : {};
+  const nextAtr = {
+    ...prevAtr,
+    anios_contrato_exacto: nuevoContrato,
+    contrato_vence_en: fechaVence,
+    afecto_clubes: afectosNext,
+  };
   const nuevoAnimo = Math.min(5, jug.animo + 2);
   await db.actualizarPorId('jugadores', jug.id, {
     salario: nuevoSalario,
     animo: nuevoAnimo,
     anios_contrato: nuevoContrato,
     clausula_rescision: nuevaClausula,
+    atributos: nextAtr,
   });
   await db.actualizarPorId('clubes', club.id, {
     presupuesto: club.presupuesto - primaFirma,
@@ -29911,20 +30536,23 @@ async function renovarContratoJugador(jugadorId, { anios = 2, clausula = null, r
     club.id,
     'SALARIO_RENOVACION',
     -primaFirma,
-    `Renovación de ${jug.nombre} (${nuevoContrato} años · Cláusula ${formatoDinero(nuevaClausula)})`
+    `Renovación de ${jug.nombre} (${formatearDuracionContrato(nuevoContrato)} · vence ${fechaVence})`
   );
 
   jugRaw.salario = nuevoSalario;
   jugRaw.animo = nuevoAnimo;
   jugRaw.anios_contrato = nuevoContrato;
   jugRaw.clausula_rescision = nuevaClausula;
+  jugRaw.atributos = nextAtr;
+  jugRaw.contrato_vence_en = fechaVence;
+  jugRaw.afecto_clubes = afectosNext;
   club.presupuesto = club.presupuesto - primaFirma;
 
   if (recargar) {
     cerrarModal();
     await abrirSala(state.sala.id);
   }
-  toast(`Contrato renovado: ${jug.nombre} (${nuevoContrato}a · Cláusula ${formatoDinero(nuevaClausula)})`);
+  toast(`Contrato renovado: ${jug.nombre} (${formatearDuracionContrato(nuevoContrato)} · vence ${fechaVence})`);
   return true;
 }
 
@@ -29966,12 +30594,9 @@ function abrirModalRenovarJugador(jugadorId, { recargar = true, onFinish = null 
 
       <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <div>
-          <label for="sel-ren-anios" class="block text-xs font-semibold text-slate-300 mb-1.5">Duración</label>
+          <label for="sel-ren-anios" class="block text-xs font-semibold text-slate-300 mb-1.5">Duración (1 a 5 años)</label>
           <select id="sel-ren-anios" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white">
-            <option value="1">1 año</option>
-            <option value="2" selected>2 años</option>
-            <option value="3">3 años</option>
-            <option value="4">4 años</option>
+            ${renderOptionsDuracionContrato(2)}
           </select>
         </div>
         <div class="sm:col-span-2">
@@ -30023,7 +30648,7 @@ function abrirModalRenovarJugador(jugadorId, { recargar = true, onFinish = null 
     if (!puedePagar) return;
     const btn = document.getElementById('btn-confirm-renovar');
     btn.disabled = true;
-    const aniosSel = clampNum(Number(document.getElementById('sel-ren-anios').value || 2), 1, 4);
+    const aniosSel = clampNum(Math.round(Number(document.getElementById('sel-ren-anios').value || 2) * 2) / 2, 1, 5);
     const clausulaSel = Math.max(100000, Number(document.getElementById('inp-ren-clausula').value || j.clausula_rescision));
     const ok = await renovarContratoJugador(j.id, {
       anios: aniosSel,
@@ -30046,8 +30671,9 @@ function abrirModalPrecontrato(jugadorId) {
     toast('No puedes firmar pre-contrato con un futbolista cedido.', 'error');
     return;
   }
-  if (Number(jug.anios_contrato || 1) > 1) {
-    toast('Solo los futbolistas con 1 año restante de contrato pueden firmar pre-contrato gratis.', 'error');
+  const diasRestPre = diasRestantesContratoVirtual(jug, state.sala);
+  if (diasRestPre > 180) {
+    toast(`El precontrato gratis solo está disponible faltando menos de 6 meses virtuales (<= 180 días; actual: ${diasRestPre} días).`, 'error');
     return;
   }
 
@@ -30086,9 +30712,17 @@ function abrirModalPrecontrato(jugadorId) {
       </div>
 
       <div class="p-3 rounded-xl bg-sky-950/30 border border-sky-500/30 text-xs text-sky-100 space-y-1">
-        <p>Como le queda <strong>1 año de contrato</strong> en ${esc(clubOrigen.nombre)}, puedes asegurarlo gratis hoy para que se sume al iniciar la <strong>Temporada ${state.sala.temporada_actual + 1}</strong>.</p>
+        <p>Como le quedan <strong>${diasRestPre} días virtuales (&lt; 6 meses)</strong> de contrato en ${esc(clubOrigen.nombre)}, puedes asegurarlo gratis hoy para que se sume al iniciar la <strong>Temporada ${state.sala.temporada_actual + 1}</strong> (aparece en Próximas contrataciones).</p>
         <p class="text-slate-300 tabular-nums">Salario futuro: <strong class="text-amber-300">${formatoDinero(salarioAcordado)}/fecha</strong></p>
       </div>
+      ${(() => {
+        const aval = detectarAvalExCompanero(jug, miClub);
+        return aval
+          ? `<div class="p-2.5 rounded-xl bg-emerald-950/35 border border-emerald-500/35 text-xs text-emerald-200">
+              Avalado por su ex compañero <strong>${esc(aval.nombre)}</strong> (+${aval.vinculo} · mejor predisposición)
+            </div>`
+          : '';
+      })()}
 
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
         <div class="sm:col-span-2">
@@ -30096,11 +30730,9 @@ function abrirModalPrecontrato(jugadorId) {
           <input id="inp-pre-nombre" type="text" maxlength="42" value="${esc(jug.nombre)}" class="w-full min-h-[44px] px-3.5 rounded-xl bg-canvas border border-white/15 text-sm text-white" />
         </div>
         <div>
-          <label for="sel-pre-anios" class="block text-xs font-semibold text-slate-300 mb-1.5">Contrato</label>
+          <label for="sel-pre-anios" class="block text-xs font-semibold text-slate-300 mb-1.5">Contrato (1 a 5 años)</label>
           <select id="sel-pre-anios" class="w-full min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-sm text-white">
-            <option value="2">2 años</option>
-            <option value="3" selected>3 años</option>
-            <option value="4">4 años</option>
+            ${renderOptionsDuracionContrato(3)}
           </select>
         </div>
         <div>
@@ -30125,8 +30757,9 @@ function abrirModalPrecontrato(jugadorId) {
     const btn = document.getElementById('btn-confirm-pre');
     btn.disabled = true;
     const nombreDeseado = document.getElementById('inp-pre-nombre').value.trim() || jug.nombre;
-    const anios = clampNum(Number(document.getElementById('sel-pre-anios').value || 3), 2, 4);
+    const anios = clampNum(Math.round(Number(document.getElementById('sel-pre-anios').value || 3) * 2) / 2, 1, 5);
     const persDeseada = document.getElementById('sel-pre-pers')?.value || jug.personalidad;
+    const fechaLlegadaIso = jug.contrato_vence_en || calcularFechaVenceContratoISO(0.5);
     const registro = {
       id: uuid(),
       jugador_id: jug.id,
@@ -30138,6 +30771,8 @@ function abrirModalPrecontrato(jugadorId) {
       club_destino_id: miClub.id,
       salario: salarioAcordado,
       anios_contrato: anios,
+      contrato_vence_en: calcularFechaVenceContratoISO(anios, fechaLlegadaIso),
+      fecha_llegada: fechaLlegadaIso,
       temporada_llegada: Number(state.sala.temporada_actual || 1) + 1,
     };
 
@@ -30145,6 +30780,31 @@ function abrirModalPrecontrato(jugadorId) {
       const lista = Array.isArray(cfg.precontratos) ? cfg.precontratos.slice() : [];
       if (!lista.some((x) => x.jugador_id === jug.id)) lista.push(registro);
       cfg.precontratos = lista;
+      // Registrar también en Próximas contrataciones (Altas y Cesiones) a costo $0
+      const tp = Array.isArray(cfg.traspasos_pendientes) ? cfg.traspasos_pendientes.slice() : [];
+      if (!tp.some((t) => t && t.jugador_id === jug.id && t.club_comprador_id === miClub.id)) {
+        tp.push({
+          id: uuid(),
+          es_precontrato: true,
+          jugador_id: jug.id,
+          jugador_nombre: jug.nombre,
+          nombre_deseado: nombreDeseado,
+          posicion: jug.posicion,
+          edad: jug.edad,
+          media: jug.media,
+          club_vendedor_id: clubOrigen.id,
+          club_origen_id: clubOrigen.id,
+          club_origen_nombre: clubOrigen.nombre,
+          club_comprador_id: miClub.id,
+          club_destino_id: miClub.id,
+          monto_total: 0,
+          porcentaje_adquirido: 100,
+          fecha_llegada: fechaLlegadaIso,
+          temporada_llegada: registro.temporada_llegada,
+          anios_contrato: anios,
+        });
+      }
+      cfg.traspasos_pendientes = tp;
       return cfg;
     });
     await publicarNoticiaChat(
@@ -30220,7 +30880,10 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
   const origenEsPrestamo = !esCatalogo && clubDueno ? esJugadorPrestamoRecibido(j, clubDueno) : false;
   const puedePagarClausula = esRivalConClub && !origenEsPrestamo && !prestActivo && tieneCajaClausula && repClausulaEval.aceptado && !origenMin11;
   const precontratoExistente = obtenerPrecontratosSala().find((pc) => pc.jugador_id === j.id);
-  const puedePrecontrato = esRivalConClub && !esCatalogo && !origenEsPrestamo && !prestActivo && Number(j.anios_contrato || 1) <= 1 && !precontratoExistente;
+  const diasContratoFicha = diasRestantesContratoVirtual(j, state.sala);
+  const puedePrecontrato = esRivalConClub && !esCatalogo && !origenEsPrestamo && !prestActivo && diasContratoFicha <= 180 && !precontratoExistente;
+  const avalFicha = !esMio && miClub ? detectarAvalExCompanero(j, miClub, state.jugadores) : null;
+  const retEvalFicha = esMio && !esCatalogo ? evaluarRiesgoRetiroJugador(j, state.sala) : { evaluaRetiro: false, aviso6Meses: false, motivo: '', afectoClub: 0, puedeSeguirUnAnio: false };
 
   let notaAnimo = 'Cómodo con su rol y salario actual.';
   if (esCedidoFilial) {
@@ -30243,7 +30906,7 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
     ? 'Cesión Filial (1 temp.)'
     : esCatalogo
     ? 'Con club internacional'
-    : `${j.anios_contrato} año${j.anios_contrato === 1 ? '' : 's'}${j.anios_contrato <= 1 ? ' · Por vencer' : ''}`;
+    : `${formatearDuracionContrato(j.anios_contrato)}${j.contrato_vence_en ? ` (vence ${j.contrato_vence_en})` : ''}${diasContratoFicha <= 180 ? ' · <6m' : ''}`;
 
   const visorClubDestino = esCatalogo ? catClub?.codigo : clubDueno?.id;
   const compRolFicha = evaluarCompatibilidadRolJugador(j, clubDueno?.estilo_juego || 'EQUILIBRADO');
@@ -30703,17 +31366,74 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         if (esCatalogo) return '';
         const interesJug = calcularInteresMercadoJugador(j, clubDueno);
         const stJug = interesJug.stats;
+        const afectosMapF = obtenerAfectoClubesJugador(j);
+        const afEntries = Object.entries(afectosMapF)
+          .sort((a, b) => Math.abs(Number(b[1])) - Math.abs(Number(a[1])))
+          .slice(0, 3);
+        const vincsMapF = obtenerVinculosJugadores(j);
+        const vincEntries = Object.entries(vincsMapF)
+          .filter(([, val]) => Math.abs(Number(val)) >= 25)
+          .sort((a, b) => Number(b[1]) - Number(a[1]))
+          .slice(0, 4);
         return `
-          <div class="p-3.5 rounded-xl bg-panel/60 border border-white/10 space-y-1.5 tabular-nums">
+          <div class="p-3.5 rounded-xl bg-panel/60 border border-white/10 space-y-2 tabular-nums">
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span class="font-semibold text-slate-200">Temporada: ${stJug.pj} PJ · ${stJug.goles}G · ${stJug.asistencias}A · ${stJug.notasCount > 0 ? `Nota ${stJug.avgNota.toFixed(1)}` : 'Sin nota'}</span>
               <span class="font-semibold ${interesJug.color}">${esc(interesJug.etiqueta)}</span>
             </div>
             ${
               interesJug.lesion
-                ? `<p class="text-[11px] text-rose-300">Baja médica activa: ${esc(interesJug.lesion.tipo)} (${interesJug.lesion.fechas} fecha/s restante/s).</p>`
+                ? `<p class="text-[11px] text-rose-300">Baja médica [${esc(interesJug.lesion.gravedad || 'LEVE')}]: ${esc(interesJug.lesion.tipo)} (${interesJug.lesion.dias_virtuales || interesJug.lesion.fechas * 7}d virt. · ${interesJug.lesion.fechas} fecha/s).</p>`
                 : interesJug.motivos.length > 0
                 ? `<p class="text-[11px] text-slate-400">Mercado: ${esc(interesJug.motivos.slice(0, 3).join(' · '))}</p>`
+                : ''
+            }
+            ${
+              avalFicha
+                ? `<p class="px-2.5 py-1.5 rounded-lg bg-emerald-950/55 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200">🤝 Avalado por su ex compañero ${esc(avalFicha.nombre)} (vínculo +${avalFicha.vinculo} · predisposición +${avalFicha.bonoPredisposicion}%)</p>`
+                : ''
+            }
+            ${
+              afEntries.length > 0
+                ? `<div class="pt-1 border-t border-white/5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span class="text-slate-400 font-semibold">Clubes favoritos:</span>
+                    ${afEntries
+                      .map(([cid, val]) => {
+                        const nomC = state.clubes.find((c) => c.id === cid)?.nombre || 'Club';
+                        const et = obtenerEtiquetaAfectoClub(val);
+                        return `<span class="px-2 py-0.5 rounded border ${et.badge}">${esc(nomC)}: ${Number(val) >= 0 ? '+' : ''}${val} (${esc(et.texto)})</span>`;
+                      })
+                      .join('')}
+                  </div>`
+                : ''
+            }
+            ${
+              vincEntries.length > 0
+                ? `<div class="pt-1 border-t border-white/5 flex flex-wrap items-center gap-1.5 text-[10px]">
+                    <span class="text-slate-400 font-semibold">Vínculos:</span>
+                    ${vincEntries
+                      .map(([oid, val]) => {
+                        const nomO = state.jugadores.find((x) => x.id === oid)?.nombre || 'Compañero';
+                        const colO = Number(val) >= 40 ? 'text-emerald-300 border-emerald-500/35 bg-emerald-950/40' : Number(val) <= -25 ? 'text-rose-300 border-rose-500/35 bg-rose-950/40' : 'text-sky-200 border-sky-500/30 bg-sky-950/35';
+                        return `<span class="px-2 py-0.5 rounded border ${colO}">${esc(nomO)} ${Number(val) >= 0 ? '+' : ''}${val}</span>`;
+                      })
+                      .join('')}
+                  </div>`
+                : ''
+            }
+            ${
+              retEvalFicha.aviso6Meses
+                ? `<div class="p-2.5 rounded-lg bg-amber-950/40 border border-amber-500/40 space-y-2 text-[11px]">
+                    <p class="font-semibold text-amber-200">⏳ Aviso de retiro (~6 meses virtuales): ${esc(retEvalFicha.motivo)}</p>
+                    ${
+                      retEvalFicha.puedeSeguirUnAnio
+                        ? `<div class="flex flex-wrap gap-2">
+                            <button type="button" id="btn-ficha-seguir-1a" class="min-h-[34px] px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-semibold">Ofrecer seguir 1 año más</button>
+                            <button type="button" id="btn-ficha-seguir-15a" class="min-h-[34px] px-3 rounded-lg bg-sky-600 hover:bg-sky-500 text-white font-semibold">1 año y 1/2 más</button>
+                          </div>`
+                        : `<p class="text-slate-300">Para convencerlo de seguir 1 año más necesita afecto >= +30 con el club (actual: ${retEvalFicha.afectoClub >= 0 ? '+' : ''}${retEvalFicha.afectoClub}).</p>`
+                    }
+                  </div>`
                 : ''
             }
           </div>`;
@@ -30935,8 +31655,10 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
               ${
                 puedePrecontrato
                   ? `<button id="btn-ficha-precontrato" ${repEval.aceptado ? '' : 'disabled'} class="w-full min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-500 disabled:opacity-40 text-white text-xs font-semibold">
-                      Firmar Pre-contrato Gratis ($0 · Llega Temp. ${state.sala.temporada_actual + 1})
+                      Ofrecer precontrato gratis ($0 · ${diasContratoFicha}d virt. restantes)
                     </button>`
+                  : esRivalConClub && !esCatalogo && !origenEsPrestamo && !prestActivo && !precontratoExistente
+                  ? `<p class="w-full text-center text-[10px] text-slate-400">Precontrato gratis disponible cuando falten &lt; 6 meses virtuales (actual: ${diasContratoFicha} días)</p>`
                   : ''
               }`
         }
@@ -31314,6 +32036,20 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
     btnPrecontrato.onclick = () => {
       cerrarModal();
       abrirModalPrecontrato(j.id);
+    };
+  }
+  const btnSeguir1a = document.getElementById('btn-ficha-seguir-1a');
+  if (btnSeguir1a) {
+    btnSeguir1a.onclick = async () => {
+      btnSeguir1a.disabled = true;
+      await ofrecerContinuidadPorRetiro(j.id, 1);
+    };
+  }
+  const btnSeguir15a = document.getElementById('btn-ficha-seguir-15a');
+  if (btnSeguir15a) {
+    btnSeguir15a.onclick = async () => {
+      btnSeguir15a.disabled = true;
+      await ofrecerContinuidadPorRetiro(j.id, 1.5);
     };
   }
 }
@@ -34174,7 +34910,7 @@ function abrirModalCronicaPartido(partidoId) {
   const climaCronica = obtenerClimaPartido(m);
   const eventos = [
     { tipo: 'OCASION', min: 1, lado: 'L', sub: 'CLIMA' },
-    ...cronicaRaw.filter((ev) => ev && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO'),
+    ...cronicaRaw.filter((ev) => ev && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO' && !(ev.tipo === 'LESION' && Number(ev.min || 0) < 3)),
   ].sort((a, b) => Number(a.min || 0) - Number(b.min || 0));
 
   const html = `
@@ -38346,38 +39082,55 @@ function renderPlantilla() {
   }
 
   if (plTab === 'parte_medico') {
+    const seguroMedActivo = Boolean(dirPl.seguro_medico_activo);
     const informesMed = jugadores
       .map((j) => ({ j, pm: calcularParteMedicoJugador(j, club) }))
-      .sort((a, b) => b.pm.score - a.pm.score);
+      .sort((a, b) => Number(Boolean(b.pm.lesionActiva)) - Number(Boolean(a.pm.lesionActiva)) || b.pm.score - a.pm.score);
     const altosCount = informesMed.filter((x) => x.pm.riesgo === 'ALTO').length;
     const modCount = informesMed.filter((x) => x.pm.riesgo === 'MODERADO').length;
+    const lesionadosCount = informesMed.filter((x) => Boolean(x.pm.lesionActiva)).length;
     cuerpoPlantilla = `
       <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h3 class="font-display text-2xl font-bold text-white">Parte Médico y Riesgo de Lesión</h3>
-            <p class="text-xs text-slate-400">Informe del fisioterapeuta cruzando fatiga (Forma), carga de minutos recientes e historial de lesiones.</p>
+            <p class="text-xs text-slate-400">Gravedad: Leve (4–10d), Moderada (12–28d), Grave (35–90d). ${seguroMedActivo ? 'Seguro médico activo: 50% descuento al acelerar.' : 'Activá el Seguro médico en Club → Econ. / Est. para reducir costos.'}</p>
           </div>
           <div class="flex items-center gap-2 text-xs tabular-nums">
+            <span class="px-2.5 py-1 rounded-lg bg-rose-950/60 border border-rose-500/45 text-rose-200 font-semibold">Bajas: ${lesionadosCount}</span>
             <span class="px-2.5 py-1 rounded-lg bg-rose-950/50 border border-rose-500/40 text-rose-300 font-semibold">Alto: ${altosCount}</span>
-            <span class="px-2.5 py-1 rounded-lg bg-amber-950/45 border border-amber-500/40 text-amber-300 font-semibold">Moderado: ${modCount}</span>
+            <span class="px-2.5 py-1 rounded-lg bg-amber-950/45 border border-amber-500/40 text-amber-300 font-semibold">Mod.: ${modCount}</span>
           </div>
         </div>
         <div class="space-y-2">
           ${informesMed
-            .map(({ j, pm }) => `
-              <div class="p-3.5 rounded-xl bg-panel/70 border border-white/10 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
-                <div class="min-w-0 space-y-0.5">
+            .map(({ j, pm }) => {
+              const accelCalc = pm.lesionActiva ? calcularCostoAcelerarRecuperacion(j, pm.lesionActiva, club) : null;
+              const gravLes = pm.lesionActiva?.gravedad || '';
+              return `
+              <div class="p-3.5 rounded-xl bg-panel/70 border ${pm.lesionActiva ? 'border-rose-500/40' : 'border-white/10'} flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div class="min-w-0 space-y-1">
                   <div class="flex flex-wrap items-center gap-2">
                     <button type="button" data-ficha-id="${esc(j.id)}" class="btn-pm-ver-ficha font-semibold text-white hover:text-emerald-300 text-sm">${esc(j.nombre)}</button>
                     <span class="text-[11px] text-slate-400">${esc(j.posicion)} · ${j.edad} años · ${j.media} MED</span>
                     <span class="px-2 py-0.5 rounded-lg border text-[10px] font-bold ${pm.badge}">Riesgo ${pm.riesgo} (${pm.score}%)</span>
+                    ${gravLes ? `<span class="px-2 py-0.5 rounded-lg bg-rose-950/70 border border-rose-400/45 text-[10px] font-bold text-rose-200">${esc(gravLes)} · ${pm.lesionActiva.dias_virtuales || pm.lesionActiva.fechas * 7}d virt.</span>` : ''}
+                    ${pm.recaidaFechas > 0 ? `<span class="px-2 py-0.5 rounded-lg bg-amber-950/60 border border-amber-400/45 text-[10px] font-bold text-amber-200">Riesgo recaída: ${pm.recaidaFechas}f</span>` : ''}
                   </div>
                   <p class="text-[11px] text-slate-300">${esc(pm.recomendacion)}</p>
                   ${
                     pm.ultimasLesiones.length > 0
-                      ? `<p class="text-[10px] text-slate-400">Historial reciente: ${pm.ultimasLesiones.map((l) => `${esc(l.tipo)} (${l.fechas}f)`).join(' · ')}</p>`
+                      ? `<p class="text-[10px] text-slate-400">Historial reciente: ${pm.ultimasLesiones.map((l) => `${esc(l.tipo)} (${l.gravedad ? `${l.gravedad} · ` : ''}${l.fechas}f)`).join(' · ')}</p>`
                       : `<p class="text-[10px] text-emerald-400/80">Sin antecedentes de lesión registrados.</p>`
+                  }
+                  ${
+                    pm.lesionActiva && accelCalc
+                      ? `<div class="pt-1">
+                          <button type="button" data-acelerar-id="${esc(j.id)}" ${pm.lesionActiva.acelerada || club.presupuesto < accelCalc.costoFinal ? 'disabled' : ''} class="btn-pm-acelerar min-h-[34px] px-3 rounded-lg bg-sky-600 hover:bg-sky-500 disabled:opacity-45 text-white text-[11px] font-semibold tabular-nums">
+                            ${pm.lesionActiva.acelerada ? 'Recuperación ya acelerada ✓' : `Acelerar recuperación (-${accelCalc.diasAhorrados}d virt. · ${formatoDinero(accelCalc.costoFinal)}${accelCalc.seguroActivo ? ' c/seguro -50%' : ''})`}
+                          </button>
+                        </div>`
+                      : ''
                   }
                 </div>
                 <div class="grid grid-cols-3 gap-2 text-center text-[11px] font-mono tabular-nums shrink-0">
@@ -38394,7 +39147,8 @@ function renderPlantilla() {
                     <p class="font-bold ${pm.lesionesTotal > 0 ? 'text-rose-300' : 'text-emerald-300'}">${pm.lesionesTotal}</p>
                   </div>
                 </div>
-              </div>`)
+              </div>`;
+            })
             .join('')}
         </div>
       </div>
@@ -38962,6 +39716,13 @@ function renderPlantilla() {
   if (btnVenc) btnVenc.onclick = abrirModalRenovacionesFinTemporada;
   document.querySelectorAll('.btn-pm-ver-ficha').forEach((b) => {
     b.onclick = () => abrirModalFichaJugador(b.dataset.fichaId);
+  });
+  document.querySelectorAll('.btn-pm-acelerar').forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      const ok = await acelerarRecuperacionJugador(b.dataset.acelerarId);
+      if (!ok) b.disabled = false;
+    };
   });
 
   document.querySelectorAll('.card-ficha-pl').forEach((card) => {
@@ -41414,6 +42175,18 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
             : ''
         }
       </section>
+
+      <section class="p-5 rounded-2xl bg-surface border ${dirClub.seguro_medico_activo ? 'border-emerald-500/40' : 'border-white/10'} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div class="space-y-0.5">
+          <h2 class="font-display text-xl font-bold text-white">Seguro Médico de Lesiones</h2>
+          <p class="text-xs text-slate-400">
+            Cuota periódica proporcional a la masa salarial: <strong class="font-mono text-amber-300 tabular-nums">${formatoDinero(calcularCostoSeguroMedicoClub(club))}/fecha</strong>. Cubre <strong class="text-emerald-300">70% del sueldo</strong> en bajas Moderadas/Graves y <strong class="text-sky-300">50% del costo</strong> al acelerar la recuperación.
+          </p>
+        </div>
+        <button id="btn-toggle-seguro-medico" type="button" class="min-h-[44px] px-4 rounded-xl text-xs font-bold shrink-0 transition-colors ${dirClub.seguro_medico_activo ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-panel hover:bg-slate-700 border border-white/15 text-slate-200'}">
+          ${dirClub.seguro_medico_activo ? 'Seguro ACTIVO ✓ (Desactivar)' : 'Activar Seguro Médico'}
+        </button>
+      </section>
   `;
 
   const secPatrociniosYFiliales = `
@@ -42170,6 +42943,13 @@ function renderFinanzas(targetSelector = '#club-tab-host', modoVista = 'FINANZAS
         titulo: document.getElementById('inc-titulo')?.value,
         clasicos: document.getElementById('inc-clasicos')?.value,
       });
+    };
+  }
+  const btnToggleSeguro = document.getElementById('btn-toggle-seguro-medico');
+  if (btnToggleSeguro) {
+    btnToggleSeguro.onclick = async () => {
+      btnToggleSeguro.disabled = true;
+      await alternarSeguroMedicoClub();
     };
   }
 }
