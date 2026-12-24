@@ -3,7 +3,65 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Component, type ErrorInfo, type ReactNode, useEffect, useRef, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+
+// ============================================================================
+// CACHÉ EN MEMORIA A NIVEL DE MÓDULO PARA ARCHIVOS ESTÁTICOS
+// ============================================================================
+export interface CatalogoMundialData {
+  paises?: string[];
+  directores_tecnicos_por_pais?: Record<string, unknown>;
+  clubes?: Array<Record<string, unknown>>;
+}
+
+export interface BaseDatosExternaData {
+  competiciones?: Array<Record<string, unknown>>;
+  clubes?: Array<Record<string, unknown>>;
+  [key: string]: unknown;
+}
+
+let catalogoMundialModuloCache: CatalogoMundialData | null = null;
+let catalogoMundialModuloPromise: Promise<CatalogoMundialData> | null = null;
+let baseDatosModuloCache: BaseDatosExternaData | null = null;
+let baseDatosModuloPromise: Promise<BaseDatosExternaData | null> | null = null;
+
+export async function cargarCatalogoMundialCache(): Promise<CatalogoMundialData> {
+  if (catalogoMundialModuloCache) return catalogoMundialModuloCache;
+  if (catalogoMundialModuloPromise) return catalogoMundialModuloPromise;
+  catalogoMundialModuloPromise = fetch('./catalogo_mundial.json')
+    .then(async (res) => {
+      if (!res.ok) throw new Error('No se pudo cargar catalogo_mundial.json');
+      const data = (await res.json()) as CatalogoMundialData;
+      catalogoMundialModuloCache = data;
+      return data;
+    })
+    .catch((err) => {
+      catalogoMundialModuloPromise = null;
+      console.warn('Catálogo mundial no disponible:', err);
+      return { paises: [], clubes: [] };
+    });
+  return catalogoMundialModuloPromise;
+}
+
+export async function cargarBaseDatosExternaCache(): Promise<BaseDatosExternaData | null> {
+  if (baseDatosModuloCache) return baseDatosModuloCache;
+  if (baseDatosModuloPromise) return baseDatosModuloPromise;
+  baseDatosModuloPromise = fetch('./base_datos.json')
+    .then(async (res) => {
+      if (!res.ok) throw new Error('No se pudo cargar base_datos.json');
+      const data = (await res.json()) as BaseDatosExternaData;
+      baseDatosModuloCache = data;
+      return data;
+    })
+    .catch((err) => {
+      baseDatosModuloPromise = null;
+      console.warn('Base de datos externa no disponible:', err);
+      return null;
+    });
+  return baseDatosModuloPromise;
+}
+
+export const MERCADO_PAGE_SIZE = 25;
 
 export const NOMBRES_COMPETICIONES_CANONICOS = {
   TORNEO_APERTURA: 'Torneo Apertura',
@@ -617,6 +675,28 @@ export interface ResumenInicioDatos {
   temporadas_en_cargo?: number | null;
   dias_residencia_extranjera?: number | null;
   doble_nacionalidad?: boolean | null;
+  promedios_tabla?: PromedioClubRegistro[] | null;
+  estadisticas_torneo?: EstadisticaTorneoJugador[] | null;
+  plantel_lista?: Array<{
+    id: string;
+    nombre: string;
+    posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
+    edad: number;
+    media: number;
+    salario?: number;
+    valor?: number;
+    titular?: boolean;
+  }> | null;
+  mercado_lista?: Array<{
+    id: string;
+    nombre: string;
+    club_nombre?: string;
+    pais?: string;
+    posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
+    edad: number;
+    media: number;
+    valor?: number;
+  }> | null;
   noticias?: ResumenInicioEvento[] | null;
   eventos?: ResumenInicioEvento[] | null;
 }
@@ -1245,12 +1325,96 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   const [correosLocal, setCorreosLocal] = useState<CorreoVestuarioDT[]>(
     Array.isArray(inicioDatos?.correos_vestuario) ? inicioDatos.correos_vestuario : []
   );
+  const [plantelFiltroPos, setPlantelFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
+  const [plantelFiltroEdad, setPlantelFiltroEdad] = useState<PlantelListaFiltroEdad>('TODAS');
+  const [plantelOrden, setPlantelOrden] = useState<PlantelListaOrden>('default');
+  const [mercadoBusquedaInput, setMercadoBusquedaInput] = useState<string>('');
+  const [mercadoBusquedaDebounced, setMercadoBusquedaDebounced] = useState<string>('');
+  const [mercadoFiltroPos, setMercadoFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
+  const [mercadoOrden, setMercadoOrden] = useState<'media_desc' | 'valor_asc' | 'edad_asc'>('media_desc');
+  const [mercadoPagina, setMercadoPagina] = useState<number>(1);
   const presenciaVerificadaRef = useRef<Set<string>>(new Set());
   const avanceEnCursoRef = useRef<boolean>(false);
   const enviandoOfertaRef = useRef<boolean>(false);
   const clavesIdempotenciaRef = useRef<Record<string, string>>({});
   const respondiendoCorreoRef = useRef<Set<string>>(new Set());
   const usuarioEsAdminAprobado = Boolean(perfil?.es_admin ?? false);
+
+  // Debounce de 300 ms para el buscador de Mercado (resetea a página 1)
+  useEffect(() => {
+    const tId = window.setTimeout(() => {
+      setMercadoBusquedaDebounced(mercadoBusquedaInput);
+      setMercadoPagina(1);
+    }, 300);
+    return () => window.clearTimeout(tId);
+  }, [mercadoBusquedaInput]);
+
+  // Cálculos pesados memorizados con useMemo (solo cambian con datos fuente o filtros, nunca por ticks del reloj)
+  const tablaPosicionesMemo = useMemo(() => {
+    const rows = Array.isArray(inicioDatos?.tabla_resumida) ? inicioDatos.tabla_resumida : [];
+    return rows.slice().sort((a, b) => Number(b?.pts || 0) - Number(a?.pts || 0));
+  }, [inicioDatos?.tabla_resumida]);
+
+  const promediosMemo = useMemo(() => {
+    const rows = Array.isArray(inicioDatos?.promedios_tabla) ? inicioDatos.promedios_tabla : [];
+    return rows.slice().sort((a, b) => Number(b?.promedio || 0) - Number(a?.promedio || 0));
+  }, [inicioDatos?.promedios_tabla]);
+
+  const estadisticasTorneoMemo = useMemo(() => {
+    const rows = Array.isArray(inicioDatos?.estadisticas_torneo) ? inicioDatos.estadisticas_torneo : [];
+    return rows.slice().sort((a, b) => Number(b?.goles || 0) - Number(a?.goles || 0) || Number(b?.asistencias || 0) - Number(a?.asistencias || 0));
+  }, [inicioDatos?.estadisticas_torneo]);
+
+  const plantelListaMemo = useMemo(() => {
+    const base = Array.isArray(inicioDatos?.plantel_lista) ? inicioDatos.plantel_lista : [];
+    const filtrados = base.filter((j) => {
+      if (plantelFiltroPos !== 'TODOS' && j.posicion !== plantelFiltroPos) return false;
+      const ed = Number(j.edad || 0);
+      if (plantelFiltroEdad === 'SUB20' && ed > 20) return false;
+      if (plantelFiltroEdad === 'PRIME' && (ed < 21 || ed > 27)) return false;
+      if (plantelFiltroEdad === 'VET' && ed < 28) return false;
+      return true;
+    });
+    return filtrados.slice().sort((a, b) => {
+      switch (plantelOrden) {
+        case 'media_desc': return b.media - a.media || Number(Boolean(b.titular)) - Number(Boolean(a.titular));
+        case 'media_asc': return a.media - b.media || Number(Boolean(b.titular)) - Number(Boolean(a.titular));
+        case 'edad_asc': return a.edad - b.edad || b.media - a.media;
+        case 'edad_desc': return b.edad - a.edad || b.media - a.media;
+        case 'salario_desc': return Number(b.salario || 0) - Number(a.salario || 0) || b.media - a.media;
+        case 'salario_asc': return Number(a.salario || 0) - Number(b.salario || 0) || b.media - a.media;
+        case 'valor_desc': return Number(b.valor || 0) - Number(a.valor || 0) || b.media - a.media;
+        case 'valor_asc': return Number(a.valor || 0) - Number(b.valor || 0) || b.media - a.media;
+        default: return Number(Boolean(b.titular)) - Number(Boolean(a.titular)) || b.media - a.media;
+      }
+    });
+  }, [inicioDatos?.plantel_lista, plantelFiltroPos, plantelFiltroEdad, plantelOrden]);
+
+  const mercadoFiltradoMemo = useMemo(() => {
+    const base = Array.isArray(inicioDatos?.mercado_lista) ? inicioDatos.mercado_lista : [];
+    const q = mercadoBusquedaDebounced.trim().toLowerCase();
+    const filtrados = base.filter((j) => {
+      if (mercadoFiltroPos !== 'TODOS' && j.posicion !== mercadoFiltroPos) return false;
+      if (!q) return true;
+      return (
+        String(j.nombre || '').toLowerCase().includes(q) ||
+        String(j.club_nombre || '').toLowerCase().includes(q) ||
+        String(j.pais || '').toLowerCase().includes(q)
+      );
+    });
+    return filtrados.slice().sort((a, b) => {
+      if (mercadoOrden === 'valor_asc') return Number(a.valor || 0) - Number(b.valor || 0) || b.media - a.media;
+      if (mercadoOrden === 'edad_asc') return a.edad - b.edad || b.media - a.media;
+      return b.media - a.media || Number(a.valor || 0) - Number(b.valor || 0);
+    });
+  }, [inicioDatos?.mercado_lista, mercadoBusquedaDebounced, mercadoFiltroPos, mercadoOrden]);
+
+  const totalPaginasMercado = Math.max(1, Math.ceil(mercadoFiltradoMemo.length / MERCADO_PAGE_SIZE));
+  const paginaMercadoActual = Math.max(1, Math.min(mercadoPagina, totalPaginasMercado));
+  const mercadoPaginaSlice = useMemo(() => {
+    const start = (paginaMercadoActual - 1) * MERCADO_PAGE_SIZE;
+    return mercadoFiltradoMemo.slice(start, start + MERCADO_PAGE_SIZE);
+  }, [mercadoFiltradoMemo, paginaMercadoActual]);
 
   useEffect(() => {
     setCorreosLocal(Array.isArray(inicioDatos?.correos_vestuario) ? inicioDatos.correos_vestuario : []);
@@ -1439,9 +1603,84 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
               />
             </ErrorBoundary>
           ) : tab === 'resumen' ? (
-            <PanelInicioSeguro datos={{ ...inicioDatos, correos_vestuario: correosLocal }} usuarioEsAdminAprobado={usuarioEsAdminAprobado} />
+            <PanelInicioSeguro
+              datos={{
+                ...inicioDatos,
+                tabla_resumida: tablaPosicionesMemo,
+                promedios_tabla: promediosMemo,
+                estadisticas_torneo: estadisticasTorneoMemo,
+                correos_vestuario: correosLocal,
+              }}
+              usuarioEsAdminAprobado={usuarioEsAdminAprobado}
+            />
+          ) : tab === 'plantilla' ? (
+            <div className="p-4 space-y-2">
+              <div className="flex flex-wrap gap-1.5">
+                {(['TODOS', 'POR', 'DEF', 'MED', 'DEL'] as const).map((pos) => (
+                  <button
+                    key={pos}
+                    type="button"
+                    onClick={() => setPlantelFiltroPos(pos)}
+                    className={`px-2.5 py-1 rounded-lg text-xs ${plantelFiltroPos === pos ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                  >
+                    {pos}
+                  </button>
+                ))}
+                <button type="button" onClick={() => setPlantelFiltroEdad(plantelFiltroEdad === 'TODAS' ? 'SUB20' : 'TODAS')}>
+                  {plantelFiltroEdad}
+                </button>
+                <button type="button" onClick={() => setPlantelOrden(plantelOrden === 'media_desc' ? 'default' : 'media_desc')}>
+                  {plantelOrden}
+                </button>
+              </div>
+              <p className="text-xs text-slate-400">Plantel filtrado: {plantelListaMemo.length}</p>
+            </div>
           ) : tab === 'mercado' ? (
             <div className="p-4 space-y-2">
+              <div className="flex flex-wrap gap-2">
+                <input
+                  type="search"
+                  value={mercadoBusquedaInput}
+                  onChange={(e) => setMercadoBusquedaInput(e.target.value)}
+                  placeholder="Buscar futbolista, club o país..."
+                  className="min-h-[40px] px-3 rounded-xl bg-black/30 border border-white/15 text-xs text-white"
+                />
+                {(['TODOS', 'POR', 'DEF', 'MED', 'DEL'] as const).map((pos) => (
+                  <button
+                    key={pos}
+                    type="button"
+                    onClick={() => { setMercadoFiltroPos(pos); setMercadoPagina(1); }}
+                    className={`px-2.5 py-1 rounded-lg text-xs ${mercadoFiltroPos === pos ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                  >
+                    {pos}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => { setMercadoOrden(mercadoOrden === 'media_desc' ? 'valor_asc' : 'media_desc'); setMercadoPagina(1); }}
+                >
+                  {mercadoOrden}
+                </button>
+              </div>
+              <p className="text-xs text-slate-400">
+                Mostrando {mercadoPaginaSlice.length} de {mercadoFiltradoMemo.length} (Pág. {paginaMercadoActual}/{totalPaginasMercado})
+              </p>
+              <div className="flex items-center justify-between gap-2">
+                <button
+                  type="button"
+                  disabled={paginaMercadoActual <= 1}
+                  onClick={() => setMercadoPagina((p) => Math.max(1, p - 1))}
+                >
+                  Anterior
+                </button>
+                <button
+                  type="button"
+                  disabled={paginaMercadoActual >= totalPaginasMercado}
+                  onClick={() => setMercadoPagina((p) => Math.min(totalPaginasMercado, p + 1))}
+                >
+                  Siguiente
+                </button>
+              </div>
               {avisoRedMercado ? <p className="text-xs text-rose-300">{avisoRedMercado}</p> : null}
               <button
                 type="button"
