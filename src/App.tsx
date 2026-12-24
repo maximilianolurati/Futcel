@@ -301,7 +301,17 @@ export const MOVIMIENTOS_PREFERIDOS = [
   { clave: 'EVITA_PIERNA_INHABIL', nombre: 'Evita la pierna inhábil' },
 ] as const;
 
-export type PlantelSubtab = 'equipo' | 'tactica' | 'entrenamiento' | 'parte_medico' | 'promesas';
+export type PlantelSubtab =
+  | 'equipo'
+  | 'tactica'
+  | 'entrenamiento'
+  | 'parte_medico'
+  | 'altas_cesiones'
+  | 'promesas';
+export type GrupoPlantel = 'TITULAR' | 'CONVOCADO' | 'RESERVA';
+export type PlantelFiltroGrupo = 'TODOS' | GrupoPlantel;
+export const CUPO_TITULARES_MAX = 11;
+export const CUPO_CONVOCADOS_BANCO = 9;
 export type PlantelListaFiltroPos = 'TODOS' | 'POR' | 'DEF' | 'MED' | 'DEL';
 export type PlantelListaFiltroEdad = 'TODAS' | 'SUB20' | 'PRIME' | 'VET';
 export type PlantelListaOrden =
@@ -314,6 +324,210 @@ export type PlantelListaOrden =
   | 'salario_asc'
   | 'valor_desc'
   | 'valor_asc';
+
+export interface CopropiedadJugadorInfo {
+  club_federativo_id?: string | null;
+  club_federativo_nombre?: string | null;
+  socio_id?: string | null;
+  socio_nombre?: string | null;
+  pct_federativo?: number | null;
+  pct_socio?: number | null;
+  club_a?: string | null;
+  club_b?: string | null;
+  pct_club_a?: number | null;
+  pct_club_b?: number | null;
+}
+
+export interface TraspasoPendienteResumen {
+  id?: string;
+  jugador_id?: string;
+  jugador_nombre: string;
+  club_origen_nombre: string;
+  fecha_llegada: string;
+  monto_total: number;
+  porcentaje_adquirido: number;
+}
+
+export interface PrestamoSalienteResumen {
+  id: string;
+  jugador_id: string;
+  jugador_nombre: string;
+  club_receptor_nombre: string;
+  retorno_fecha: string;
+  clausula_repesca?: boolean;
+  opcion_compra_monto?: number;
+  obligacion_compra_tipo?: string;
+  resumen_cesion?: ResumenCesionJugador | null;
+  xp_prestamo_acumulada?: number;
+  dias_residencia_extranjera?: number;
+}
+
+export interface JugadorPlantelResumen {
+  id: string;
+  nombre: string;
+  posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
+  edad: number;
+  media: number;
+  salario?: number;
+  valor?: number;
+  titular?: boolean;
+  grupo_plantel?: GrupoPlantel | null;
+  club_id?: string | null;
+  club_nombre?: string | null;
+  club_origen?: string | null;
+  club_dueno_id?: string | null;
+  cedido_desde?: string | null;
+  porcentaje_pase?: number | null;
+  copropiedad?: CopropiedadJugadorInfo | null;
+  condiciones_publicacion?: Partial<CondicionesPublicacion> | null;
+  resumen_cesion?: ResumenCesionJugador | null;
+  xp_prestamo_acumulada?: number | null;
+  dias_residencia_extranjera?: number | null;
+  atributos?: Record<string, unknown> | null;
+  _permitirLimpiarCesionCoprop?: boolean;
+}
+
+const CLAVES_JSON_BLINDADAS = [
+  'atributos',
+  'resumen_cesion',
+  'copropiedad',
+  'condiciones_publicacion',
+] as const;
+
+const CLAVES_CESION_COPROP_BLINDADAS = [
+  'club_origen',
+  'club_dueno_id',
+  'cedido_desde',
+  'porcentaje_pase',
+  'copropiedad',
+  'condiciones_publicacion',
+  'resumen_cesion',
+  'xp_prestamo_acumulada',
+  'grupo_plantel',
+] as const;
+
+/** Normaliza campos de cesión/copropiedad/grupo sin eliminar claves previas. */
+export function normalizarJugadorBlindado<T extends Record<string, unknown>>(raw: T): T & JugadorPlantelResumen {
+  const attrs = raw?.atributos && typeof raw.atributos === 'object' ? (raw.atributos as Record<string, unknown>) : {};
+  const copRaw = (raw.copropiedad ?? attrs.copropiedad ?? null) as CopropiedadJugadorInfo | null;
+  const pctRaw = raw.porcentaje_pase ?? attrs.porcentaje_pase ?? copRaw?.pct_federativo ?? copRaw?.pct_club_a ?? null;
+  const pctNum = pctRaw !== null && pctRaw !== undefined && Number.isFinite(Number(pctRaw))
+    ? Math.max(0, Math.min(100, Math.round(Number(pctRaw))))
+    : null;
+  const gRaw = String(raw.grupo_plantel ?? attrs.grupo_plantel ?? '').toUpperCase();
+  const grupoPlantel: GrupoPlantel | null =
+    gRaw === 'TITULAR' || gRaw === 'CONVOCADO' || gRaw === 'RESERVA'
+      ? (gRaw as GrupoPlantel)
+      : raw.titular
+      ? 'TITULAR'
+      : null;
+  return {
+    ...raw,
+    club_origen: (raw.club_origen ?? attrs.club_origen ?? raw.cedido_desde ?? null) as string | null,
+    club_dueno_id: (raw.club_dueno_id ?? attrs.club_dueno_id ?? raw.club_origen ?? null) as string | null,
+    cedido_desde: (raw.cedido_desde ?? attrs.cedido_desde ?? null) as string | null,
+    porcentaje_pase: pctNum,
+    copropiedad: copRaw && typeof copRaw === 'object' ? { ...copRaw } : null,
+    condiciones_publicacion:
+      raw.condiciones_publicacion && typeof raw.condiciones_publicacion === 'object'
+        ? { ...(raw.condiciones_publicacion as Record<string, unknown>) }
+        : attrs.condiciones_publicacion && typeof attrs.condiciones_publicacion === 'object'
+        ? { ...(attrs.condiciones_publicacion as Record<string, unknown>) }
+        : null,
+    resumen_cesion:
+      raw.resumen_cesion && typeof raw.resumen_cesion === 'object'
+        ? { ...(raw.resumen_cesion as Record<string, unknown>) }
+        : attrs.resumen_cesion && typeof attrs.resumen_cesion === 'object'
+        ? { ...(attrs.resumen_cesion as Record<string, unknown>) }
+        : null,
+    xp_prestamo_acumulada: Math.max(0, Number(raw.xp_prestamo_acumulada ?? attrs.xp_prestamo_acumulada ?? 0)),
+    grupo_plantel: grupoPlantel,
+  } as T & JugadorPlantelResumen;
+}
+
+/** Fusiona actualizaciones de jugadores preservando objetos JSON y campos de cesión/copropiedad. */
+export function fusionarUpdateJugadorSeguro<T extends Record<string, unknown>>(
+  actual: T | null | undefined,
+  cambiosRaw: Partial<T> & { _permitirLimpiarCesionCoprop?: boolean }
+): Partial<T> {
+  const permitirLimpiar = Boolean(cambiosRaw._permitirLimpiarCesionCoprop);
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cambiosRaw)) {
+    if (k === '_permitirLimpiarCesionCoprop') continue;
+    out[k] = v;
+  }
+  if (!actual) return out as Partial<T>;
+
+  for (const kJson of CLAVES_JSON_BLINDADAS) {
+    const prevVal = actual[kJson];
+    if (prevVal && typeof prevVal === 'object' && !Array.isArray(prevVal) && Object.keys(prevVal as object).length > 0) {
+      if (!Object.prototype.hasOwnProperty.call(out, kJson)) continue;
+      const nextVal = out[kJson];
+      if (nextVal && typeof nextVal === 'object' && !Array.isArray(nextVal)) {
+        out[kJson] =
+          Object.keys(nextVal as object).length === 0 && !permitirLimpiar
+            ? { ...(prevVal as Record<string, unknown>) }
+            : { ...(prevVal as Record<string, unknown>), ...(nextVal as Record<string, unknown>) };
+      } else if ((nextVal === null || nextVal === undefined) && !permitirLimpiar) {
+        out[kJson] = { ...(prevVal as Record<string, unknown>) };
+      }
+    }
+  }
+
+  if (!permitirLimpiar) {
+    for (const kProt of CLAVES_CESION_COPROP_BLINDADAS) {
+      const prevVal = actual[kProt];
+      if (prevVal === null || prevVal === undefined || prevVal === '') continue;
+      if (!Object.prototype.hasOwnProperty.call(out, kProt)) continue;
+      const nextVal = out[kProt];
+      const vacio =
+        nextVal === null ||
+        nextVal === undefined ||
+        nextVal === '' ||
+        (typeof nextVal === 'object' && !Array.isArray(nextVal) && Object.keys(nextVal as object).length === 0);
+      if (vacio) {
+        out[kProt] = typeof prevVal === 'object' ? { ...(prevVal as Record<string, unknown>) } : prevVal;
+      }
+    }
+  }
+  return out as Partial<T>;
+}
+
+/** Obtiene las insignias visibles de cesión y copropiedad para cualquier jugador. */
+export function obtenerInsigniasCesionCoprop(j: {
+  cedido_desde?: string | null;
+  club_origen?: string | null;
+  club_id?: string | null;
+  club_nombre?: string | null;
+  porcentaje_pase?: number | null;
+  copropiedad?: CopropiedadJugadorInfo | null;
+}): { cesionTexto: string | null; copropiedadTexto: string | null } {
+  const origen =
+    j.cedido_desde ||
+    (j.club_origen && j.club_origen !== j.club_id ? j.club_origen : null);
+  const cesionTexto = origen ? `Cedido desde ${origen}` : null;
+
+  const cop = j.copropiedad;
+  let pctA: number | null = null;
+  let pctB: number | null = null;
+  let clubA = j.club_nombre || 'Club A';
+  let clubB = j.club_origen || 'Socio';
+  if (cop && typeof cop === 'object') {
+    pctA = Number(cop.pct_federativo ?? cop.pct_club_a ?? j.porcentaje_pase ?? 0);
+    pctB = Number(cop.pct_socio ?? cop.pct_club_b ?? (pctA > 0 && pctA < 100 ? 100 - pctA : 0));
+    clubA = cop.club_federativo_nombre || cop.club_a || cop.club_federativo_id || clubA;
+    clubB = cop.socio_nombre || cop.club_b || cop.socio_id || clubB;
+  } else if (j.porcentaje_pase !== null && j.porcentaje_pase !== undefined && Number.isFinite(Number(j.porcentaje_pase))) {
+    pctA = Number(j.porcentaje_pase);
+    pctB = 100 - pctA;
+  }
+  const copropiedadTexto =
+    pctA !== null && Number.isFinite(pctA) && pctA >= 1 && pctA <= 99
+      ? `Copropiedad: ${Math.round(pctA)}% ${clubA} / ${Math.max(1, 100 - Math.round(pctA))}% ${clubB}`
+      : null;
+
+  return { cesionTexto, copropiedadTexto };
+}
 
 export type BloqueSemanalDTClave =
   | 'EQUILIBRADO'
@@ -677,16 +891,9 @@ export interface ResumenInicioDatos {
   doble_nacionalidad?: boolean | null;
   promedios_tabla?: PromedioClubRegistro[] | null;
   estadisticas_torneo?: EstadisticaTorneoJugador[] | null;
-  plantel_lista?: Array<{
-    id: string;
-    nombre: string;
-    posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
-    edad: number;
-    media: number;
-    salario?: number;
-    valor?: number;
-    titular?: boolean;
-  }> | null;
+  plantel_lista?: JugadorPlantelResumen[] | null;
+  traspasos_pendientes?: TraspasoPendienteResumen[] | null;
+  prestamos_salientes?: PrestamoSalienteResumen[] | null;
   mercado_lista?: Array<{
     id: string;
     nombre: string;
@@ -696,6 +903,11 @@ export interface ResumenInicioDatos {
     edad: number;
     media: number;
     valor?: number;
+    club_id?: string | null;
+    club_origen?: string | null;
+    cedido_desde?: string | null;
+    porcentaje_pase?: number | null;
+    copropiedad?: CopropiedadJugadorInfo | null;
   }> | null;
   noticias?: ResumenInicioEvento[] | null;
   eventos?: ResumenInicioEvento[] | null;
@@ -1417,6 +1629,15 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   const [correosLocal, setCorreosLocal] = useState<CorreoVestuarioDT[]>(
     Array.isArray(inicioDatos?.correos_vestuario) ? inicioDatos.correos_vestuario : []
   );
+  const [plantelSubtab, setPlantelSubtab] = useState<PlantelSubtab>('equipo');
+  const [plantelFiltroGrupo, setPlantelFiltroGrupo] = useState<PlantelFiltroGrupo>('TODOS');
+  const [gruposPlantelLocal, setGruposPlantelLocal] = useState<Record<string, GrupoPlantel>>({});
+  const [gruposPlantelAbiertos, setGruposPlantelAbiertos] = useState<Record<GrupoPlantel, boolean>>({
+    TITULAR: true,
+    CONVOCADO: true,
+    RESERVA: true,
+  });
+  const [plantelAvisoCupo, setPlantelAvisoCupo] = useState<string | null>(null);
   const [plantelFiltroPos, setPlantelFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
   const [plantelFiltroEdad, setPlantelFiltroEdad] = useState<PlantelListaFiltroEdad>('TODAS');
   const [plantelOrden, setPlantelOrden] = useState<PlantelListaOrden>('default');
@@ -1457,9 +1678,43 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     return rows.slice().sort((a, b) => Number(b?.goles || 0) - Number(a?.goles || 0) || Number(b?.asistencias || 0) - Number(a?.asistencias || 0));
   }, [inicioDatos?.estadisticas_torneo]);
 
-  const plantelListaMemo = useMemo(() => {
+  const plantelConGrupoMemo = useMemo(() => {
     const base = Array.isArray(inicioDatos?.plantel_lista) ? inicioDatos.plantel_lista : [];
-    const filtrados = base.filter((j) => {
+    const norm = base.map((raw) => normalizarJugadorBlindado(raw as unknown as Record<string, unknown>));
+    const noTitOrd = norm
+      .filter((j) => !j.titular && !gruposPlantelLocal[j.id])
+      .slice()
+      .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
+    const convDef = new Set(noTitOrd.slice(0, CUPO_CONVOCADOS_BANCO).map((x) => x.id));
+    return norm.map((j) => {
+      const g: GrupoPlantel =
+        gruposPlantelLocal[j.id] ||
+        j.grupo_plantel ||
+        (j.titular ? 'TITULAR' : convDef.has(j.id) ? 'CONVOCADO' : 'RESERVA');
+      return { ...j, grupo_plantel: g };
+    });
+  }, [inicioDatos?.plantel_lista, gruposPlantelLocal]);
+
+  const moverJugadorDeGrupo = (jugadorId: string, destino: GrupoPlantel) => {
+    const titCount = plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'TITULAR').length;
+    const convCount = plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO').length;
+    const actual = plantelConGrupoMemo.find((j) => j.id === jugadorId)?.grupo_plantel;
+    if (actual === destino) return;
+    if (destino === 'TITULAR' && titCount >= CUPO_TITULARES_MAX) {
+      setPlantelAvisoCupo(`Límite de ${CUPO_TITULARES_MAX} Titulares alcanzado.`);
+      return;
+    }
+    if (destino === 'CONVOCADO' && convCount >= CUPO_CONVOCADOS_BANCO) {
+      setPlantelAvisoCupo(`Cupo completo (${CUPO_CONVOCADOS_BANCO} Convocados).`);
+      return;
+    }
+    setPlantelAvisoCupo(null);
+    setGruposPlantelLocal((prev) => ({ ...prev, [jugadorId]: destino }));
+  };
+
+  const plantelListaMemo = useMemo(() => {
+    const filtrados = plantelConGrupoMemo.filter((j) => {
+      if (plantelFiltroGrupo !== 'TODOS' && j.grupo_plantel !== plantelFiltroGrupo) return false;
       if (plantelFiltroPos !== 'TODOS' && j.posicion !== plantelFiltroPos) return false;
       const ed = Number(j.edad || 0);
       if (plantelFiltroEdad === 'SUB20' && ed > 20) return false;
@@ -1480,7 +1735,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
         default: return Number(Boolean(b.titular)) - Number(Boolean(a.titular)) || b.media - a.media;
       }
     });
-  }, [inicioDatos?.plantel_lista, plantelFiltroPos, plantelFiltroEdad, plantelOrden]);
+  }, [plantelConGrupoMemo, plantelFiltroGrupo, plantelFiltroPos, plantelFiltroEdad, plantelOrden]);
 
   const mercadoFiltradoMemo = useMemo(() => {
     const base = Array.isArray(inicioDatos?.mercado_lista) ? inicioDatos.mercado_lista : [];
@@ -1768,26 +2023,204 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
               usuarioEsAdminAprobado={usuarioEsAdminAprobado}
             />
           ) : tab === 'plantilla' ? (
-            <div className="p-4 space-y-2">
-              <div className="flex flex-wrap gap-1.5">
-                {(['TODOS', 'POR', 'DEF', 'MED', 'DEL'] as const).map((pos) => (
+            <div className="p-4 space-y-3">
+              <div className="flex gap-1 overflow-x-auto rounded-xl border border-white/10 bg-[#141d2b] p-1">
+                {([
+                  { id: 'equipo', label: 'Lista' },
+                  { id: 'tactica', label: 'Táctica y Roles' },
+                  { id: 'entrenamiento', label: 'Entrenamiento' },
+                  { id: 'parte_medico', label: 'Parte Médico' },
+                  { id: 'altas_cesiones', label: 'Altas y Cesiones' },
+                  { id: 'promesas', label: 'Promesas' },
+                ] as Array<{ id: PlantelSubtab; label: string }>).map((st) => (
                   <button
-                    key={pos}
+                    key={st.id}
                     type="button"
-                    onClick={() => setPlantelFiltroPos(pos)}
-                    className={`px-2.5 py-1 rounded-lg text-xs ${plantelFiltroPos === pos ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                    onClick={() => setPlantelSubtab(st.id)}
+                    className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold ${
+                      plantelSubtab === st.id
+                        ? st.id === 'altas_cesiones'
+                          ? 'bg-sky-600 text-white'
+                          : st.id === 'promesas'
+                          ? 'bg-amber-500 text-slate-950'
+                          : 'bg-emerald-600 text-white'
+                        : 'text-slate-300 hover:text-white'
+                    }`}
                   >
-                    {pos}
+                    {st.label}
                   </button>
                 ))}
-                <button type="button" onClick={() => setPlantelFiltroEdad(plantelFiltroEdad === 'TODAS' ? 'SUB20' : 'TODAS')}>
-                  {plantelFiltroEdad}
-                </button>
-                <button type="button" onClick={() => setPlantelOrden(plantelOrden === 'media_desc' ? 'default' : 'media_desc')}>
-                  {plantelOrden}
-                </button>
               </div>
-              <p className="text-xs text-slate-400">Plantel filtrado: {plantelListaMemo.length}</p>
+
+              {plantelSubtab === 'altas_cesiones' ? (
+                <div className="space-y-3">
+                  <div className="rounded-xl border border-emerald-500/25 bg-[#141d2b] p-3 space-y-2">
+                    <h3 className="text-sm font-bold text-white">Próximas contrataciones</h3>
+                    {(inicioDatos?.traspasos_pendientes || []).length === 0 ? (
+                      <p className="text-xs text-slate-400">Sin contrataciones pendientes de arribo.</p>
+                    ) : (
+                      (inicioDatos?.traspasos_pendientes || []).map((t, idx) => (
+                        <div key={t.id || idx} className="flex items-center justify-between gap-2 rounded-lg bg-black/25 px-3 py-2 text-xs">
+                          <div>
+                            <p className="font-semibold text-white">{t.jugador_nombre}</p>
+                            <p className="text-[11px] text-slate-400">Origen: {t.club_origen_nombre} · Llegada: {t.fecha_llegada}</p>
+                          </div>
+                          <span className="font-mono text-emerald-300">${Number(t.monto_total || 0).toLocaleString('es-AR')} · {t.porcentaje_adquirido}%</span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-sky-500/25 bg-[#141d2b] p-3 space-y-2">
+                    <h3 className="text-sm font-bold text-white">Vuelven de préstamo</h3>
+                    {(inicioDatos?.prestamos_salientes || []).length === 0 ? (
+                      <p className="text-xs text-slate-400">Sin futbolistas propios cedidos actualmente.</p>
+                    ) : (
+                      (inicioDatos?.prestamos_salientes || []).map((pr) => (
+                        <div key={pr.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/25 px-3 py-2 text-xs">
+                          <div>
+                            <p className="font-semibold text-white">{pr.jugador_nombre}</p>
+                            <p className="text-[11px] text-slate-400">En: {pr.club_receptor_nombre} · Retorno: {pr.retorno_fecha}</p>
+                            <p className="text-[10px] text-amber-300">
+                              {pr.opcion_compra_monto && pr.opcion_compra_monto > 0
+                                ? `Opción: $${pr.opcion_compra_monto.toLocaleString('es-AR')}`
+                                : 'Sin opción'}
+                              {pr.clausula_repesca ? ' · Cláusula de repesca' : ''}
+                            </p>
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+
+                  <div className="rounded-xl border border-amber-500/25 bg-[#141d2b] p-3 space-y-2">
+                    <h3 className="text-sm font-bold text-white">Progreso de cedidos</h3>
+                    {(inicioDatos?.prestamos_salientes || []).length === 0 ? (
+                      <p className="text-xs text-slate-400">Sin reportes de progreso de cedidos todavía.</p>
+                    ) : (
+                      (inicioDatos?.prestamos_salientes || []).map((pr) => {
+                        const rc = pr.resumen_cesion;
+                        return (
+                          <div key={`prog-${pr.id}`} className="rounded-lg bg-black/25 px-3 py-2 text-xs space-y-1">
+                            <p className="font-semibold text-white">{pr.jugador_nombre} · <span className="text-sky-300">{pr.club_receptor_nombre}</span></p>
+                            <p className="font-mono text-[11px] text-slate-300">
+                              {rc?.pj || 0} PJ · {rc?.minutos || 0}&apos; · {rc?.goles || 0}G/{rc?.asistencias || 0}A · Nota {Number(rc?.nota_media || 6.5).toFixed(1)} · XP +{Number(pr.xp_prestamo_acumulada || 0).toFixed(2)}
+                            </p>
+                            {rc?.liga_chica ? (
+                              <p className="text-[10px] font-semibold text-amber-300">⚠️ Categoría chica: crecimiento técnico reducido.</p>
+                            ) : null}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                    {([
+                      { k: 'TODOS', l: `Todos (${plantelConGrupoMemo.length})` },
+                      { k: 'TITULAR', l: `Titulares (11)` },
+                      { k: 'CONVOCADO', l: 'Convocados' },
+                      { k: 'RESERVA', l: 'No convocados / Reserva' },
+                    ] as Array<{ k: PlantelFiltroGrupo; l: string }>).map((fg) => (
+                      <button
+                        key={fg.k}
+                        type="button"
+                        onClick={() => setPlantelFiltroGrupo(fg.k)}
+                        className={`shrink-0 whitespace-nowrap rounded-lg px-2.5 py-1 text-xs font-semibold ${plantelFiltroGrupo === fg.k ? 'bg-sky-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                      >
+                        {fg.l}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {(['TODOS', 'POR', 'DEF', 'MED', 'DEL'] as const).map((pos) => (
+                      <button
+                        key={pos}
+                        type="button"
+                        onClick={() => setPlantelFiltroPos(pos)}
+                        className={`px-2.5 py-1 rounded-lg text-xs ${plantelFiltroPos === pos ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                      >
+                        {pos}
+                      </button>
+                    ))}
+                    <button type="button" onClick={() => setPlantelFiltroEdad(plantelFiltroEdad === 'TODAS' ? 'SUB20' : 'TODAS')}>
+                      {plantelFiltroEdad}
+                    </button>
+                    <button type="button" onClick={() => setPlantelOrden(plantelOrden === 'media_desc' ? 'default' : 'media_desc')}>
+                      {plantelOrden}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPlantelFiltroGrupo('TODOS');
+                        setPlantelFiltroPos('TODOS');
+                        setPlantelFiltroEdad('TODAS');
+                        setPlantelOrden('default');
+                      }}
+                    >
+                      Limpiar
+                    </button>
+                  </div>
+                  {plantelAvisoCupo ? <p className="text-xs text-rose-300">{plantelAvisoCupo}</p> : null}
+                  <p className="text-xs text-slate-400">Plantel filtrado: {plantelListaMemo.length}</p>
+                  <div className="space-y-2.5">
+                    {([
+                      { key: 'TITULAR' as GrupoPlantel, titulo: 'Titulares (11)' },
+                      { key: 'CONVOCADO' as GrupoPlantel, titulo: 'Convocados (Banco)' },
+                      { key: 'RESERVA' as GrupoPlantel, titulo: 'No convocados / Reserva' },
+                    ])
+                      .filter((b) => plantelFiltroGrupo === 'TODOS' || plantelFiltroGrupo === b.key)
+                      .map((b) => {
+                        const items = plantelListaMemo.filter((j) => j.grupo_plantel === b.key);
+                        const abierto = plantelFiltroGrupo !== 'TODOS' ? true : gruposPlantelAbiertos[b.key];
+                        return (
+                          <details
+                            key={b.key}
+                            open={abierto}
+                            onToggle={(e) => {
+                              const open = (e.currentTarget as HTMLDetailsElement).open;
+                              setGruposPlantelAbiertos((prev) => ({ ...prev, [b.key]: open }));
+                            }}
+                            className="rounded-xl border border-white/10 bg-[#141d2b] overflow-hidden"
+                          >
+                            <summary className="cursor-pointer px-3 py-2 text-xs font-bold text-slate-200 flex items-center justify-between">
+                              <span>{b.titulo}</span>
+                              <span className="font-mono text-[11px] text-slate-400">{items.length}</span>
+                            </summary>
+                            <div className="divide-y divide-white/5">
+                              {items.map((j) => {
+                                const ins = obtenerInsigniasCesionCoprop(j);
+                                return (
+                                  <div key={j.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                    <div className="min-w-0">
+                                      <p className="font-semibold text-white truncate">{j.nombre} · {j.posicion} · {j.media}</p>
+                                      {ins.cesionTexto ? <span className="mr-1.5 inline-block text-[10px] text-sky-300">{ins.cesionTexto}</span> : null}
+                                      {ins.copropiedadTexto ? <span className="inline-block text-[10px] text-amber-300">{ins.copropiedadTexto}</span> : null}
+                                    </div>
+                                    <div className="flex gap-1">
+                                      {(['TITULAR', 'CONVOCADO', 'RESERVA'] as GrupoPlantel[]).map((g) => (
+                                        <button
+                                          key={g}
+                                          type="button"
+                                          onClick={() => moverJugadorDeGrupo(j.id, g)}
+                                          className={`px-2 py-0.5 rounded text-[10px] font-semibold ${j.grupo_plantel === g ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                                        >
+                                          {g === 'TITULAR' ? 'Tit' : g === 'CONVOCADO' ? 'Conv' : 'Res'}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </details>
+                        );
+                      })}
+                  </div>
+                </>
+              )}
             </div>
           ) : tab === 'mercado' ? (
             <div className="p-4 space-y-2">
@@ -1819,6 +2252,18 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
               <p className="text-xs text-slate-400">
                 Mostrando {mercadoPaginaSlice.length} de {mercadoFiltradoMemo.length} (Pág. {paginaMercadoActual}/{totalPaginasMercado})
               </p>
+              <div className="space-y-1.5">
+                {mercadoPaginaSlice.map((mj) => {
+                  const ins = obtenerInsigniasCesionCoprop(mj);
+                  return (
+                    <div key={mj.id} className="rounded-lg bg-black/20 px-3 py-2 text-xs">
+                      <p className="font-semibold text-white">{mj.nombre} · {mj.posicion} · {mj.media}</p>
+                      {ins.cesionTexto ? <span className="mr-1.5 inline-block text-[10px] text-sky-300">{ins.cesionTexto}</span> : null}
+                      {ins.copropiedadTexto ? <span className="inline-block text-[10px] text-amber-300">{ins.copropiedadTexto}</span> : null}
+                    </div>
+                  );
+                })}
+              </div>
               <div className="flex items-center justify-between gap-2">
                 <button
                   type="button"
