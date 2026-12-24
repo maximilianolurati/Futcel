@@ -614,6 +614,9 @@ export interface JugadorPlantelResumen {
   vinculos_jugadores?: Record<string, number> | null;
   retiro_pospuesto_hasta?: string | null;
   riesgo_recaida_fechas?: number | null;
+  rol_prometido?: RolPrometidoContrato | null;
+  incentivos_contrato?: IncentivosContrato | null;
+  incumplimientos_rol_seguidos?: number | null;
   atributos?: Record<string, unknown> | null;
   _permitirLimpiarCesionCoprop?: boolean;
 }
@@ -1123,6 +1126,245 @@ export function calcularCostoAcelerarRecuperacion(
   const costoBase = Math.max(35_000, Math.round((Math.max(15_000, Number(salarioJugador || 30_000)) * 0.8 + diasReducidos * 9_500) / 5_000) * 5_000);
   const descuentoSeguro = seguroMedicoActivo ? Math.round(costoBase * 0.5) : 0;
   return { costoBase, costoFinal: costoBase - descuentoSeguro, descuentoSeguro, diasReducidos, diasRestantes };
+}
+
+export type RolPrometidoContrato = 'TITULAR_INDISCUTIBLE' | 'ROTACION' | 'RECAMBIO' | 'RESERVA';
+export type ClausulaDescensoTipo = 'NINGUNA' | 'REBAJA_SALARIAL' | 'SALIDA_LIBRE';
+
+export interface IncentivosContrato {
+  bono_gol_valla?: number;
+  bono_gol_etiqueta?: string;
+  premio_titulo_ascenso?: number;
+  premio_titulo_etiqueta?: string;
+  premio_internacional?: number;
+  clausula_descenso?: ClausulaDescensoTipo;
+}
+
+export interface ProyectoDeportivoClub {
+  enPrimera: boolean;
+  posicion: number;
+  totalEquipos: number;
+  pj: number;
+  pts: number;
+  distLider: number;
+  distAscenso: number;
+  distDescenso: number;
+  rachaPuntos: number;
+  peleandoArriba: boolean;
+  peleandoAscenso: boolean;
+  peleandoTitulo: boolean;
+  peleandoDescenso: boolean;
+  disputaCopaInternacional: boolean;
+  mediaCategoria: number;
+  puntajeProyecto: number;
+  detalleProyecto: string;
+}
+
+export const ROLES_PROMETIDOS_CONTRATO: Array<{ clave: RolPrometidoContrato; label: string; orden: number }> = [
+  { clave: 'TITULAR_INDISCUTIBLE', label: 'Titular indiscutible', orden: 4 },
+  { clave: 'ROTACION', label: 'Rotación', orden: 3 },
+  { clave: 'RECAMBIO', label: 'Recambio', orden: 2 },
+  { clave: 'RESERVA', label: 'Reserva', orden: 1 },
+];
+
+export const RESPUESTAS_NEGOCIACION_CHAT: Record<string, readonly string[]> = {
+  ROL_RECHAZA: [
+    '«Con mi nivel actual no puedo aceptar un lugar en {rol_ofrecido}; en mi puesto estoy para {rol_ideal}».',
+    '«Mi representante fue claro: vengo a competir por {rol_ideal}, no a quedar relegado a {rol_ofrecido}».',
+    '«Agradezco el interés de {club}, pero aceptar {rol_ofrecido} sería un retroceso para mi carrera».',
+    '«Mirando el plantel en mi posición ({media_tit} el titular), {rol_ofrecido} me queda demasiado chico».',
+  ],
+  ROL_CONTRAOFERTA: [
+    '«Puedo sentarme a negociar, aunque preferiría un compromiso de {rol_ideal} en lugar de {rol_ofrecido}».',
+    '«No me cierro a firmar con {club}, pero necesito que suban el rol prometido al menos a {rol_ideal}».',
+    '«Si ajustan el rol a {rol_ideal} para pelear el puesto de verdad, cerramos los números rápido».',
+    '«El proyecto me interesa; solo pido no arrancar tan atrás: {rol_ideal} me deja más tranquilo».',
+  ],
+  ROL_ACEPTA: [
+    '«El rol de {rol_ofrecido} se ajusta perfecto a lo que busco hoy en {club}».',
+    '«Me gusta cómo me piensan usar: {rol_ofrecido} es un lugar justo para mi momento».',
+    '«Con la competencia interna del puesto, ser {rol_ofrecido} me motiva mucho para sumar».',
+    '«Estamos totalmente de acuerdo con el rol de {rol_ofrecido}; es un plan lógico».',
+  ],
+  INCENTIVO_FALTANTE: [
+    '«Falta incluir {faltante}: por mi perfil y objetivos, ese punto es condición indispensable para firmar».',
+    '«No podemos avanzar sin {faltante}. Mi agente lo marcó como requisito excluyente».',
+    '«Todo muy bien con la charla, pero si no agregan {faltante} nos vemos obligados a frenar el acuerdo».',
+    '«Para asumir este desafío exijo sí o sí {faltante} dentro del contrato privado».',
+  ],
+  INCENTIVO_OK: [
+    '«Los incentivos privados que sumaron cubren exactamente lo que pretendía mi entorno».',
+    '«Valoro que {club} haya incluido las cláusulas por objetivos; así da gusto negociar».',
+    '«Con esos premios pactados me siento respaldado para rendir al máximo».',
+    '«La estructura de bonos y cláusulas cumple con lo que necesitaba firmar».',
+  ],
+  PROYECTO_ASCENSO_SEDUCE: [
+    '«Aunque {club} juegue en el ascenso, ver que pelean arriba ({detalle_proyecto}) me convence muchísimo más que pelear abajo».',
+    '«Me entusiasma el momento de {club}: {detalle_proyecto}. Quiero ser parte de ese salto de categoría».',
+    '«Hoy prefiero un vestuario con hambre de subir ({detalle_proyecto}) antes que sufrir toda la campaña por no bajar».',
+    '«La tabla y la racha hablan solas: {detalle_proyecto}. Compro el proyecto de ascenso».',
+  ],
+  PROYECTO_TITULO_SEDUCE: [
+    '«Pelear arriba en {club} ({detalle_proyecto}) pesa muchísimo en mi decisión final».',
+    '«Vengo siguiendo la campaña y {detalle_proyecto}; quiero disputar cosas importantes acá».',
+    '«El presente deportivo seduce: {detalle_proyecto}. Es la vidriera que estoy buscando».',
+    '«Saber que el club compite en la zona alta ({detalle_proyecto}) inclina la balanza a favor».',
+  ],
+  PROYECTO_BAJO_RECHAZA: [
+    '«La verdad, ver a {club} comprometido abajo ({detalle_proyecto}) me frena bastante para dar el paso».',
+    '«Mi prioridad deportiva es no quedar atrapado peleando la permanencia ({detalle_proyecto})».',
+    '«Respeto a la institución, pero hoy necesito un proyecto más firme que {detalle_proyecto}».',
+    '«La racha y la tabla no ayudan ({detalle_proyecto}); salvo un esfuerzo enorme, prefiero esperar otra propuesta».',
+  ],
+  AFECTO_CLUB_POSITIVO: [
+    '«Con {club} tengo un cariño especial ({afecto}) y eso siempre juega a favor a la hora de poner la firma».',
+    '«Me tira el sentimiento por esta camiseta ({afecto}); estoy más que predispuesto a llegar a un acuerdo».',
+    '«No todo es plata: mi vínculo con {club} ({afecto}) hace que escuche esta oferta con otros ojos».',
+    '«La historia que tengo acá ({afecto}) pesa mucho; quiero seguir sumando capítulos juntos».',
+  ],
+  AFECTO_CLUB_NEGATIVO: [
+    '«Todavía pesan cosas del pasado con {club} ({afecto}), así que voy a ser mucho más exigente».',
+    '«Mi relación con el club viene fría ({afecto}) y eso complica bastante mi predisposición».',
+    '«Con los antecedentes que hubo ({afecto}), cuesta dar el sí sin garantías muy claras».',
+    '«No guardo el mejor recuerdo ({afecto}), por eso necesito señales deportivas y contractuales concretas».',
+  ],
+  AVAL_EX_COMPANERO: [
+    '«Hablé con {companero} y me dio las mejores referencias del grupo; eso suma un montón».',
+    '«Saber que está {companero} en el plantel me facilita muchísimo la adaptación y me acerca a firmar».',
+    '«El aval de {companero} fue clave en la charla con mi representante: quiero volver a compartir cancha».',
+    '«Que {companero} me recomiende el vestuario de {club} me genera mucha confianza para aceptar».',
+  ],
+};
+
+export function elegirRespuestaNegociacionVariada(
+  categoria: string,
+  seedTexto = '',
+  vars: Record<string, string | number> = {}
+): string {
+  const lista = RESPUESTAS_NEGOCIACION_CHAT[categoria];
+  if (!lista || lista.length === 0) return '';
+  let h = 0;
+  const s = String(seedTexto || categoria);
+  for (let i = 0; i < s.length; i += 1) {
+    h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  }
+  const tpl = lista[Math.abs(h) % lista.length];
+  return tpl.replace(/\{([a-z0-9_]+)\}/gi, (_, k: string) => (vars[k] !== undefined ? String(vars[k]) : ''));
+}
+
+export function evaluarProyectoDeportivoClub(params: {
+  enPrimera: boolean;
+  posicion: number;
+  totalEquipos: number;
+  pj: number;
+  pts: number;
+  ptsLider: number;
+  ptsCorteAscenso?: number;
+  ptsCorteDescenso?: number;
+  rachaUltimos5?: Array<'G' | 'E' | 'P'>;
+  disputaCopaInternacional?: boolean;
+  mediaCategoria?: number;
+}): ProyectoDeportivoClub {
+  const totalEquipos = Math.max(2, params.totalEquipos);
+  const distLider = Math.max(0, params.ptsLider - params.pts);
+  const distAscenso = params.enPrimera ? 0 : Math.max(0, (params.ptsCorteAscenso ?? params.pts) - params.pts);
+  const distDescenso = params.pts - (params.ptsCorteDescenso ?? 0);
+  const rachaArr = params.rachaUltimos5 || [];
+  const rachaPuntos = rachaArr.reduce((s, r) => s + (r === 'G' ? 3 : r === 'E' ? 1 : 0), 0);
+  const peleaTitulo = params.pj >= 3 && params.posicion <= 4 && distLider <= 6;
+  const peleaAscenso = !params.enPrimera && (params.pj >= 3 ? params.posicion <= 5 || distAscenso <= 5 : true);
+  const peleandoDescenso = params.pj >= 3 && (params.posicion >= totalEquipos - 3 || distDescenso <= 2);
+  let puntaje = 0;
+  if (peleaTitulo && params.enPrimera) puntaje += 18;
+  else if (peleaAscenso) puntaje += 16;
+  if (params.pj >= 3) {
+    if (params.posicion <= 3) puntaje += 6;
+    else if (params.posicion <= 6) puntaje += 3;
+    else if (peleandoDescenso) puntaje -= 16;
+    else if (params.posicion >= totalEquipos - 5) puntaje -= 8;
+  }
+  if (rachaArr.length >= 3) {
+    const prom = rachaPuntos / rachaArr.length;
+    if (prom >= 2.1) puntaje += 7;
+    else if (prom >= 1.5) puntaje += 3;
+    else if (prom <= 0.7) puntaje -= 7;
+  }
+  if (params.disputaCopaInternacional) puntaje += 8;
+  if (params.enPrimera && !peleandoDescenso) puntaje += 4;
+  puntaje = Math.max(-25, Math.min(30, Math.round(puntaje)));
+  const detalleProyecto = `${params.posicion}°/${totalEquipos}${!params.enPrimera ? (distAscenso === 0 ? ' · en zona de ascenso' : ` · a ${distAscenso} pts del ascenso`) : peleandoDescenso ? ` · comprometido abajo (${distDescenso} pts)` : ` · a ${distLider} pts del líder`}`;
+  return {
+    enPrimera: params.enPrimera,
+    posicion: params.posicion,
+    totalEquipos,
+    pj: params.pj,
+    pts: params.pts,
+    distLider,
+    distAscenso,
+    distDescenso,
+    rachaPuntos,
+    peleandoArriba: peleaTitulo || peleaAscenso,
+    peleandoAscenso: peleaAscenso,
+    peleandoTitulo: peleaTitulo,
+    peleandoDescenso,
+    disputaCopaInternacional: Boolean(params.disputaCopaInternacional),
+    mediaCategoria: params.mediaCategoria ?? (params.enPrimera ? 68 : 63),
+    puntajeProyecto: puntaje,
+    detalleProyecto,
+  };
+}
+
+export function evaluarRolPrometidoEnClub(
+  jugador: { id?: string; posicion: 'POR' | 'DEF' | 'MED' | 'DEL'; media: number; edad: number },
+  plantelMismoPuesto: Array<{ id?: string; media: number }>,
+  rolPrometido: RolPrometidoContrato,
+  afectoClub = 0
+): { ok: boolean; veredicto: 'ACEPTA' | 'CONTRAOFERTA' | 'RECHAZA'; rolIdeal: RolPrometidoContrato; scoreDelta: number; mediaTitularPuesto: number } {
+  const ord = plantelMismoPuesto.filter((x) => x.id !== jugador.id).sort((a, b) => b.media - a.media);
+  const mediaTit = ord[0]?.media ?? Math.max(58, jugador.media - 2);
+  const mediaSup = ord[1]?.media ?? Math.max(54, mediaTit - 4);
+  const rolIdeal: RolPrometidoContrato =
+    jugador.media >= mediaTit - 1
+      ? 'TITULAR_INDISCUTIBLE'
+      : jugador.media >= mediaTit - 5 || (jugador.media >= mediaSup && jugador.edad <= 29)
+      ? 'ROTACION'
+      : jugador.edad <= 22 || jugador.media >= mediaTit - 10
+      ? 'RECAMBIO'
+      : 'RESERVA';
+  const mapOrd: Record<RolPrometidoContrato, number> = { TITULAR_INDISCUTIBLE: 4, ROTACION: 3, RECAMBIO: 2, RESERVA: 1 };
+  const diff = mapOrd[rolPrometido] - mapOrd[rolIdeal];
+  if (rolIdeal === 'TITULAR_INDISCUTIBLE' && rolPrometido === 'RESERVA') {
+    return { ok: false, veredicto: 'RECHAZA', rolIdeal, scoreDelta: -45, mediaTitularPuesto: mediaTit };
+  }
+  if (diff <= -2) {
+    return jugador.edad >= 33 && afectoClub >= 30 && rolPrometido !== 'RESERVA'
+      ? { ok: true, veredicto: 'CONTRAOFERTA', rolIdeal, scoreDelta: -12, mediaTitularPuesto: mediaTit }
+      : { ok: false, veredicto: 'RECHAZA', rolIdeal, scoreDelta: -32, mediaTitularPuesto: mediaTit };
+  }
+  if (diff === -1) {
+    return { ok: true, veredicto: 'CONTRAOFERTA', rolIdeal, scoreDelta: -14, mediaTitularPuesto: mediaTit };
+  }
+  return { ok: true, veredicto: 'ACEPTA', rolIdeal, scoreDelta: diff === 0 ? 8 : 12, mediaTitularPuesto: mediaTit };
+}
+
+export function obtenerExigenciasIncentivosContrato(params: {
+  posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
+  personalidad: PersonalidadClave;
+  media: number;
+  mediaPromedioPlantel: number;
+  proyecto: ProyectoDeportivoClub;
+  origenEsSuperior?: boolean;
+}) {
+  const esAtacanteOArquero = params.posicion === 'DEL' || params.posicion === 'POR';
+  const esAmbOComp = params.personalidad === 'AMBICIOSO' || params.personalidad === 'COMPETITIVO';
+  const esGanador = params.personalidad === 'LIDER_NATO' || esAmbOComp || params.media >= 74;
+  return {
+    exigeBonoGolValla: esAtacanteOArquero && esAmbOComp && (params.media >= params.mediaPromedioPlantel + 2 || params.media >= 74),
+    etiquetaBonoGolValla: params.posicion === 'POR' ? 'Bono por valla invicta' : 'Bono por gol',
+    exigePremioTituloAscenso: esGanador || params.proyecto.peleandoArriba,
+    exigePremioInternacional: params.proyecto.disputaCopaInternacional,
+    exigeClausulaDescenso: params.media >= params.proyecto.mediaCategoria + 4 || Boolean(params.origenEsSuperior),
+  };
 }
 
 export interface OpinionAficionDesglose {
