@@ -2577,6 +2577,194 @@ function renderPanelResumenPrimeraBFederal(estPbf, cedidosPbf = []) {
   `;
 }
 
+function conTimeoutRed(promesa, ms = 18000) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const err = new Error('Sin respuesta de red, reintentá');
+      err.code = 'NETWORK_TIMEOUT';
+      reject(err);
+    }, Math.max(3000, Number(ms || 18000)));
+    Promise.resolve(promesa).then(
+      (res) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(res);
+      },
+      (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function obtenerClaveIdempotenciaOferta(clubOferenteId, jugadorId, tipoOperacion, jornadaActual, { formScope = '' } = {}) {
+  const cId = String(clubOferenteId || 'sin_club').trim();
+  const jId = String(jugadorId || 'sin_jug').trim();
+  const tipo = String(tipoOperacion || 'OFERTA').trim().toUpperCase();
+  const jor = Number(jornadaActual || state.sala?.jornada_actual || 1);
+  const baseKey = `${cId}_${jId}_${tipo}_${jor}`;
+  if (formScope) {
+    if (!state.clavesIdempotenciaOferta || typeof state.clavesIdempotenciaOferta !== 'object') {
+      state.clavesIdempotenciaOferta = {};
+    }
+    if (!state.clavesIdempotenciaOferta[formScope]) {
+      state.clavesIdempotenciaOferta[formScope] = baseKey;
+    }
+    return state.clavesIdempotenciaOferta[formScope];
+  }
+  return baseKey;
+}
+
+function limpiarClaveIdempotenciaForm(formScope) {
+  if (formScope && state.clavesIdempotenciaOferta && state.clavesIdempotenciaOferta[formScope]) {
+    delete state.clavesIdempotenciaOferta[formScope];
+  }
+}
+
+async function upsertOfertaIdempotente(payload, { idPreferido = null, claveIdempotencia = '' } = {}) {
+  const clave =
+    String(claveIdempotencia || payload?.clave_idempotencia || '').trim() ||
+    obtenerClaveIdempotenciaOferta(
+      payload?.club_ofertante_id,
+      payload?.jugador_id || payload?.codigo_externo_jugador,
+      payload?.tipo_objetivo || payload?.estado || 'OFERTA',
+      payload?.jornada_creada || state.sala?.jornada_actual || 1
+    );
+
+  const idMapCfg =
+    state.sala?.config_competiciones?.idempotencia_ofertas &&
+    typeof state.sala.config_competiciones.idempotencia_ofertas === 'object'
+      ? state.sala.config_competiciones.idempotencia_ofertas
+      : {};
+  const mappedId = idMapCfg[clave] || null;
+
+  const targetJugId = payload?.jugador_id || null;
+  const targetCodExt = payload?.codigo_externo_jugador || null;
+  const listaLocal = Array.isArray(state.ofertas) ? state.ofertas : [];
+  let existente =
+    (idPreferido ? listaLocal.find((o) => o && String(o.id) === String(idPreferido)) : null) ||
+    (mappedId ? listaLocal.find((o) => o && String(o.id) === String(mappedId)) : null) ||
+    listaLocal.find((o) => o && o.clave_idempotencia && String(o.clave_idempotencia) === clave) ||
+    listaLocal.find(
+      (o) =>
+        o &&
+        String(o.sala_id) === String(payload?.sala_id || state.sala?.id) &&
+        String(o.club_ofertante_id) === String(payload?.club_ofertante_id) &&
+        ((targetJugId && String(o.jugador_id) === String(targetJugId)) ||
+          (targetCodExt && String(o.codigo_externo_jugador) === String(targetCodExt))) &&
+        Number(o.jornada_creada || 0) === Number(payload?.jornada_creada || state.sala?.jornada_actual || 1) &&
+        ['PENDIENTE', 'CONTRAOFERTA'].includes(String(o.estado || ''))
+    ) ||
+    null;
+
+  if (!existente && USAR_SUPABASE && payload?.sala_id) {
+    try {
+      const tablaReal = tablaOfertasRemota || 'ofertas_mercado';
+      let q = sbClient
+        .from(tablaReal)
+        .select('*')
+        .eq('sala_id', payload.sala_id)
+        .eq('club_ofertante_id', payload.club_ofertante_id);
+      if (targetJugId) q = q.eq('jugador_id', targetJugId);
+      else if (targetCodExt) q = q.eq('codigo_externo_jugador', targetCodExt);
+      const { data } = await conTimeoutRed(q.limit(5), 10000);
+      if (Array.isArray(data) && data.length > 0) {
+        existente =
+          data.find((o) => o.clave_idempotencia === clave) ||
+          data.find(
+            (o) =>
+              Number(o.jornada_creada || 0) === Number(payload?.jornada_creada || state.sala?.jornada_actual || 1) &&
+              ['PENDIENTE', 'CONTRAOFERTA'].includes(String(o.estado || ''))
+          ) ||
+          null;
+      }
+    } catch {
+      // continuar con registro local / inserción controlada
+    }
+  }
+
+  if (existente?.id) {
+    const patch = {
+      ...payload,
+      clave_idempotencia: clave,
+    };
+    delete patch.id;
+    delete patch.created_at;
+    const upd = await conTimeoutRed(db.actualizarPorId('ofertas_mercado', existente.id, patch, payload?.sala_id));
+    if (state.sala?.id) {
+      await conTimeoutRed(
+        guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+          cfg.idempotencia_ofertas = {
+            ...(cfg.idempotencia_ofertas && typeof cfg.idempotencia_ofertas === 'object' ? cfg.idempotencia_ofertas : {}),
+            [clave]: existente.id,
+          };
+          return cfg;
+        })
+      ).catch(() => {});
+    }
+    return { id: existente.id, actualizada: true, data: upd || { ...existente, ...patch } };
+  }
+
+  const nuevoId = idPreferido || mappedId || payload?.id || uuid();
+  const rowInsert = {
+    ...payload,
+    id: nuevoId,
+    clave_idempotencia: clave,
+  };
+  await conTimeoutRed(db.insertar('ofertas_mercado', [rowInsert]));
+  if (state.sala?.id) {
+    await conTimeoutRed(
+      guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+        cfg.idempotencia_ofertas = {
+          ...(cfg.idempotencia_ofertas && typeof cfg.idempotencia_ofertas === 'object' ? cfg.idempotencia_ofertas : {}),
+          [clave]: nuevoId,
+        };
+        return cfg;
+      })
+    ).catch(() => {});
+  }
+  return { id: nuevoId, actualizada: false, data: rowInsert };
+}
+
+async function ejecutarAccionMercadoSegura(btn, textoOriginal, fn, { formScope = '' } = {}) {
+  if (state.enviandoOferta) {
+    toast('Enviando operación anterior, aguardá un instante...', 'info');
+    return { ok: false, bloqueado: true };
+  }
+  state.enviandoOferta = true;
+  const labelPrev = textoOriginal || btn?.textContent || 'Confirmar';
+  if (btn) {
+    btn.disabled = true;
+    btn.dataset.enviando = 'true';
+    btn.textContent = 'Enviando...';
+  }
+  try {
+    const res = await conTimeoutRed(Promise.resolve().then(fn), 20000);
+    if (res !== false) {
+      limpiarClaveIdempotenciaForm(formScope);
+    }
+    return { ok: res !== false, res };
+  } catch (err) {
+    console.error('Error en operación de mercado:', err);
+    toast('Sin respuesta de red, reintentá. Tus datos quedaron guardados en el formulario.', 'error', { duracionMs: 5000 });
+    return { ok: false, error: err };
+  } finally {
+    state.enviandoOferta = false;
+    if (btn && document.body.contains(btn)) {
+      btn.disabled = false;
+      btn.dataset.enviando = 'false';
+      btn.textContent = labelPrev;
+    }
+  }
+}
+
 async function publicarJugadorVidriera(jug, club, modo = 'VENTA', precioSolicitado = null, condicionesInput = null) {
   if (!state.sala || !jug || !club) return false;
   const modoNorm = modo === 'PRESTAMO' ? 'PRESTAMO' : 'VENTA';
@@ -2596,8 +2784,12 @@ async function publicarJugadorVidriera(jug, club, modo = 'VENTA', precioSolicita
   });
   const resumenCond = formatearCondicionesPublicacion(condiciones);
   const jornadaAct = Number(state.sala.jornada_actual || 1);
+  const claveIdemPub = obtenerClaveIdempotenciaOferta(club.id, jug.id, `PUBLICAR_${modoNorm}`, jornadaAct);
+  const pubExist = (Array.isArray(state.sala?.config_competiciones?.publicados_mercado) ? state.sala.config_competiciones.publicados_mercado : [])
+    .find((p) => p && (p.clave_idempotencia === claveIdemPub || String(p.jugador_id) === String(jug.id)));
   const nuevaPub = {
-    id: uuid(),
+    id: pubExist?.id || uuid(),
+    clave_idempotencia: claveIdemPub,
     jugador_id: jug.id,
     jugador_nombre: jug.nombre,
     club_id: club.id,
@@ -2612,35 +2804,39 @@ async function publicarJugadorVidriera(jug, club, modo = 'VENTA', precioSolicita
     precio_solicitado: condiciones.precio_solicitado,
     condiciones_publicacion: condiciones,
     jornada_publicado: jornadaAct,
-    estado: 'ACTIVA',
+    estado: pubExist?.estado || 'ACTIVA',
     sin_interesados_cpu: true,
-    interesados_humanos: [],
-    created_at: new Date().toISOString(),
+    interesados_humanos: Array.isArray(pubExist?.interesados_humanos) ? pubExist.interesados_humanos : [],
+    created_at: pubExist?.created_at || new Date().toISOString(),
   };
 
-  await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-    const prev = Array.isArray(cfg.publicados_mercado) ? cfg.publicados_mercado : [];
-    const filtrados = prev.filter((p) => p.jugador_id !== jug.id);
-    cfg.publicados_mercado = [nuevaPub, ...filtrados].slice(0, 60);
-    const prevEv = Array.isArray(cfg.ultimos_eventos) ? cfg.ultimos_eventos : [];
-    cfg.ultimos_eventos = [
-      {
-        titulo: modoNorm === 'PRESTAMO' ? '📋 Vidriera de Préstamo' : '🏷️ Vidriera de Venta',
-        texto: `${club.nombre} publicó a ${jug.nombre} (${jug.posicion}, ${jug.media} MED): ${resumenCond}.`,
-      },
-      ...prevEv,
-    ].slice(0, 8);
-    return cfg;
-  });
-
-  await db.actualizarPorId('jugadores', jug.id, { en_mercado: true });
-  await publicarNoticiaChat(
-    state.sala.id,
-    club,
-    'Vidriera del Mercado',
-    `${club.nombre} colgó a ${jug.nombre} (${jug.posicion}, ${jug.edad}a, ${jug.media} MED) — Condiciones: ${resumenCond}. Revisalo en Mercado > Publicados.`,
-    'NEGOCIACION'
+  await conTimeoutRed(
+    guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+      const prev = Array.isArray(cfg.publicados_mercado) ? cfg.publicados_mercado : [];
+      const filtrados = prev.filter((p) => p && p.jugador_id !== jug.id && p.clave_idempotencia !== claveIdemPub);
+      cfg.publicados_mercado = [nuevaPub, ...filtrados].slice(0, 60);
+      const prevEv = Array.isArray(cfg.ultimos_eventos) ? cfg.ultimos_eventos : [];
+      cfg.ultimos_eventos = [
+        {
+          titulo: modoNorm === 'PRESTAMO' ? '📋 Vidriera de Préstamo' : '🏷️ Vidriera de Venta',
+          texto: `${club.nombre} publicó a ${jug.nombre} (${jug.posicion}, ${jug.media} MED): ${resumenCond}.`,
+        },
+        ...prevEv,
+      ].slice(0, 8);
+      return cfg;
+    })
   );
+
+  await conTimeoutRed(db.actualizarPorId('jugadores', jug.id, { en_mercado: true }));
+  await conTimeoutRed(
+    publicarNoticiaChat(
+      state.sala.id,
+      club,
+      'Vidriera del Mercado',
+      `${club.nombre} colgó a ${jug.nombre} (${jug.posicion}, ${jug.edad}a, ${jug.media} MED) — Condiciones: ${resumenCond}. Revisalo en Mercado > Publicados.`,
+      'NEGOCIACION'
+    )
+  ).catch(() => {});
   return true;
 }
 
@@ -2668,11 +2864,12 @@ async function ofrecerJugadorAClubHumano(jug, club, destClub, modo = 'VENTA', pr
   const resumenCond = formatearCondicionesPublicacion(condiciones);
   const jNorm = normalizarAtributosJugador(jug);
   const jAct = Number(state.sala.jornada_actual || 1);
-  const ofertaId = uuid();
+  const claveIdem = obtenerClaveIdempotenciaOferta(club.id, jug.id, `DIRECTA_${modoNorm}`, jAct, {
+    formScope: `directa_${jug.id}_${destClub.id}`,
+  });
 
-  await db.insertar('ofertas_mercado', [
+  const resUp = await upsertOfertaIdempotente(
     {
-      id: ofertaId,
       sala_id: state.sala.id,
       jugador_id: jug.id,
       codigo_externo_jugador: null,
@@ -2695,7 +2892,10 @@ async function ofrecerJugadorAClubHumano(jug, club, destClub, modo = 'VENTA', pr
       mensaje: `Ofrecimiento directo (${modoNorm}): ${resumenCond}`,
       created_at: new Date().toISOString(),
     },
-  ]);
+    { claveIdempotencia: claveIdem }
+  );
+  const ofertaId = resUp.id;
+  limpiarClaveIdempotenciaForm(`directa_${jug.id}_${destClub.id}`);
 
   await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
     cfg.negociaciones_avanzadas = {
@@ -2796,10 +2996,12 @@ async function mostrarInteresPublicacionHumana(pubId, modoAccion = 'INTERES', mo
     const jNorm = normalizarAtributosJugador(jug);
     const jAct = Number(state.sala.jornada_actual || 1);
     const esContra = Boolean(condicionesPropuestas && condicionesPropuestas._contraoferta);
-    const ofertaId = uuid();
-    await db.insertar('ofertas_mercado', [
+    const tipoOp = esContra ? `CONTRA_${condFinal.tipo_operacion}` : `VIDRIERA_${condFinal.tipo_operacion}`;
+    const claveIdem = obtenerClaveIdempotenciaOferta(miClub.id, jug.id, tipoOp, jAct, {
+      formScope: `vidriera_${pubId}_${esContra ? 'contra' : 'acepta'}`,
+    });
+    const resUp = await upsertOfertaIdempotente(
       {
-        id: ofertaId,
         sala_id: state.sala.id,
         jugador_id: jug.id,
         club_ofertante_id: miClub.id,
@@ -2819,7 +3021,10 @@ async function mostrarInteresPublicacionHumana(pubId, modoAccion = 'INTERES', mo
         mensaje: `${esContra ? 'Contraoferta' : 'Oferta con condiciones aceptadas'} desde Vidriera: ${resumenCond}`,
         created_at: new Date().toISOString(),
       },
-    ]);
+      { claveIdempotencia: claveIdem }
+    );
+    const ofertaId = resUp.id;
+    limpiarClaveIdempotenciaForm(`vidriera_${pubId}_${esContra ? 'contra' : 'acepta'}`);
     await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
       cfg.negociaciones_avanzadas = {
         ...(cfg.negociaciones_avanzadas || {}),
@@ -2952,11 +3157,18 @@ function abrirModalOfertaPublicacion(pubId) {
     </div>`;
   abrirModal(html);
   document.getElementById('cerrar-modal-of-pub').onclick = cerrarModal;
-  document.getElementById('btn-ofpub-aceptar').onclick = async () => {
-    cerrarModal();
-    await mostrarInteresPublicacionHumana(pubId, 'OFERTA', cond.precio_solicitado, null);
+  const btnAceptarPub = document.getElementById('btn-ofpub-aceptar');
+  const btnContraPub = document.getElementById('btn-ofpub-contra');
+  btnAceptarPub.onclick = async () => {
+    const r = await ejecutarAccionMercadoSegura(
+      btnAceptarPub,
+      'Aceptar condiciones exactas',
+      () => mostrarInteresPublicacionHumana(pubId, 'OFERTA', cond.precio_solicitado, null),
+      { formScope: `vidriera_${pubId}_acepta` }
+    );
+    if (r.ok) cerrarModal();
   };
-  document.getElementById('btn-ofpub-contra').onclick = async () => {
+  btnContraPub.onclick = async () => {
     const nuevaCond = {
       tipo_operacion: cond.tipo_operacion,
       precio_solicitado: Math.max(0, Number(document.getElementById('inp-ofpub-precio')?.value ?? cond.precio_solicitado)),
@@ -2971,8 +3183,13 @@ function abrirModalOfertaPublicacion(pubId) {
       clausula_recompra_monto: !esPrest ? Number(document.getElementById('inp-ofpub-recompra')?.value ?? 0) : 0,
       _contraoferta: true,
     };
-    cerrarModal();
-    await mostrarInteresPublicacionHumana(pubId, 'OFERTA', nuevaCond.precio_solicitado, nuevaCond);
+    const r = await ejecutarAccionMercadoSegura(
+      btnContraPub,
+      'Enviar contraoferta',
+      () => mostrarInteresPublicacionHumana(pubId, 'OFERTA', nuevaCond.precio_solicitado, nuevaCond),
+      { formScope: `vidriera_${pubId}_contra` }
+    );
+    if (r.ok) cerrarModal();
   };
 }
 
@@ -3030,7 +3247,9 @@ async function asignarEntrenamientoMovimiento(jugadorId, modo, claveMov) {
 function obtenerCorreosVestuarioClub(club) {
   if (!club) return [];
   const dir = obtenerDirectivaPresidente(club);
-  const lista = Array.isArray(dir.correos_vestuario) ? dir.correos_vestuario.filter(Boolean) : [];
+  const listaTop = Array.isArray(club.correos_vestuario) ? club.correos_vestuario.filter(Boolean) : [];
+  const listaDir = Array.isArray(dir.correos_vestuario) ? dir.correos_vestuario.filter(Boolean) : [];
+  const lista = listaTop.length > 0 ? listaTop : listaDir;
   if (lista.length > 0) return lista;
   const dt = normalizarEntrenadorClub(club);
   const plantel = (Array.isArray(state.jugadores) ? state.jugadores : [])
@@ -3063,12 +3282,19 @@ function obtenerCorreosVestuarioClub(club) {
 
 async function responderCorreoVestuarioDT(correoId, accion) {
   const miClub = state.clubes.find((c) => c.id === state.miClubId);
-  if (!state.sala || !miClub) return;
+  if (!state.sala || !miClub || !correoId) return;
+  if (!state.respondiendoCorreoIds || typeof state.respondiendoCorreoIds !== 'object') {
+    state.respondiendoCorreoIds = {};
+  }
+  if (state.respondiendoCorreoIds[correoId]) return;
+
   const correosActuales = obtenerCorreosVestuarioClub(miClub);
   const correo = correosActuales.find((c) => c.id === correoId);
   if (!correo || correo.respondido) return;
 
-  const jugRaw = state.jugadores.find((j) => j.id === correo.jugador_id);
+  state.respondiendoCorreoIds[correoId] = true;
+
+  const jugRaw = state.jugadores.find((j) => j.id === correo.jugador_id) || null;
   const jug = jugRaw ? normalizarAtributosJugador(jugRaw) : null;
   const pers = jug?.personalidad || correo.jugador_personalidad || 'PROFESIONAL';
   const jornadaAct = Number(state.sala?.jornada_actual || 1);
@@ -3111,30 +3337,86 @@ async function responderCorreoVestuarioDT(correoId, accion) {
     efectoTxt = `Conversación mano a mano efectiva (+${deltaAnimo} Ánimo, +${deltaArmonia} Armonía, relación DT mejorada).`;
   }
 
+  // Snapshot para revertir si falla la red
+  const prevDir = miClub.directiva_presidente ? JSON.parse(JSON.stringify(miClub.directiva_presidente)) : null;
+  const prevCorreosTop = Array.isArray(miClub.correos_vestuario) ? JSON.parse(JSON.stringify(miClub.correos_vestuario)) : null;
+  const prevArmonia = miClub.armonia_vestuario;
+  const prevAnimo = jugRaw ? jugRaw.animo : null;
+
   const dir = obtenerDirectivaPresidente(miClub);
-  const correosUpd = correosActuales.map((c) =>
-    c.id === correoId
-      ? { ...c, respondido: true, respuesta: etiqueta, efecto_resumen: efectoTxt, respondido_en_dia: enDiaVirtual }
-      : c
-  );
+  const correosUpd = correosActuales
+    .map((c) =>
+      c.id === correoId
+        ? { ...c, respondido: true, respuesta: etiqueta, efecto_resumen: efectoTxt, respondido_en_dia: enDiaVirtual }
+        : c
+    )
+    .slice(0, 10);
   const nuevoEnojo = clampNum(Number(dir.enojo_dt || 0) + deltaEnojoDt, 0, 5);
   const nuevaArmonia = clampNum(Number(miClub.armonia_vestuario ?? 70) + deltaArmonia, 15, 100);
+  const dirUpd = {
+    ...dir,
+    enojo_dt: nuevoEnojo,
+    correos_vestuario: correosUpd,
+  };
 
-  await db.actualizarPorId('clubes', miClub.id, {
-    armonia_vestuario: nuevaArmonia,
-    directiva_presidente: {
-      ...dir,
-      enojo_dt: nuevoEnojo,
-      correos_vestuario: correosUpd.slice(0, 10),
-    },
-  });
+  // 1. Actualización optimista instantánea en memoria + UI (sin recargar la sala ni rivales)
+  miClub.armonia_vestuario = nuevaArmonia;
+  miClub.correos_vestuario = correosUpd;
+  miClub.directiva_presidente = dirUpd;
   if (jugRaw && deltaAnimo !== 0) {
-    await db.actualizarPorId('jugadores', jugRaw.id, {
-      animo: clampNum(Number(jugRaw.animo ?? 3) + deltaAnimo, 1, 5),
-    });
+    jugRaw.animo = clampNum(Number(jugRaw.animo ?? 3) + deltaAnimo, 1, 5);
   }
-  await abrirSala(state.sala.id);
+  state.calActividadSelfWriteTs = Date.now();
+  renderResumen();
   toast(`${etiqueta} · ${efectoTxt}`);
+
+  // 2. Persistencia liviana únicamente del club actual (correos_vestuario)
+  try {
+    state.calActividadSelfWriteTs = Date.now();
+    if (USAR_SUPABASE) {
+      let { error } = await conTimeoutRed(
+        sbClient.from('clubes').update({ correos_vestuario: correosUpd }).eq('id', miClub.id),
+        12000
+      );
+      if (error && (error.code === 'PGRST204' || error.code === '42703')) {
+        const retry = await conTimeoutRed(
+          sbClient
+            .from('clubes')
+            .update({ armonia_vestuario: nuevaArmonia, directiva_presidente: dirUpd })
+            .eq('id', miClub.id),
+          12000
+        );
+        error = retry.error;
+      }
+      if (error) throw error;
+    } else {
+      await conTimeoutRed(
+        db.actualizarPorId('clubes', miClub.id, {
+          armonia_vestuario: nuevaArmonia,
+          correos_vestuario: correosUpd,
+          directiva_presidente: dirUpd,
+        }),
+        12000
+      );
+    }
+    if (jugRaw && deltaAnimo !== 0) {
+      conTimeoutRed(
+        db.actualizarPorId('jugadores', jugRaw.id, { animo: jugRaw.animo }),
+        10000
+      ).catch(() => {});
+    }
+  } catch (err) {
+    console.error('Error al guardar charla DT, revirtiendo:', err);
+    miClub.directiva_presidente = prevDir;
+    if (prevCorreosTop !== null) miClub.correos_vestuario = prevCorreosTop;
+    else delete miClub.correos_vestuario;
+    miClub.armonia_vestuario = prevArmonia;
+    if (jugRaw && prevAnimo !== null) jugRaw.animo = prevAnimo;
+    renderResumen();
+    toast('Sin respuesta de red, reintentá la respuesta al DT.', 'error', { duracionMs: 4500 });
+  } finally {
+    delete state.respondiendoCorreoIds[correoId];
+  }
 }
 
 function calcularOpinionAficionDesglose(club) {
@@ -3368,8 +3650,9 @@ function calcularMapaCalorVivo(partido, eventosHastaMin, minAct, filtroLado = 'A
   const ladoPermitido =
     filtroLado === 'TU_EQUIPO' ? miLado : filtroLado === 'RIVAL' ? rivalLado : null;
 
+  const safeMinAct = Number.isFinite(Number(minAct)) ? clampNum(Number(minAct), 0, 90) : 0;
   const list = (Array.isArray(eventosHastaMin) ? eventosHastaMin : []).filter(
-    (ev) => ev && Number(ev.min || 0) <= minAct && ev.sub !== 'CLIMA' && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO'
+    (ev) => ev && typeof ev === 'object' && Number(ev.min || 0) <= safeMinAct && ev.sub !== 'CLIMA' && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO'
   );
 
   for (const ev of list) {
@@ -3523,7 +3806,9 @@ function renderCancha2DVivoSVG(partido, loc, vis, minAct, eventos, metaEst, filt
   const esMioVis = partido?.visitante_id === state.miClubId;
   const hayClubMio = esMioLocal || esMioVis;
   const miLado = esMioVis ? 'V' : 'L';
-  const mapa = calcularMapaCalorVivo(partido, eventos, minAct, filtroMapa, miLado);
+  const minSeguro = Number.isFinite(Number(minAct)) ? clampNum(Number(minAct), 0, 90) : 0;
+  const eventosSeguros = Array.isArray(eventos) ? eventos : [];
+  const mapa = calcularMapaCalorVivo(partido, eventosSeguros, minSeguro, filtroMapa, miLado);
 
   const colorCalor = (ratio) => {
     if (ratio <= 0.01) return 'rgba(15, 23, 42, 0.16)';
@@ -3830,6 +4115,10 @@ const state = {
   clubDirectivaSubtab: 'directiva',
   solicitudAfiliadoTipo: 'FILIAL',
   jornadaEnCursoLock: false,
+  avanceEnCursoLock: false,
+  enviandoOferta: false,
+  clavesIdempotenciaOferta: {},
+  respondiendoCorreoIds: {},
   estadioPreviewFocus: 'general',
   estadioPreviewModo: 'actual',
   filialFiltroCategoria: 'TODAS',
@@ -6098,14 +6387,22 @@ const db = {
     return rows;
   },
 
-  async actualizarPorId(tabla, id, cambios, salaIdScope = null) {
+  async actualizarPorId(tabla, id, cambios, salaIdScope = null, condicionesExtra = null) {
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
+    const tieneCond = condicionesExtra && typeof condicionesExtra === 'object' && Object.keys(condicionesExtra).length > 0;
     if (USAR_SUPABASE) {
       const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambios) : cambios;
       const scopeId = TABLAS_SALA_SCOPED.has(tablaReal) ? (salaIdScope || cambios?.sala_id || state.sala?.id || null) : null;
       const buildQ = (payload) => {
         let q = sbClient.from(tablaReal).update(payload).eq('id', id);
         if (scopeId) q = q.eq('sala_id', scopeId);
+        if (tieneCond) {
+          for (const [col, val] of Object.entries(condicionesExtra)) {
+            if (val === null) q = q.is(col, null);
+            else q = q.eq(col, val);
+          }
+          return q.select().maybeSingle();
+        }
         return q.select().single();
       };
       let { data, error } = await buildQ(cambiosIni);
@@ -6117,13 +6414,25 @@ const db = {
         error = retry.error;
       }
       if (error) throw error;
-      return data;
+      return data ?? null;
     }
     await hidratarLocalDB();
     const store = leerLocalDB();
     const keyLocal = tabla === 'ofertas_fichajes' ? 'ofertas_mercado' : tabla;
     if (!store[keyLocal]) store[keyLocal] = [];
-    const idx = store[keyLocal].findIndex((r) => r.id === id);
+    const idx = store[keyLocal].findIndex((r) => {
+      if (r.id !== id) return false;
+      if (tieneCond) {
+        for (const [col, val] of Object.entries(condicionesExtra)) {
+          if (val === null) {
+            if (r[col] !== null && r[col] !== undefined) return false;
+          } else if (String(r[col]) !== String(val) && Number(r[col]) !== Number(val)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
     if (idx !== -1) {
       store[keyLocal][idx] = { ...store[keyLocal][idx], ...cambios };
       await guardarLocalDB(store);
@@ -6410,6 +6719,7 @@ function sanitizarCompatibilidadSupabase(tabla, registro) {
     }
   } else if (tabla === 'ofertas_mercado') {
     delete copia.es_clausula;
+    delete copia.clave_idempotencia;
   } else if (tabla === 'ofertas_fichajes') {
     delete copia.codigo_externo_jugador;
     delete copia.tipo_objetivo;
@@ -6421,6 +6731,7 @@ function sanitizarCompatibilidadSupabase(tabla, registro) {
     delete copia.jornada_creada;
     delete copia.jornada_expira;
     delete copia.es_clausula;
+    delete copia.clave_idempotencia;
     if (copia.estado === 'CONTRAOFERTA') copia.estado = 'PENDIENTE';
     if (copia.estado === 'EXPIRADA') copia.estado = 'RECHAZADA';
   }
@@ -9885,8 +10196,75 @@ function abrirModalCopropiedadJugador(jugadorId, { modo = 'COMPRAR_PCT' } = {}) 
 // ============================================================================
 // MODO AUTOMÁTICO / VACACIONES, HORARIO PACTADO Y RELATO MINUTO A MINUTO EN VIVO
 // ============================================================================
+function obtenerVivoActualCfg(sala = state.sala) {
+  const cfg = sala?.config_competiciones;
+  if (!cfg || typeof cfg !== 'object') return null;
+  return cfg.vivo_actual || cfg.transmision_vivo || null;
+}
+
+function estaAvanceBloqueadoRemoto(sala = state.sala) {
+  const lockIso = sala?.config_competiciones?.avanzando_lock_hasta;
+  if (!lockIso) return false;
+  const ts = Date.parse(lockIso);
+  return Number.isFinite(ts) && ts > Date.now();
+}
+
+async function adquirirCandadoAvanceSala(salaId, { jornadaActual = null } = {}) {
+  const salaRef = state.sala?.id === salaId ? state.sala : await db.cargarMundoCompleto(salaId).then((m) => m?.sala);
+  if (!salaRef) return { ok: false, motivo: 'Sala no disponible.' };
+  const jAct = jornadaActual !== null ? Number(jornadaActual) : Number(salaRef.jornada_actual || 1);
+  if (estaAvanceBloqueadoRemoto(salaRef)) {
+    return { ok: false, motivo: 'Hay un avance de jornada en curso por otro usuario.' };
+  }
+  const ahoraMs = Date.now();
+  const calAct = normalizarCalendarioSala(salaRef, state.competiciones, state.partidos);
+  const intervaloMin = clampNum(Number(calAct.intervalo_min || CALENDARIO_INTERVALO_BASE_MIN), CALENDARIO_INTERVALO_MIN, CALENDARIO_INTERVALO_BASE_MIN);
+  // Siempre mover proximo_tick_en hacia el futuro sumando el intervalo vigente a Date.now()
+  const futuroIso = new Date(ahoraMs + intervaloMin * 60000).toISOString();
+  const lockHastaIso = new Date(ahoraMs + 60000).toISOString();
+  const prevCfg = salaRef.config_competiciones && typeof salaRef.config_competiciones === 'object' ? { ...salaRef.config_competiciones } : {};
+  const nextCfg = {
+    ...prevCfg,
+    avanzando_lock_hasta: lockHastaIso,
+    calendario: {
+      ...(prevCfg.calendario && typeof prevCfg.calendario === 'object' ? prevCfg.calendario : calAct),
+      proximo_tick_en: futuroIso,
+      intervalo_min: intervaloMin,
+    },
+  };
+  const updated = await db.actualizarPorId(
+    'salas',
+    salaId,
+    { config_competiciones: nextCfg },
+    null,
+    { jornada_actual: jAct }
+  );
+  if (!updated) {
+    return { ok: false, motivo: 'La jornada ya fue actualizada por otro usuario.' };
+  }
+  if (state.sala?.id === salaId) {
+    state.sala.config_competiciones = nextCfg;
+  }
+  return { ok: true, jornadaActual: jAct, proximoTickIso: futuroIso, lockHastaIso, sala: updated };
+}
+
+async function liberarCandadoAvanceSala(salaId) {
+  if (!salaId) return;
+  try {
+    const salaRef = state.sala?.id === salaId ? state.sala : null;
+    if (!salaRef) return;
+    const prevCfg = salaRef.config_competiciones && typeof salaRef.config_competiciones === 'object' ? { ...salaRef.config_competiciones } : {};
+    if (!prevCfg.avanzando_lock_hasta) return;
+    prevCfg.avanzando_lock_hasta = null;
+    salaRef.config_competiciones = prevCfg;
+    await db.actualizarPorId('salas', salaId, { config_competiciones: prevCfg });
+  } catch {
+    // ignorar error al liberar candado (expira solo a los 60s)
+  }
+}
+
 function isTransmisionEnVivoActiva(sala = state.sala) {
-  const tv = sala?.config_competiciones?.transmision_vivo;
+  const tv = obtenerVivoActualCfg(sala);
   if (!tv || tv.activa === false) return false;
   const inicioMs = Number(tv.inicio_ms || tv.iniciada_en_ms || 0);
   const tienePartidos =
@@ -9899,14 +10277,14 @@ function isTransmisionEnVivoActiva(sala = state.sala) {
 }
 
 function obtenerIdTransmisionEnVivo(sala = state.sala) {
-  const tv = sala?.config_competiciones?.transmision_vivo;
+  const tv = obtenerVivoActualCfg(sala);
   if (!tv) return '';
   const baseMs = tv.inicio_ms || tv.iniciada_en_ms || 0;
   return String(tv.id || `${tv.es_pretemporada ? 'pre' : 'ofi'}_T${tv.temporada || 1}_J${tv.jornada || 1}_${baseMs}`);
 }
 
 function obtenerMinutoEnVivo(sala = state.sala) {
-  const tv = sala?.config_competiciones?.transmision_vivo;
+  const tv = obtenerVivoActualCfg(sala);
   const inicioMs = Number(tv?.inicio_ms || tv?.iniciada_en_ms || 0);
   if (!tv || !inicioMs) return 90;
   const elapsed = Math.max(0, Date.now() - inicioMs);
@@ -10640,7 +11018,7 @@ function recolectarDuelosHumanosFaltantes(partidosLista = null, { ignorarVivoAct
   if (!state.sala) return [];
   const tempAct = Number(state.sala?.temporada_actual || 1);
   const vivoActivoSinFin = !ignorarVivoActual && isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90;
-  const tvCfg = state.sala?.config_competiciones?.transmision_vivo || null;
+  const tvCfg = obtenerVivoActualCfg(state.sala);
   const liveIdsSet = new Set(
     vivoActivoSinFin && Array.isArray(tvCfg?.partido_ids) ? tvCfg.partido_ids.map((id) => String(id)) : []
   );
@@ -10965,12 +11343,16 @@ async function finalizarTransmisionEnVivo() {
       clearInterval(state.vivoTimerId);
       state.vivoTimerId = null;
     }
-    const tvSnap = state.sala?.config_competiciones?.transmision_vivo || null;
+    const tvSnap = obtenerVivoActualCfg(state.sala);
     await generarYGuardarCierresDesdeTransmision(tvSnap);
     await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
       if (cfg.transmision_vivo) {
         cfg.transmision_vivo = { ...cfg.transmision_vivo, activa: false, duracion_ms: 0 };
       }
+      if (cfg.vivo_actual) {
+        cfg.vivo_actual = { ...cfg.vivo_actual, activa: false, duracion_ms: 0 };
+      }
+      cfg.avanzando_lock_hasta = null;
       return cfg;
     });
     // Al finalizar el minuto 90, resetear listo_siguiente_jornada en clubes humanos salvo Modo Automático/Vacaciones
@@ -11351,16 +11733,50 @@ async function aplicarLlamadoPresidenteDT({
 
 function abrirModalTransmisionEnVivo() {
   if (!state.sala) return;
-  const tv = state.sala?.config_competiciones?.transmision_vivo;
+  const tv = obtenerVivoActualCfg(state.sala);
   if (!tv) return;
 
+  const mostrarFallbackVivoError = (err) => {
+    console.error('Error en cuadro en vivo:', err);
+    const msg = err?.message || 'Ocurrió un error al cargar los datos de la transmisión.';
+    abrirModal(
+      `<div class="p-5 rounded-2xl bg-rose-950/40 border border-rose-500/45 space-y-3 text-slate-100">
+        <p class="text-xs font-bold uppercase tracking-wider text-rose-300">Transmisión interrumpida</p>
+        <h3 class="font-display text-xl font-bold text-white">No se pudo mostrar el partido en vivo</h3>
+        <p class="text-xs text-rose-200 bg-black/30 rounded-xl p-3 border border-rose-500/20 break-words">${esc(msg)}</p>
+        <button id="btn-vivo-error-volver" type="button" class="w-full min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">
+          Volver a Resumen
+        </button>
+      </div>`,
+      { ancho: 'normal' }
+    );
+    const btnVol = document.getElementById('btn-vivo-error-volver');
+    if (btnVol) {
+      btnVol.onclick = () => {
+        if (state.vivoTimerId) {
+          clearInterval(state.vivoTimerId);
+          state.vivoTimerId = null;
+        }
+        state.vivoLlamadoAbierto = false;
+        cerrarModal();
+        state.tab = 'resumen';
+        state.inicioSubtab = 'resumen';
+        renderizarTodo();
+      };
+    }
+  };
+
+  const partidosBase = Array.isArray(state.partidos) ? state.partidos : [];
   const esPre = Boolean(tv.es_pretemporada && Array.isArray(tv.pretemporada_partidos) && tv.pretemporada_partidos.length > 0);
   const partidosTv = esPre
-    ? tv.pretemporada_partidos
+    ? tv.pretemporada_partidos.filter(Boolean)
     : (Array.isArray(tv.partido_ids) ? tv.partido_ids : [])
-        .map((id) => state.partidos.find((p) => p.id === id))
+        .map((id) => partidosBase.find((p) => p && p.id === id))
         .filter(Boolean);
-  if (partidosTv.length === 0) return;
+  if (partidosTv.length === 0) {
+    mostrarFallbackVivoError(new Error('No hay partidos cargados para esta transmisión todavía. Verificá tu conexión y volvé a Resumen.'));
+    return;
+  }
 
   // Priorizar partido del usuario al abrir
   if (state.vivoPartidoIdx >= partidosTv.length) state.vivoPartidoIdx = 0;
@@ -11399,9 +11815,14 @@ function abrirModalTransmisionEnVivo() {
   };
 
   const renderVivo = () => {
+    try {
     const minAct = obtenerMinutoEnVivo();
     const terminado = minAct >= 90 || !isTransmisionEnVivoActiva();
     const m = partidosTv[state.vivoPartidoIdx] || partidosTv[0];
+    if (!m) {
+      mostrarFallbackVivoError(new Error('Partido no encontrado en la lista en vivo.'));
+      return;
+    }
     const loc = resolverClubVivo(m.local_id, m.local);
     const vis = resolverClubVivo(m.visitante_id, m.visitante);
     const comp = compMap.get(m.competicion_id);
@@ -11822,7 +12243,11 @@ function abrirModalTransmisionEnVivo() {
       </div>
     `;
 
-    abrirModal(html, 'wide');
+    abrirModal(html, { ancho: 'wide' });
+    } catch (errVivo) {
+      mostrarFallbackVivoError(errVivo);
+      return;
+    }
     document.getElementById('cerrar-modal-vivo').onclick = () => {
       state.vivoLlamadoAbierto = false;
       cerrarModal();
@@ -12693,7 +13118,8 @@ async function aplicarRecuperacionDiaEntreno(clubIdsExcluidos = new Set()) {
 }
 
 async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVencimiento = false, motivo = '' } = {}) {
-  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.jornadaEnCursoLock) return false;
+  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.jornadaEnCursoLock || state.avanceEnCursoLock) return false;
+  if (estaAvanceBloqueadoRemoto(state.sala)) return false;
   if (isTransmisionEnVivoActiva(state.sala)) {
     activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     return false;
@@ -12731,16 +13157,17 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
       await aplicarRecuperacionDiaEntreno(jugaronIds);
     }
 
+    state.avanceEnCursoLock = true;
+    state.jornadaEnCursoLock = true;
     try {
-      state.jornadaEnCursoLock = true;
       if (infoHoy.esPretemporada) {
         const preEst = obtenerEstadoPretemporadaSala(state.sala);
         if (preEst.fase_pretemporada !== 'EN_CURSO') {
           await sincronizarYActivarPretemporadaParaSala(state.sala.id);
         }
-        await ejecutarJornadaPretemporada(true);
+        await ejecutarJornadaPretemporada(true, { lockYaAdquirido: true });
       } else {
-        await simularPartidosLote(infoHoy.partidos, true);
+        await simularPartidosLote(infoHoy.partidos, true, { lockYaAdquirido: false });
       }
 
       // Avanzar 1 día virtual en el calendario híbrido y redistribuir si fue adelanto
@@ -12788,6 +13215,7 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
       return true;
     } finally {
       state.jornadaEnCursoLock = false;
+      state.avanceEnCursoLock = false;
       state.dtVirtualClubIds = null;
       state.calendarioAvanceRedistribuir = false;
     }
@@ -12822,30 +13250,21 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
 }
 
 async function saltarAlProximoPartidoAdmin() {
-  if (!state.sala || state.jornadaEnCursoLock) return;
+  if (!state.sala || state.jornadaEnCursoLock || state.avanceEnCursoLock) return;
+  if (estaAvanceBloqueadoRemoto(state.sala)) {
+    toast('Hay un avance de jornada en curso. Aguardá un instante.', 'info');
+    return;
+  }
   if (isTransmisionEnVivoActiva(state.sala)) {
     activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     return;
   }
-  let cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
-  let pasos = 0;
-  while (pasos < 7) {
-    const info = obtenerPartidosDelDiaVirtual(cal, state.sala, state.partidos, state.competiciones);
-    if (info.esPretemporada || info.partidos.length > 0) break;
-    cal = redistribuirCalendarioAlAdelantar(cal, Date.now(), { diasAvanzados: 1 });
-    pasos += 1;
-  }
-  if (pasos > 0) {
-    await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-      cfg.calendario = cal;
-      return cfg;
-    });
-    if (state.sala.config_competiciones) state.sala.config_competiciones.calendario = cal;
-  }
+  // Regla dura: prohibido encadenar fechas con bucles while/for; avanza exactamente 1 paso por ejecución.
+  const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
   await avanzarDiaVirtualCalendario({
     usarRedistribucion: true,
     porVencimiento: false,
-    motivo: `Saltaste al próximo partido (${formatearFechaVirtualAR(cal)}).`,
+    motivo: `Avance único de calendario (${formatearFechaVirtualAR(cal)}).`,
   });
 }
 
@@ -12897,7 +13316,8 @@ function formatearRestanteHorario(horarioIso) {
 }
 
 async function verificarInicioAutomaticoFecha() {
-  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.autoSimEnCurso || state.jornadaEnCursoLock) return;
+  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.autoSimEnCurso || state.jornadaEnCursoLock || state.avanceEnCursoLock) return;
+  if (estaAvanceBloqueadoRemoto(state.sala)) return;
   if (isTransmisionEnVivoActiva(state.sala)) return;
 
   const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
@@ -14331,8 +14751,16 @@ async function elegirInvitacionPretemporada(opcionId, { autoIniciarFase = true }
   return true;
 }
 
-async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
+async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdquirido = false } = {}) {
   if (!state.sala) return;
+  if (!lockYaAdquirido && state.avanceEnCursoLock) {
+    toast('Hay un avance de jornada en curso. Aguardá un instante.', 'info');
+    return;
+  }
+  if (estaAvanceBloqueadoRemoto(state.sala)) {
+    toast('Hay un avance de jornada en curso por otro usuario.', 'info');
+    return;
+  }
   if (isTransmisionEnVivoActiva(state.sala)) {
     activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     toast('Hay una transmisión en vivo en curso hasta el minuto 90.', 'error');
@@ -14362,6 +14790,12 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
     return;
   }
 
+  const candadoPre = await adquirirCandadoAvanceSala(salaId, { jornadaActual: Number(state.sala.jornada_actual || 1) });
+  if (!candadoPre.ok) {
+    toast(candadoPre.motivo || 'No se pudo iniciar la fecha de pretemporada.', 'info');
+    return;
+  }
+  state.avanceEnCursoLock = true;
   state.autoSimEnCurso = true;
   try {
     if (!state.catalogo?.clubes?.length) await cargarCatalogoMundial();
@@ -14668,7 +15102,7 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
         simulada_club_ids: terminoPretemporada ? humanosMundo.map((h) => h.id) : [],
       };
       const nowMsPre = Date.now();
-      cfg.transmision_vivo = {
+      const vivoPreObj = {
         id: uuid(),
         activa: true,
         es_pretemporada: true,
@@ -14680,6 +15114,9 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
         duracion_ms: 90000,
         pretemporada_partidos: partidosEnVivoPre,
       };
+      cfg.vivo_actual = vivoPreObj;
+      cfg.transmision_vivo = vivoPreObj;
+      cfg.avanzando_lock_hasta = null;
       return cfg;
     });
 
@@ -14693,7 +15130,9 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false) {
       activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     }
   } finally {
+    await liberarCandadoAvanceSala(salaId);
     state.autoSimEnCurso = false;
+    if (!lockYaAdquirido) state.avanceEnCursoLock = false;
   }
 }
 
@@ -21153,9 +21592,32 @@ function verificarYProgramarCopasYCampeones({
 }
 
 async function simularPartidosLote(partidosASimular, recargarUI = true) {
-  if (!state.sala || partidosASimular.length === 0) return;
+  if (!state.sala || !Array.isArray(partidosASimular) || partidosASimular.length === 0) return;
+  if (isTransmisionEnVivoActiva(state.sala)) {
+    activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+    toast('Ya hay una transmisión en vivo abierta hasta el minuto 90.', 'info');
+    return;
+  }
+  const salaIdSim = state.sala.id;
+  const jornadaActual = Number(state.sala.jornada_actual || 1);
+  // Regla dura: incremento literal de exactamente +1 jornada por ejecución (sin saltos ni bucles).
+  const siguienteJornada = jornadaActual + 1;
 
-  const actualizadosConMin = partidosASimular.map(simularPartidoIndividual);
+  // Antes de simular: mover proximo_tick_en al futuro desde Date.now() y tomar candado de 60s
+  // exigiendo en el .update() que jornada_actual siga siendo exactamente jornadaActual.
+  const candado = await adquirirCandadoAvanceSala(salaIdSim, { jornadaActual });
+  if (!candado.ok) {
+    toast(candado.motivo || 'Avance bloqueado: la jornada ya está siendo procesada.', 'info');
+    return;
+  }
+
+  try {
+  // Filtrar estrictamente a una sola jornada (evita encadenar fechas si vinieran partidos mezclados)
+  const jornadaObjetivoSim = Math.min(...partidosASimular.map((p) => Number(p?.jornada || jornadaActual)));
+  const partidosUnaFecha = partidosASimular.filter((p) => Number(p?.jornada || jornadaActual) === jornadaObjetivoSim);
+  const loteFinalSim = partidosUnaFecha.length > 0 ? partidosUnaFecha : partidosASimular;
+
+  const actualizadosConMin = loteFinalSim.map(simularPartidoIndividual);
   const minutosRealesPorJugador = new Map();
   const sustituidoEntradaSet = new Set();
   const sustituidoSalidaSet = new Set();
@@ -22288,12 +22750,8 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     (p) => p.temporada === mundoPost.sala.temporada_actual && !p.jugado
   );
 
-  // Avance ESTRICTO de a +1 jornada por disparo de fecha
-  const jornadaBaseSala = Number(mundoPost.sala.jornada_actual || 1);
-  const siguienteJornada =
-    partidosPendientesTotales.length === 0
-      ? jornadaBaseSala + 1
-      : Math.max(jornadaBaseSala + 1, Math.min(...partidosPendientesTotales.map((p) => Number(p.jornada || 1))));
+  // Avance ESTRICTO y literal de +1 jornada por ejecución (sin saltos ni bucles)
+  const jornadaBaseSala = jornadaActual;
   cfgSalaAct.ultima_jornada_procesada = jornadaBaseSala;
 
   // Actualizar lesiones activas en config_competiciones (decrementar previas y sumar nuevas)
@@ -22604,10 +23062,10 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
 
   let cambioConfigVivo = false;
   if (recargarUI) {
-    const jornadaJugada = partidosASimular[0]?.jornada || mundoPost.sala.jornada_actual || 1;
+    const jornadaJugada = loteFinalSim[0]?.jornada || jornadaActual || 1;
     cfgSalaAct.horario_proxima_fecha = null;
     const nowMsOfi = Date.now();
-    cfgSalaAct.transmision_vivo = {
+    const vivoOfiObj = {
       id: uuid(),
       activa: true,
       es_pretemporada: false,
@@ -22619,25 +23077,43 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       duracion_ms: 90000,
       partido_ids: actualizadosPartidos.map((p) => p.id),
     };
+    cfgSalaAct.vivo_actual = vivoOfiObj;
+    cfgSalaAct.transmision_vivo = vivoOfiObj;
+    cfgSalaAct.avanzando_lock_hasta = null;
     mundoPost.sala.config_competiciones = cfgSalaAct;
     cambioConfigVivo = true;
+  } else {
+    cfgSalaAct.avanzando_lock_hasta = null;
   }
 
   const hayCambiosConfigSala =
-    cambioLesiones || cambioSusp || cambioConfigVivo || cambioSalonFama || cambioPrestamosLote || cambioRivalidades || cambioCampeonLiga;
+    cambioLesiones || cambioSusp || cambioConfigVivo || cambioSalonFama || cambioPrestamosLote || cambioRivalidades || cambioCampeonLiga || true;
 
   if (partidosPendientesTotales.length === 0) {
-    await db.actualizarPorId('salas', mundoPost.sala.id, {
-      fase_estado: 'FIN_TEMPORADA',
-      ...(hayCambiosConfigSala ? { config_competiciones: cfgSalaAct } : {}),
-    });
+    await db.actualizarPorId(
+      'salas',
+      mundoPost.sala.id,
+      {
+        fase_estado: 'FIN_TEMPORADA',
+        ...(hayCambiosConfigSala ? { config_competiciones: cfgSalaAct } : {}),
+      },
+      null,
+      { jornada_actual: jornadaActual }
+    );
   } else {
-    await db.actualizarPorId('salas', mundoPost.sala.id, {
-      jornada_actual: siguienteJornada,
-      fase_estado: 'EN_CURSO',
-      ...(hayCambiosConfigSala ? { config_competiciones: cfgSalaAct } : {}),
-    });
+    await db.actualizarPorId(
+      'salas',
+      mundoPost.sala.id,
+      {
+        jornada_actual: siguienteJornada,
+        fase_estado: 'EN_CURSO',
+        ...(hayCambiosConfigSala ? { config_competiciones: cfgSalaAct } : {}),
+      },
+      null,
+      { jornada_actual: jornadaActual }
+    );
   }
+  await liberarCandadoAvanceSala(salaIdSim);
 
   // 3. Resolver ofertas simultáneas (Libres/CPU) y expirar ofertas Humano vs Humano tras 2 fechas
   await resolverOfertasMercadoEnJornada(siguienteJornada, mercadoNotifsMiClub);
@@ -22686,11 +23162,21 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     state.movimientos = refrescado.movimientos || [];
     state.ofertas = refrescado.ofertas_mercado || refrescado.ofertas_fichajes || [];
   }
+  } finally {
+    await liberarCandadoAvanceSala(salaIdSim);
+  }
 }
 
 async function jugarProximaJornada(forzadoPorRegla = false) {
   if (!state.sala) return;
-  if (state.jornadaEnCursoLock) return;
+  if (state.jornadaEnCursoLock || state.avanceEnCursoLock) {
+    toast('Hay un avance de jornada en curso. Aguardá un instante.', 'info');
+    return;
+  }
+  if (estaAvanceBloqueadoRemoto(state.sala)) {
+    toast('Otro usuario está iniciando esta jornada. Aguardá un instante.', 'info');
+    return;
+  }
   if (isTransmisionEnVivoActiva(state.sala)) {
     activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
     toast('Hay una jornada en vivo en curso hasta el minuto 90.', 'error');
@@ -25142,7 +25628,8 @@ function abrirModalPujaLibre(jugRaw, miClub) {
       }
     };
   }
-  document.getElementById('btn-enviar-libre').onclick = async () => {
+  const btnEnviarLibre = document.getElementById('btn-enviar-libre');
+  btnEnviarLibre.onclick = async () => {
     const salario = Math.round(Number(document.getElementById('inp-libre-salario').value || 0));
     const anios = clampNum(Number(document.getElementById('sel-libre-contrato').value || 3), 1, 4);
     const nombreDeseado = document.getElementById('inp-libre-nombre').value.trim() || jug.nombre;
@@ -25151,53 +25638,53 @@ function abrirModalPujaLibre(jugRaw, miClub) {
       toast(`El agente libre exige al menos ${formatoDinero(salarioBase)}/fecha.`, 'error');
       return;
     }
-
-    const jornadaActual = Number(state.sala?.jornada_actual || 1);
-    let ofertaIdFinal = miPuja?.id || uuid();
-    if (miPuja) {
-      await db.actualizarPorId('ofertas_mercado', miPuja.id, {
-        salario_ofrecido: salario,
-        nombre_deseado: nombreDeseado,
-        anios_contrato: anios,
-        ultimo_emisor_club_id: miClub.id,
-        mensaje: `Puja salarial de ${formatoDinero(salario)}/f (${anios}a)`,
-      });
-    } else {
-      await db.insertar('ofertas_mercado', {
-        id: ofertaIdFinal,
-        sala_id: state.sala.id,
-        jugador_id: jug.id,
-        codigo_externo_jugador: null,
-        tipo_objetivo: 'LIBRE',
-        club_origen_id: null,
-        club_ofertante_id: miClub.id,
-        ultimo_emisor_club_id: miClub.id,
-        monto_oferta: 0,
-        salario_ofrecido: salario,
-        contraoferta_monto: null,
-        nombre_deseado: nombreDeseado,
-        anios_contrato: anios,
-        estado: 'PENDIENTE',
-        jornada_creada: jornadaActual,
-        jornada_expira: jornadaActual + 1,
-        mensaje: `Puja salarial de ${formatoDinero(salario)}/f (${anios}a)`,
-        created_at: new Date().toISOString(),
-      });
-    }
-    if (PERSONALIDADES[persDeseada]) {
-      await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-        cfg.personalidades_deseados_ofertas = {
-          ...(cfg.personalidades_deseados_ofertas || {}),
-          [ofertaIdFinal]: persDeseada,
-        };
-        return cfg;
-      });
-    }
-
-    cerrarModal();
-    state.mercadoSubtab = 'negociaciones';
-    await abrirSala(state.sala.id);
-    toast(`Oferta enviada por ${jug.nombre}. Se resolverá al simular la fecha.`);
+    const formScope = `libre_${jug.id}`;
+    const r = await ejecutarAccionMercadoSegura(
+      btnEnviarLibre,
+      miPuja ? 'Actualizar Puja' : 'Enviar Oferta al Cierre',
+      async () => {
+        const jornadaActual = Number(state.sala?.jornada_actual || 1);
+        const claveIdem = obtenerClaveIdempotenciaOferta(miClub.id, jug.id, 'LIBRE', jornadaActual, { formScope });
+        const resUp = await upsertOfertaIdempotente(
+          {
+            sala_id: state.sala.id,
+            jugador_id: jug.id,
+            codigo_externo_jugador: null,
+            tipo_objetivo: 'LIBRE',
+            club_origen_id: null,
+            club_ofertante_id: miClub.id,
+            ultimo_emisor_club_id: miClub.id,
+            monto_oferta: 0,
+            salario_ofrecido: salario,
+            contraoferta_monto: null,
+            nombre_deseado: nombreDeseado,
+            anios_contrato: anios,
+            estado: 'PENDIENTE',
+            jornada_creada: jornadaActual,
+            jornada_expira: jornadaActual + 1,
+            mensaje: `Puja salarial de ${formatoDinero(salario)}/f (${anios}a)`,
+            created_at: new Date().toISOString(),
+          },
+          { idPreferido: miPuja?.id || null, claveIdempotencia: claveIdem }
+        );
+        const ofertaIdFinal = resUp.id;
+        if (PERSONALIDADES[persDeseada]) {
+          await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+            cfg.personalidades_deseados_ofertas = {
+              ...(cfg.personalidades_deseados_ofertas || {}),
+              [ofertaIdFinal]: persDeseada,
+            };
+            return cfg;
+          });
+        }
+        cerrarModal();
+        state.mercadoSubtab = 'negociaciones';
+        await abrirSala(state.sala.id);
+        toast(`Oferta enviada por ${jug.nombre}. Se resolverá al simular la fecha.`);
+      },
+      { formScope }
+    );
+    return r;
   };
 }
 
@@ -25687,7 +26174,8 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
     };
   });
 
-  document.getElementById('btn-enviar-cpu').onclick = async () => {
+  const btnEnviarCpu = document.getElementById('btn-enviar-cpu');
+  btnEnviarCpu.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-oferta-cpu').value || 0));
     const nombreDeseado = document.getElementById('inp-cpu-nombre').value.trim() || jug.nombre;
     const anios = clampNum(Number(document.getElementById('sel-cpu-contrato').value || 3), 1, 4);
@@ -25696,53 +26184,52 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
       toast('Monto inválido o superior a tu presupuesto disponible.', 'error');
       return;
     }
-
-    const jornadaActual = Number(state.sala?.jornada_actual || 1);
-    const ofertaIdFinal = miPuja?.id || uuid();
-    if (miPuja) {
-      await db.actualizarPorId('ofertas_mercado', miPuja.id, {
-        monto_oferta: monto,
-        nombre_deseado: nombreDeseado,
-        anios_contrato: anios,
-        ultimo_emisor_club_id: miClub.id,
-        mensaje: `Puja CPU (${formatoDinero(monto)})`,
-      });
-    } else {
-      await db.insertar('ofertas_mercado', {
-        id: ofertaIdFinal,
-        sala_id: state.sala.id,
-        jugador_id: jug.id,
-        codigo_externo_jugador: null,
-        tipo_objetivo: 'CPU',
-        club_origen_id: clubOrigen.id,
-        club_ofertante_id: miClub.id,
-        ultimo_emisor_club_id: miClub.id,
-        monto_oferta: monto,
-        salario_ofrecido: calcularSalarioEsperado(jug.media, jug.edad),
-        contraoferta_monto: null,
-        nombre_deseado: nombreDeseado,
-        anios_contrato: anios,
-        estado: 'PENDIENTE',
-        jornada_creada: jornadaActual,
-        jornada_expira: jornadaActual + 1,
-        mensaje: `Oferta a ${clubOrigen.nombre} (${formatoDinero(monto)})`,
-        created_at: new Date().toISOString(),
-      });
-    }
-    if (PERSONALIDADES[persDeseada]) {
-      await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-        cfg.personalidades_deseados_ofertas = {
-          ...(cfg.personalidades_deseados_ofertas || {}),
-          [ofertaIdFinal]: persDeseada,
-        };
-        return cfg;
-      });
-    }
-
-    cerrarModal();
-    state.mercadoSubtab = 'negociaciones';
-    await abrirSala(state.sala.id);
-    toast(`Oferta de ${formatoDinero(monto)} registrada. Se resuelve al simular la fecha.`);
+    const formScope = `cpu_${jug.id}`;
+    await ejecutarAccionMercadoSegura(
+      btnEnviarCpu,
+      miPuja ? 'Actualizar Oferta' : 'Enviar Oferta al Cierre',
+      async () => {
+        const jornadaActual = Number(state.sala?.jornada_actual || 1);
+        const claveIdem = obtenerClaveIdempotenciaOferta(miClub.id, jug.id, 'CPU', jornadaActual, { formScope });
+        const resUp = await upsertOfertaIdempotente(
+          {
+            sala_id: state.sala.id,
+            jugador_id: jug.id,
+            codigo_externo_jugador: null,
+            tipo_objetivo: 'CPU',
+            club_origen_id: clubOrigen.id,
+            club_ofertante_id: miClub.id,
+            ultimo_emisor_club_id: miClub.id,
+            monto_oferta: monto,
+            salario_ofrecido: calcularSalarioEsperado(jug.media, jug.edad),
+            contraoferta_monto: null,
+            nombre_deseado: nombreDeseado,
+            anios_contrato: anios,
+            estado: 'PENDIENTE',
+            jornada_creada: jornadaActual,
+            jornada_expira: jornadaActual + 1,
+            mensaje: `Oferta a ${clubOrigen.nombre} (${formatoDinero(monto)})`,
+            created_at: new Date().toISOString(),
+          },
+          { idPreferido: miPuja?.id || null, claveIdempotencia: claveIdem }
+        );
+        const ofertaIdFinal = resUp.id;
+        if (PERSONALIDADES[persDeseada]) {
+          await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+            cfg.personalidades_deseados_ofertas = {
+              ...(cfg.personalidades_deseados_ofertas || {}),
+              [ofertaIdFinal]: persDeseada,
+            };
+            return cfg;
+          });
+        }
+        cerrarModal();
+        state.mercadoSubtab = 'negociaciones';
+        await abrirSala(state.sala.id);
+        toast(`Oferta de ${formatoDinero(monto)} registrada. Se resuelve al simular la fecha.`);
+      },
+      { formScope }
+    );
   };
 }
 
@@ -25852,7 +26339,8 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
       }
     };
   }
-  document.getElementById('btn-enviar-puja').onclick = async () => {
+  const btnEnviarPuja = document.getElementById('btn-enviar-puja');
+  btnEnviarPuja.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-puja-humana').value || 0));
     const mensaje = document.getElementById('inp-puja-msg').value.trim() || 'Oferta formal';
     if (monto < jug.valor * 0.5 || monto > disponible) {
@@ -25863,44 +26351,41 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
       toast(`Tu puja debe superar la oferta líder (${formatoDinero(mejorPuja.monto_oferta)}).`, 'error');
       return;
     }
-
-    if (miPujaPendiente) {
-      await db.actualizarPorId('ofertas_mercado', miPujaPendiente.id, {
-        monto_oferta: monto,
-        contraoferta_monto: null,
-        ultimo_emisor_club_id: miClub.id,
-        estado: 'PENDIENTE',
-        jornada_creada: jornadaActual,
-        jornada_expira: jornadaActual + 2,
-        mensaje,
-      });
-    } else {
-      await db.insertar('ofertas_mercado', {
-        id: uuid(),
-        sala_id: state.sala.id,
-        jugador_id: jug.id,
-        codigo_externo_jugador: null,
-        tipo_objetivo: 'HUMANO',
-        club_origen_id: clubOrigen.id,
-        club_ofertante_id: miClub.id,
-        ultimo_emisor_club_id: miClub.id,
-        monto_oferta: monto,
-        salario_ofrecido: calcularSalarioEsperado(jug.media, jug.edad),
-        contraoferta_monto: null,
-        nombre_deseado: jug.nombre,
-        anios_contrato: 3,
-        estado: 'PENDIENTE',
-        jornada_creada: jornadaActual,
-        jornada_expira: jornadaActual + 2,
-        mensaje,
-        created_at: new Date().toISOString(),
-      });
-    }
-
-    cerrarModal();
-    state.mercadoSubtab = 'negociaciones';
-    await abrirSala(state.sala.id);
-    toast(`Oferta de ${formatoDinero(monto)} enviada a ${clubOrigen.nombre} (expira J${jornadaActual + 2})`);
+    const formScope = `hum_${jug.id}`;
+    await ejecutarAccionMercadoSegura(
+      btnEnviarPuja,
+      miPujaPendiente ? 'Mejorar Oferta' : 'Enviar Oferta Oficial',
+      async () => {
+        const claveIdem = obtenerClaveIdempotenciaOferta(miClub.id, jug.id, 'HUMANO', jornadaActual, { formScope });
+        await upsertOfertaIdempotente(
+          {
+            sala_id: state.sala.id,
+            jugador_id: jug.id,
+            codigo_externo_jugador: null,
+            tipo_objetivo: 'HUMANO',
+            club_origen_id: clubOrigen.id,
+            club_ofertante_id: miClub.id,
+            ultimo_emisor_club_id: miClub.id,
+            monto_oferta: monto,
+            salario_ofrecido: calcularSalarioEsperado(jug.media, jug.edad),
+            contraoferta_monto: null,
+            nombre_deseado: jug.nombre,
+            anios_contrato: 3,
+            estado: 'PENDIENTE',
+            jornada_creada: jornadaActual,
+            jornada_expira: jornadaActual + 2,
+            mensaje,
+            created_at: new Date().toISOString(),
+          },
+          { idPreferido: miPujaPendiente?.id || null, claveIdempotencia: claveIdem }
+        );
+        cerrarModal();
+        state.mercadoSubtab = 'negociaciones';
+        await abrirSala(state.sala.id);
+        toast(`Oferta de ${formatoDinero(monto)} enviada a ${clubOrigen.nombre} (expira J${jornadaActual + 2})`);
+      },
+      { formScope }
+    );
   };
 }
 
@@ -26265,15 +26750,25 @@ function abrirModalContraoferta(ofertaId) {
   abrirModal(html);
   document.getElementById('cerrar-modal-contra').onclick = cerrarModal;
   document.getElementById('btn-cancel-contra').onclick = cerrarModal;
-  document.getElementById('btn-enviar-contra').onclick = async () => {
+  const btnEnviarContra = document.getElementById('btn-enviar-contra');
+  btnEnviarContra.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-contra-monto').value || 0));
     const msg = document.getElementById('inp-contra-msg').value.trim();
     if (soyPagador && monto > disponible) {
       toast('No tienes suficiente presupuesto disponible para esa contraoferta.', 'error');
       return;
     }
-    cerrarModal();
-    await responderOfertaRecibida(oferta.id, 'CONTRAOFERTA', { montoContraoferta: monto, mensajeExtra: msg });
+    const formScope = `contra_${oferta.id}`;
+    const r = await ejecutarAccionMercadoSegura(
+      btnEnviarContra,
+      'Enviar Contraoferta',
+      async () => {
+        await responderOfertaRecibida(oferta.id, 'CONTRAOFERTA', { montoContraoferta: monto, mensajeExtra: msg });
+        return true;
+      },
+      { formScope }
+    );
+    if (r.ok) cerrarModal();
   };
 }
 
@@ -26454,7 +26949,8 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
     };
   });
 
-  document.getElementById('btn-enviar-neg-cat').onclick = async () => {
+  const btnEnviarNegCat = document.getElementById('btn-enviar-neg-cat');
+  btnEnviarNegCat.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-oferta-cat').value || 0));
     const nombreDeseado = document.getElementById('inp-cat-nombre').value.trim() || catJug.nombre;
     const anios = clampNum(Number(document.getElementById('sel-cat-contrato').value || 3), 1, 4);
@@ -26473,52 +26969,52 @@ function abrirModalNegociarCatalogoJugador(catPlayerId, catClubCodigo) {
       return;
     }
 
-    const jornadaActual = Number(state.sala?.jornada_actual || 1);
-    const ofertaIdFinal = miPuja?.id || uuid();
-    if (miPuja) {
-      await db.actualizarPorId('ofertas_mercado', miPuja.id, {
-        monto_oferta: monto,
-        nombre_deseado: nombreDeseado,
-        anios_contrato: anios,
-        ultimo_emisor_club_id: miClub.id,
-        mensaje: `Puja internacional a ${catClub.nombre} (${formatoDinero(monto)})`,
-      });
-    } else {
-      await db.insertar('ofertas_mercado', {
-        id: ofertaIdFinal,
-        sala_id: state.sala.id,
-        jugador_id: null,
-        codigo_externo_jugador: codigoExt,
-        tipo_objetivo: 'CATALOGO',
-        club_origen_id: null,
-        club_ofertante_id: miClub.id,
-        ultimo_emisor_club_id: miClub.id,
-        monto_oferta: monto,
-        salario_ofrecido: calcularSalarioEsperado(catJug.media, catJug.edad),
-        contraoferta_monto: null,
-        nombre_deseado: nombreDeseado,
-        anios_contrato: anios,
-        estado: 'PENDIENTE',
-        jornada_creada: jornadaActual,
-        jornada_expira: jornadaActual + 1,
-        mensaje: `Puja internacional a ${catClub.nombre} (${formatoDinero(monto)})`,
-        created_at: new Date().toISOString(),
-      });
-    }
-    if (PERSONALIDADES[persDeseada]) {
-      await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-        cfg.personalidades_deseados_ofertas = {
-          ...(cfg.personalidades_deseados_ofertas || {}),
-          [ofertaIdFinal]: persDeseada,
-        };
-        return cfg;
-      });
-    }
-
-    cerrarModal();
-    state.mercadoSubtab = 'negociaciones';
-    await abrirSala(state.sala.id);
-    toast(`Oferta internacional enviada. Se resuelve al simular la fecha.`);
+    const formScope = `cat_${codigoExt}`;
+    await ejecutarAccionMercadoSegura(
+      btnEnviarNegCat,
+      miPuja ? 'Actualizar Oferta' : 'Enviar Oferta al Cierre',
+      async () => {
+        const jornadaActual = Number(state.sala?.jornada_actual || 1);
+        const claveIdem = obtenerClaveIdempotenciaOferta(miClub.id, codigoExt, 'CATALOGO', jornadaActual, { formScope });
+        const resUp = await upsertOfertaIdempotente(
+          {
+            sala_id: state.sala.id,
+            jugador_id: null,
+            codigo_externo_jugador: codigoExt,
+            tipo_objetivo: 'CATALOGO',
+            club_origen_id: null,
+            club_ofertante_id: miClub.id,
+            ultimo_emisor_club_id: miClub.id,
+            monto_oferta: monto,
+            salario_ofrecido: calcularSalarioEsperado(catJug.media, catJug.edad),
+            contraoferta_monto: null,
+            nombre_deseado: nombreDeseado,
+            anios_contrato: anios,
+            estado: 'PENDIENTE',
+            jornada_creada: jornadaActual,
+            jornada_expira: jornadaActual + 1,
+            mensaje: `Puja internacional a ${catClub.nombre} (${formatoDinero(monto)})`,
+            created_at: new Date().toISOString(),
+          },
+          { idPreferido: miPuja?.id || null, claveIdempotencia: claveIdem }
+        );
+        const ofertaIdFinal = resUp.id;
+        if (PERSONALIDADES[persDeseada]) {
+          await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+            cfg.personalidades_deseados_ofertas = {
+              ...(cfg.personalidades_deseados_ofertas || {}),
+              [ofertaIdFinal]: persDeseada,
+            };
+            return cfg;
+          });
+        }
+        cerrarModal();
+        state.mercadoSubtab = 'negociaciones';
+        await abrirSala(state.sala.id);
+        toast(`Oferta internacional enviada. Se resuelve al simular la fecha.`);
+      },
+      { formScope }
+    );
   };
 }
 
@@ -27568,31 +28064,47 @@ function abrirModalVentaJugador(jug, club, modoInicial = 'VENTA') {
         toast('Elegí un club humano válido.', 'error');
         return;
       }
-      btnOfrecerHum.disabled = true;
       const { pVal, condInput } = leerCondModalPub();
-      const ok = await ofrecerJugadorAClubHumano(jug, club, destClub, modoPubSel, pVal, condInput);
-      if (ok) {
-        cerrarModal();
-        state.tab = 'mercado';
-        state.mercadoSubtab = 'negociaciones';
-        await abrirSala(state.sala.id);
-        toast(`Propuesta directa de ${modoPubSel === 'PRESTAMO' ? 'Préstamo' : 'Venta'} enviada a ${destClub.nombre} (Mercado > Buscar > Pujas).`);
-      } else {
-        btnOfrecerHum.disabled = false;
-      }
+      const formScope = `directa_${jug.id}_${destClub.id}`;
+      await ejecutarAccionMercadoSegura(
+        btnOfrecerHum,
+        btnOfrecerHum.textContent,
+        async () => {
+          const ok = await ofrecerJugadorAClubHumano(jug, club, destClub, modoPubSel, pVal, condInput);
+          if (ok) {
+            cerrarModal();
+            state.tab = 'mercado';
+            state.mercadoSubtab = 'negociaciones';
+            await abrirSala(state.sala.id);
+            toast(`Propuesta directa de ${modoPubSel === 'PRESTAMO' ? 'Préstamo' : 'Venta'} enviada a ${destClub.nombre} (Mercado > Buscar > Pujas).`);
+          }
+          return ok;
+        },
+        { formScope }
+      );
     };
   }
   const btnPubConfirm = document.getElementById('btn-publicar-confirm-vidriera');
   if (btnPubConfirm) {
     btnPubConfirm.onclick = async () => {
-      btnPubConfirm.disabled = true;
       const { pVal, condInput } = leerCondModalPub();
-      await publicarJugadorVidriera(jug, club, modoPubSel, pVal, condInput);
-      cerrarModal();
-      state.tab = 'mercado';
-      state.mercadoSubtab = 'publicados';
-      await abrirSala(state.sala.id);
-      toast(`${jug.nombre} publicado en ${modoPubSel === 'PRESTAMO' ? 'Préstamo' : 'Venta'} (Esperando interesados) en Mercado > Publicados.`);
+      const formScope = `publicar_${jug.id}`;
+      await ejecutarAccionMercadoSegura(
+        btnPubConfirm,
+        btnPubConfirm.textContent,
+        async () => {
+          const ok = await publicarJugadorVidriera(jug, club, modoPubSel, pVal, condInput);
+          if (ok) {
+            cerrarModal();
+            state.tab = 'mercado';
+            state.mercadoSubtab = 'publicados';
+            await abrirSala(state.sala.id);
+            toast(`${jug.nombre} publicado en ${modoPubSel === 'PRESTAMO' ? 'Préstamo' : 'Venta'} (Esperando interesados) en Mercado > Publicados.`);
+          }
+          return ok;
+        },
+        { formScope }
+      );
     };
   }
 
@@ -30764,7 +31276,7 @@ function renderResumen() {
 
   const miClub = clubesArr.find((c) => c.id === state.miClubId) || null;
   const vivoActivo = isTransmisionEnVivoActiva(state.sala);
-  const tvCfg = state.sala?.config_competiciones?.transmision_vivo || null;
+  const tvCfg = obtenerVivoActualCfg(state.sala);
   const liveIdsSet = new Set(vivoActivo && Array.isArray(tvCfg?.partido_ids) ? tvCfg.partido_ids : []);
   const minVivo = vivoActivo ? obtenerMinutoEnVivo(state.sala) : 90;
   const enVivoSinFin = vivoActivo && minVivo < 90;
@@ -31815,8 +32327,9 @@ function renderResumen() {
   const btnFinRes = document.getElementById('btn-ir-finanzas-resumen');
   document.querySelectorAll('.btn-resp-correo-dt').forEach((b) => {
     b.onclick = async () => {
-      b.disabled = true;
-      await responderCorreoVestuarioDT(b.dataset.correoId, b.dataset.correoAcc);
+      const cid = b.dataset.correoId;
+      if (state.respondiendoCorreoIds && state.respondiendoCorreoIds[cid]) return;
+      await responderCorreoVestuarioDT(cid, b.dataset.correoAcc);
     };
   });
   if (btnFinRes) {
