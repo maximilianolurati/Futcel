@@ -4233,6 +4233,7 @@ const state = {
   misPartidas: [],
   vivoTimerId: null,
   vivoAutoAbiertaId: null,
+  vivoEnPantalla: null,
   finalizandoVivoLock: false,
   vivoPartidoIdx: 0,
   vivoSubTab: 'relato',
@@ -10288,7 +10289,126 @@ function abrirModalCopropiedadJugador(jugadorId, { modo = 'COMPRAR_PCT' } = {}) 
 // ============================================================================
 // MODO AUTOMÁTICO / VACACIONES, HORARIO PACTADO Y RELATO MINUTO A MINUTO EN VIVO
 // ============================================================================
+function estaVivoEnPantallaActivo() {
+  return Boolean(state.vivoEnPantalla && state.vivoEnPantalla.cerradoPorUsuario !== true);
+}
+
+function normalizarTextoVivo(txt) {
+  return String(txt || '').trim().toLowerCase();
+}
+
+function seleccionarIndicePartidoVivo(partidosTv, miClubId = state.miClubId, clubesList = state.clubes) {
+  const lista = Array.isArray(partidosTv) ? partidosTv.filter(Boolean) : [];
+  if (lista.length === 0) return 0;
+  const clubes = Array.isArray(clubesList) ? clubesList : [];
+  const miIdStr = miClubId !== null && miClubId !== undefined ? String(miClubId) : '';
+  const miClubObj = miIdStr ? clubes.find((c) => String(c?.id || '') === miIdStr) : null;
+  const miNombreNorm = normalizarTextoVivo(miClubObj?.nombre);
+  const humanosIdSet = new Set(clubes.filter((c) => c?.es_humano && c?.id !== undefined && c?.id !== null).map((c) => String(c.id)));
+  const humanosNombreSet = new Set(
+    clubes.filter((c) => c?.es_humano && c?.nombre).map((c) => normalizarTextoVivo(c.nombre))
+  );
+
+  // 1. Match por ID normalizado con String(...)
+  if (miIdStr) {
+    const idxPorId = lista.findIndex(
+      (m) => String(m?.local_id ?? '') === miIdStr || String(m?.visitante_id ?? '') === miIdStr
+    );
+    if (idxPorId >= 0) return idxPorId;
+  }
+
+  // 2. Fallback por nombre normalizado del club
+  if (miNombreNorm) {
+    const idxPorNombre = lista.findIndex(
+      (m) =>
+        normalizarTextoVivo(m?.local_nombre || m?.local) === miNombreNorm ||
+        normalizarTextoVivo(m?.visitante_nombre || m?.visitante) === miNombreNorm
+    );
+    if (idxPorNombre >= 0) return idxPorNombre;
+  }
+
+  // 3. Fallback si quedó libre o no jugó (ej. Copa): priorizar cualquier cruce entre clubes humanos
+  const idxDueloHumano = lista.findIndex((m) => {
+    const locH =
+      humanosIdSet.has(String(m?.local_id ?? '')) ||
+      humanosNombreSet.has(normalizarTextoVivo(m?.local_nombre || m?.local));
+    const visH =
+      humanosIdSet.has(String(m?.visitante_id ?? '')) ||
+      humanosNombreSet.has(normalizarTextoVivo(m?.visitante_nombre || m?.visitante));
+    return locH && visH;
+  });
+  if (idxDueloHumano >= 0) return idxDueloHumano;
+
+  // 4. Fallback obligatorio: partido principal (índice 0)
+  return 0;
+}
+
+function activarVivoEnPantallaMemoria({ partidos = [], tvCfg = null, esPretemporada = false, jornada = 1, temporada = 1 } = {}) {
+  const listaPartidos = Array.isArray(partidos) ? partidos.filter(Boolean) : [];
+  const nowMs = Date.now();
+  const baseInicio = Number(tvCfg?.inicio_ms || tvCfg?.iniciada_en_ms || nowMs);
+  const durMs = Math.max(1000, Number(tvCfg?.duracion_ms || 90000));
+  const idVivo = String(
+    tvCfg?.id || `${esPretemporada ? 'pre' : 'ofi'}_T${Number(temporada || 1)}_J${Number(jornada || 1)}_${baseInicio}`
+  );
+  const vivoObj = {
+    ...(tvCfg && typeof tvCfg === 'object' ? tvCfg : {}),
+    id: idVivo,
+    activa: true,
+    es_pretemporada: Boolean(esPretemporada),
+    temporada: Number(temporada || 1),
+    jornada: Number(jornada || 1),
+    minuto: 0,
+    minuto_inicial: 0,
+    inicio_ms: baseInicio,
+    iniciada_en_ms: baseInicio,
+    duracion_ms: durMs,
+    partido_ids: listaPartidos.map((p) => String(p?.id ?? '')).filter(Boolean),
+    partidos: listaPartidos,
+    ...(esPretemporada ? { pretemporada_partidos: listaPartidos } : {}),
+    finalizadoVisual: false,
+    cerradoPorUsuario: false,
+  };
+  state.vivoEnPantalla = vivoObj;
+  state.vivoAutoAbiertaId = idVivo;
+  if (state.sala && typeof state.sala === 'object') {
+    const cfg = state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object'
+      ? { ...state.sala.config_competiciones }
+      : {};
+    const cfgPersist = {
+      id: vivoObj.id,
+      activa: true,
+      es_pretemporada: vivoObj.es_pretemporada,
+      temporada: vivoObj.temporada,
+      jornada: vivoObj.jornada,
+      minuto_inicial: 0,
+      inicio_ms: vivoObj.inicio_ms,
+      iniciada_en_ms: vivoObj.iniciada_en_ms,
+      duracion_ms: vivoObj.duracion_ms,
+      partido_ids: vivoObj.partido_ids,
+      ...(esPretemporada ? { pretemporada_partidos: listaPartidos } : {}),
+    };
+    cfg.vivo_actual = cfgPersist;
+    cfg.transmision_vivo = cfgPersist;
+    state.sala.config_competiciones = cfg;
+  }
+  state.vivoPartidoIdx = seleccionarIndicePartidoVivo(listaPartidos, state.miClubId, state.clubes);
+  state.tab = 'resumen';
+  state.inicioSubtab = 'pretemporada_vivo';
+  state.vivoSubTab = 'relato';
+  if (state.vivoTimerId) {
+    clearInterval(state.vivoTimerId);
+    state.vivoTimerId = null;
+  }
+  renderizarTodo();
+  abrirModalTransmisionEnVivo();
+  return vivoObj;
+}
+
 function obtenerVivoActualCfg(sala = state.sala) {
+  if (estaVivoEnPantallaActivo() && (!sala || !state.sala || String(sala.id || '') === String(state.sala.id || ''))) {
+    return state.vivoEnPantalla;
+  }
   const cfg = sala?.config_competiciones;
   if (!cfg || typeof cfg !== 'object') return null;
   return cfg.vivo_actual || cfg.transmision_vivo || null;
@@ -10356,6 +10476,9 @@ async function liberarCandadoAvanceSala(salaId) {
 }
 
 function isTransmisionEnVivoActiva(sala = state.sala) {
+  if (estaVivoEnPantallaActivo() && (!sala || !state.sala || String(sala.id || '') === String(state.sala.id || ''))) {
+    return true;
+  }
   const tv = obtenerVivoActualCfg(sala);
   if (!tv || tv.activa === false) return false;
   const inicioMs = Number(tv.inicio_ms || tv.iniciada_en_ms || 0);
@@ -10377,6 +10500,7 @@ function obtenerIdTransmisionEnVivo(sala = state.sala) {
 
 function obtenerMinutoEnVivo(sala = state.sala) {
   const tv = obtenerVivoActualCfg(sala);
+  if (tv && tv.finalizadoVisual === true) return 90;
   const inicioMs = Number(tv?.inicio_ms || tv?.iniciada_en_ms || 0);
   if (!tv || !inicioMs) return 90;
   const elapsed = Math.max(0, Date.now() - inicioMs);
@@ -10386,11 +10510,42 @@ function obtenerMinutoEnVivo(sala = state.sala) {
 }
 
 function activarVistaYModalTransmisionEnVivo({ forzarApertura = false } = {}) {
-  if (!state.sala || !isTransmisionEnVivoActiva(state.sala)) return false;
+  if (!state.sala) return false;
+  const activoMemoria = estaVivoEnPantallaActivo();
+  if (!activoMemoria && !isTransmisionEnVivoActiva(state.sala)) return false;
+  const tvCfg = obtenerVivoActualCfg(state.sala);
   const tvId = obtenerIdTransmisionEnVivo(state.sala);
   const modalAbierto = Boolean(document.getElementById('modal-root') && !document.getElementById('modal-root').classList.contains('hidden'));
   if (tvId && state.vivoAutoAbiertaId === tvId) {
     if (!forzarApertura || modalAbierto) return false;
+  }
+  if (!activoMemoria && tvCfg) {
+    const partidosBase = Array.isArray(state.partidos) ? state.partidos : [];
+    const esPre = Boolean(tvCfg.es_pretemporada && Array.isArray(tvCfg.pretemporada_partidos) && tvCfg.pretemporada_partidos.length > 0);
+    const idSet = new Set((Array.isArray(tvCfg.partido_ids) ? tvCfg.partido_ids : []).map((x) => String(x)));
+    const partidosRes = esPre
+      ? tvCfg.pretemporada_partidos.filter(Boolean)
+      : partidosBase.filter((p) => p && idSet.has(String(p.id)));
+    const partidosFallback =
+      partidosRes.length > 0
+        ? partidosRes
+        : partidosBase.filter(
+            (p) =>
+              p &&
+              Number(p.temporada || 1) === Number(tvCfg.temporada || state.sala?.temporada_actual || 1) &&
+              Number(p.jornada || 0) === Number(tvCfg.jornada || 0)
+          );
+    if (partidosFallback.length > 0) {
+      return Boolean(
+        activarVivoEnPantallaMemoria({
+          partidos: partidosFallback,
+          tvCfg,
+          esPretemporada: esPre,
+          jornada: tvCfg.jornada || state.sala?.jornada_actual || 1,
+          temporada: tvCfg.temporada || state.sala?.temporada_actual || 1,
+        })
+      );
+    }
   }
   state.vivoAutoAbiertaId = tvId || `vivo_${Date.now()}`;
   state.tab = 'resumen';
@@ -11441,6 +11596,10 @@ async function finalizarTransmisionEnVivo() {
       state.vivoTimerId = null;
     }
     const tvSnap = obtenerVivoActualCfg(state.sala);
+    if (state.vivoEnPantalla) {
+      state.vivoEnPantalla = { ...state.vivoEnPantalla, cerradoPorUsuario: true, activa: false };
+    }
+    state.vivoEnPantalla = null;
     await generarYGuardarCierresDesdeTransmision(tvSnap);
     await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
       if (cfg.transmision_vivo) {
@@ -11865,20 +12024,38 @@ function abrirModalTransmisionEnVivo() {
 
   const partidosBase = Array.isArray(state.partidos) ? state.partidos : [];
   const esPre = Boolean(tv.es_pretemporada && Array.isArray(tv.pretemporada_partidos) && tv.pretemporada_partidos.length > 0);
-  const partidosTv = esPre
-    ? tv.pretemporada_partidos.filter(Boolean)
-    : (Array.isArray(tv.partido_ids) ? tv.partido_ids : [])
-        .map((id) => partidosBase.find((p) => p && p.id === id))
+  const partidosMemoria = estaVivoEnPantallaActivo() && Array.isArray(state.vivoEnPantalla?.partidos)
+    ? state.vivoEnPantalla.partidos.filter(Boolean)
+    : [];
+  let partidosTv = partidosMemoria;
+  if (partidosTv.length === 0) {
+    if (esPre) {
+      partidosTv = tv.pretemporada_partidos.filter(Boolean);
+    } else {
+      const idStrs = (Array.isArray(tv.partido_ids) ? tv.partido_ids : []).map((x) => String(x));
+      const porId = idStrs
+        .map((idStr) => partidosBase.find((p) => p && String(p.id) === idStr))
         .filter(Boolean);
+      partidosTv =
+        porId.length > 0
+          ? porId
+          : partidosBase.filter(
+              (p) =>
+                p &&
+                Number(p.temporada || 1) === Number(tv.temporada || state.sala?.temporada_actual || 1) &&
+                Number(p.jornada || 0) === Number(tv.jornada || 0)
+            );
+    }
+  }
   if (partidosTv.length === 0) {
     mostrarFallbackVivoError(new Error('No hay partidos cargados para esta transmisión todavía. Verificá tu conexión y volvé a Resumen.'));
     return;
   }
 
-  // Priorizar partido del usuario al abrir
+  // Priorizar partido del usuario (ID normalizado String, luego nombre, luego duelo humano, luego índice 0)
   if (state.vivoPartidoIdx >= partidosTv.length) state.vivoPartidoIdx = 0;
-  const idxMio = partidosTv.findIndex((m) => m.local_id === state.miClubId || m.visitante_id === state.miClubId);
-  if (idxMio >= 0 && !state.vivoTimerId) state.vivoPartidoIdx = idxMio;
+  const idxPrioritario = seleccionarIndicePartidoVivo(partidosTv, state.miClubId, state.clubes);
+  if (!state.vivoTimerId) state.vivoPartidoIdx = idxPrioritario;
 
   const clubMap = new Map(state.clubes.map((c) => [c.id, c]));
   const compMap = new Map(state.competiciones.map((c) => [c.id, c]));
@@ -11914,7 +12091,7 @@ function abrirModalTransmisionEnVivo() {
   const renderVivo = () => {
     try {
     const minAct = obtenerMinutoEnVivo();
-    const terminado = minAct >= 90 || !isTransmisionEnVivoActiva();
+    const terminado = minAct >= 90 || Boolean(state.vivoEnPantalla?.finalizadoVisual) || !isTransmisionEnVivoActiva();
     const m = partidosTv[state.vivoPartidoIdx] || partidosTv[0];
     if (!m) {
       mostrarFallbackVivoError(new Error('Partido no encontrado en la lista en vivo.'));
@@ -12461,9 +12638,24 @@ function abrirModalTransmisionEnVivo() {
     }
 
     document.getElementById('btn-vivo-saltar').onclick = async (e) => {
-      e.currentTarget.disabled = true;
+      const btn = e.currentTarget;
+      btn.disabled = true;
       state.vivoLlamadoAbierto = false;
-      await finalizarTransmisionEnVivo();
+      const minNowBtn = obtenerMinutoEnVivo();
+      const yaTerminado = minNowBtn >= 90 || Boolean(state.vivoEnPantalla?.finalizadoVisual);
+      if (yaTerminado) {
+        await finalizarTransmisionEnVivo();
+        return;
+      }
+      if (state.vivoTimerId) {
+        clearInterval(state.vivoTimerId);
+        state.vivoTimerId = null;
+      }
+      if (state.vivoEnPantalla) {
+        state.vivoEnPantalla = { ...state.vivoEnPantalla, finalizadoVisual: true, minuto: 90 };
+      }
+      generarYGuardarCierresDesdeTransmision(obtenerVivoActualCfg(state.sala) || tv).catch(() => {});
+      renderVivo();
     };
   };
 
@@ -12488,14 +12680,19 @@ function abrirModalTransmisionEnVivo() {
     if (state.vivoLlamadoAbierto && !obtenerVentanaLlamadoDT(minNow)) {
       state.vivoLlamadoAbierto = false;
     }
-    renderVivo();
-    if (minNow >= 90 && state.vivoTimerId) {
-      clearInterval(state.vivoTimerId);
-      state.vivoTimerId = null;
-      finalizarTransmisionEnVivo().catch(() => {
-        generarYGuardarCierresDesdeTransmision(tv).catch(() => {});
-      });
+    if (minNow >= 90) {
+      if (state.vivoEnPantalla) {
+        state.vivoEnPantalla = { ...state.vivoEnPantalla, finalizadoVisual: true, minuto: 90 };
+      }
+      if (state.vivoTimerId) {
+        clearInterval(state.vivoTimerId);
+        state.vivoTimerId = null;
+      }
+      generarYGuardarCierresDesdeTransmision(obtenerVivoActualCfg(state.sala) || tv).catch(() => {});
+      renderVivo();
+      return;
     }
+    renderVivo();
   }, 1000);
 }
 
@@ -13287,6 +13484,24 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
       calNuevo.tipo_dia = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones).tipo;
       await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
         cfg.calendario = calNuevo;
+        if (estaVivoEnPantallaActivo()) {
+          const vp = state.vivoEnPantalla;
+          const cfgVivoPersist = {
+            id: vp.id,
+            activa: true,
+            es_pretemporada: Boolean(vp.es_pretemporada),
+            temporada: Number(vp.temporada || 1),
+            jornada: Number(vp.jornada || 1),
+            minuto_inicial: 0,
+            inicio_ms: vp.inicio_ms,
+            iniciada_en_ms: vp.iniciada_en_ms,
+            duracion_ms: vp.duracion_ms,
+            partido_ids: vp.partido_ids,
+            ...(vp.es_pretemporada && Array.isArray(vp.partidos) ? { pretemporada_partidos: vp.partidos } : {}),
+          };
+          cfg.vivo_actual = cfgVivoPersist;
+          cfg.transmision_vivo = cfgVivoPersist;
+        }
         return cfg;
       });
       if (state.sala.config_competiciones) state.sala.config_competiciones.calendario = calNuevo;
@@ -13306,7 +13521,7 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         }
       }
       if (motivo) toast(motivo);
-      if (isTransmisionEnVivoActiva(state.sala)) {
+      if (!estaVivoEnPantallaActivo() && isTransmisionEnVivoActiva(state.sala)) {
         activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
       }
       return true;
@@ -13514,9 +13729,9 @@ function iniciarRelojSala() {
       lblCalRest.textContent = formatearRestanteHorario(cal.proximo_tick_en);
     }
     const lblVivo = document.getElementById('lbl-en-vivo-min');
-    if (lblVivo && isTransmisionEnVivoActiva(state.sala)) {
+    if (lblVivo && (estaVivoEnPantallaActivo() || isTransmisionEnVivoActiva(state.sala))) {
       lblVivo.textContent = `${obtenerMinutoEnVivo(state.sala)}' / 90'`;
-    } else if (lblVivo && !isTransmisionEnVivoActiva(state.sala) && !usuarioTieneControlAbierto()) {
+    } else if (lblVivo && !estaVivoEnPantallaActivo() && !isTransmisionEnVivoActiva(state.sala) && !usuarioTieneControlAbierto()) {
       renderResumen();
     }
     const tsTick = cal.proximo_tick_en ? Date.parse(cal.proximo_tick_en) : NaN;
@@ -15185,6 +15400,7 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
     if (updatesJugadores.length > 0) await db.actualizarLote('jugadores', updatesJugadores, salaId);
     if (movimientosNuevos.length > 0) await db.insertar('movimientos_financieros', movimientosNuevos);
 
+    let vivoPreRef = null;
     await guardarConfigCompeticionesSala(salaId, (cfg) => {
       const prevT = cfg.pretemporada_torneos && typeof cfg.pretemporada_torneos === 'object' ? { ...cfg.pretemporada_torneos } : {};
       prevT[tempAct] = torneosTemp;
@@ -15211,23 +15427,29 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
         duracion_ms: 90000,
         pretemporada_partidos: partidosEnVivoPre,
       };
+      vivoPreRef = vivoPreObj;
       cfg.vivo_actual = vivoPreObj;
       cfg.transmision_vivo = vivoPreObj;
       cfg.avanzando_lock_hasta = null;
       return cfg;
     });
 
-    await abrirSala(salaId);
+    activarVivoEnPantallaMemoria({
+      partidos: partidosEnVivoPre,
+      tvCfg: vivoPreRef,
+      esPretemporada: true,
+      jornada: jPre,
+      temporada: tempAct,
+    });
     toast(
       terminoPretemporada
         ? `Final de Pretemporada (J5/5) en vivo. Al terminar pasa a la Jornada 1 Oficial.`
         : `Pretemporada Jornada ${jPre}/5 en vivo (90 minutos en 90 segundos)`
     );
-    if (isTransmisionEnVivoActiva(state.sala)) {
-      activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
-    }
   } finally {
-    await liberarCandadoAvanceSala(salaId);
+    if (!estaVivoEnPantallaActivo()) {
+      await liberarCandadoAvanceSala(salaId);
+    }
     state.autoSimEnCurso = false;
     if (!lockYaAdquirido) state.avanceEnCursoLock = false;
   }
@@ -17618,7 +17840,21 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
     participantes: dedup.participantes,
   });
 
-  state.sala = mundo.sala;
+  const vivoProtegido = estaVivoEnPantallaActivo();
+  if (vivoProtegido && desdeRealtime) {
+    return;
+  }
+  const salaSiguiente = mundo.sala;
+  if (vivoProtegido && salaSiguiente && typeof salaSiguiente === 'object') {
+    const vp = state.vivoEnPantalla;
+    const cfgNext = salaSiguiente.config_competiciones && typeof salaSiguiente.config_competiciones === 'object'
+      ? { ...salaSiguiente.config_competiciones }
+      : {};
+    cfgNext.vivo_actual = vp;
+    cfgNext.transmision_vivo = vp;
+    salaSiguiente.config_competiciones = cfgNext;
+  }
+  state.sala = salaSiguiente;
   state.competiciones = dedup.competiciones;
   state.clubes = reparados.clubes;
   state.participantes = reparados.participantes;
@@ -17685,10 +17921,10 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
 
   suscribirRealtimeSala(salaId);
   iniciarRelojSala();
-  if (desdeRealtime && usuarioTieneControlAbierto()) {
+  if (desdeRealtime && (usuarioTieneControlAbierto() || estaVivoEnPantallaActivo())) {
     state.pendienteRenderRealtime = true;
     actualizarStripEstadoUsuariosDOM();
-    programarFlushRenderRealtime();
+    if (!estaVivoEnPantallaActivo()) programarFlushRenderRealtime();
   } else {
     state.pendienteRenderRealtime = false;
     renderizarTodo();
@@ -17702,7 +17938,7 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
     }
   }
   // Si hay una transmisión en vivo nueva (disparo manual o por horario pactado), abrir Inicio → Pretemp. / Vivo y el cuadro desde minuto 0
-  if (isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90) {
+  if (!estaVivoEnPantallaActivo() && isTransmisionEnVivoActiva(state.sala) && obtenerMinutoEnVivo(state.sala) < 90) {
     activarVistaYModalTransmisionEnVivo();
   }
   // Registrar ingreso humano para el freno automático por inactividad y plus diario (solo al entrar, NUNCA en eventos Realtime)
@@ -17816,9 +18052,10 @@ function suscribirRealtimeSala(salaId) {
   if (state.realtimeChannel) sbClient.removeChannel(state.realtimeChannel);
   const recargarSalaActiva = () => {
     if (state.sala?.id !== salaId) return;
+    if (estaVivoEnPantallaActivo()) return;
     if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
     realtimeDebounceTimer = setTimeout(() => {
-      if (state.sala?.id === salaId && !state.autoSimEnCurso) {
+      if (state.sala?.id === salaId && !state.autoSimEnCurso && !estaVivoEnPantallaActivo()) {
         abrirSala(salaId, { desdeRealtime: true });
       }
     }, 350);
@@ -21709,6 +21946,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     return;
   }
 
+  let actualizacionSalaConfirmada = false;
   try {
   // Filtrar estrictamente a una sola jornada (evita encadenar fechas si vinieran partidos mezclados)
   const jornadaObjetivoSim = Math.min(...partidosASimular.map((p) => Number(p?.jornada || jornadaActual)));
@@ -23159,24 +23397,26 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
 
   let cambioConfigVivo = false;
+  let vivoOfiObjLocal = null;
+  let jornadaJugadaLocal = jornadaActual || 1;
   if (recargarUI) {
-    const jornadaJugada = loteFinalSim[0]?.jornada || jornadaActual || 1;
+    jornadaJugadaLocal = loteFinalSim[0]?.jornada || jornadaActual || 1;
     cfgSalaAct.horario_proxima_fecha = null;
     const nowMsOfi = Date.now();
-    const vivoOfiObj = {
+    vivoOfiObjLocal = {
       id: uuid(),
       activa: true,
       es_pretemporada: false,
       temporada: mundoPost.sala.temporada_actual,
-      jornada: jornadaJugada,
+      jornada: jornadaJugadaLocal,
       minuto_inicial: 0,
       inicio_ms: nowMsOfi,
       iniciada_en_ms: nowMsOfi,
       duracion_ms: 90000,
-      partido_ids: actualizadosPartidos.map((p) => p.id),
+      partido_ids: actualizadosPartidos.map((p) => String(p.id)),
     };
-    cfgSalaAct.vivo_actual = vivoOfiObj;
-    cfgSalaAct.transmision_vivo = vivoOfiObj;
+    cfgSalaAct.vivo_actual = vivoOfiObjLocal;
+    cfgSalaAct.transmision_vivo = vivoOfiObjLocal;
     cfgSalaAct.avanzando_lock_hasta = null;
     mundoPost.sala.config_competiciones = cfgSalaAct;
     cambioConfigVivo = true;
@@ -23187,6 +23427,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   const hayCambiosConfigSala =
     cambioLesiones || cambioSusp || cambioConfigVivo || cambioSalonFama || cambioPrestamosLote || cambioRivalidades || cambioCampeonLiga || true;
 
+  // UNA sola escritura en salas que persiste jornada_actual y config_competiciones.vivo_actual juntos (y libera el candado).
   if (partidosPendientesTotales.length === 0) {
     await db.actualizarPorId(
       'salas',
@@ -23198,6 +23439,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       null,
       { jornada_actual: jornadaActual }
     );
+    actualizacionSalaConfirmada = true;
   } else {
     await db.actualizarPorId(
       'salas',
@@ -23210,8 +23452,29 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       null,
       { jornada_actual: jornadaActual }
     );
+    actualizacionSalaConfirmada = true;
   }
-  await liberarCandadoAvanceSala(salaIdSim);
+
+  // Fuente única de verdad en memoria: abrir el vivo INMEDIATAMENTE con los partidos recién simulados,
+  // sin esperar a ofertas, eventos, Fecha FIFA ni refetches que puedan pisar el estado.
+  if (recargarUI && vivoOfiObjLocal) {
+    const porIdAct = new Map(actualizadosPartidos.map((p) => [String(p.id), p]));
+    state.partidos = (Array.isArray(state.partidos) ? state.partidos : []).map((p) =>
+      p && porIdAct.has(String(p.id)) ? porIdAct.get(String(p.id)) : p
+    );
+    state.sala = {
+      ...state.sala,
+      ...(partidosPendientesTotales.length === 0 ? { fase_estado: 'FIN_TEMPORADA' } : { jornada_actual: siguienteJornada, fase_estado: 'EN_CURSO' }),
+      config_competiciones: cfgSalaAct,
+    };
+    activarVivoEnPantallaMemoria({
+      partidos: actualizadosPartidos,
+      tvCfg: vivoOfiObjLocal,
+      esPretemporada: false,
+      jornada: jornadaJugadaLocal,
+      temporada: mundoPost.sala.temporada_actual,
+    });
+  }
 
   // 3. Resolver ofertas simultáneas (Libres/CPU) y expirar ofertas Humano vs Humano tras 2 fechas
   await resolverOfertasMercadoEnJornada(siguienteJornada, mercadoNotifsMiClub);
@@ -23239,7 +23502,9 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
 
   if (recargarUI) {
-    await abrirSala(state.sala.id);
+    if (!estaVivoEnPantallaActivo()) {
+      await abrirSala(state.sala.id);
+    }
     if (obrasCompletadasMiClub.length > 0) {
       toast(`Obra finalizada en estadio: ${obrasCompletadasMiClub.join(', ')}`);
     }
@@ -23261,7 +23526,9 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     state.ofertas = refrescado.ofertas_mercado || refrescado.ofertas_fichajes || [];
   }
   } finally {
-    await liberarCandadoAvanceSala(salaIdSim);
+    if (!actualizacionSalaConfirmada) {
+      await liberarCandadoAvanceSala(salaIdSim);
+    }
   }
 }
 
@@ -31498,9 +31765,6 @@ function renderResumen() {
           <h3 class="font-display text-xl font-bold text-white">Relato Minuto a Minuto en Simultáneo</h3>
           <p class="text-xs text-slate-300">Seguí el Mapa de Calor, xG y llamá al DT en las ventanas 40'–55' y 60'–78'.</p>
         </div>
-        <button id="btn-ver-vivo-resumen" type="button" class="min-h-[44px] px-4 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold shrink-0">
-          Ver Transmisión →
-        </button>
       </div>`
     : '';
 
@@ -32439,9 +32703,6 @@ function renderResumen() {
   }
   const btnCambiarClub = document.getElementById('btn-cambiar-club');
   if (btnCambiarClub) btnCambiarClub.onclick = abrirModalSeleccionClub;
-
-  const btnVerVivo = document.getElementById('btn-ver-vivo-resumen');
-  if (btnVerVivo) btnVerVivo.onclick = () => abrirModalTransmisionEnVivo();
 
   const btnToggleListo = document.getElementById('btn-toggle-listo');
   if (btnToggleListo) btnToggleListo.onclick = async () => { btnToggleListo.disabled = true; await toggleListoJornada(); };
