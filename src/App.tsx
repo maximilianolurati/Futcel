@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { Component, type ErrorInfo, type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, startTransition, useEffect, useMemo, useRef, useState } from 'react';
 
 // ============================================================================
 // CACHÉ EN MEMORIA A NIVEL DE MÓDULO PARA ARCHIVOS ESTÁTICOS
@@ -2120,6 +2120,75 @@ export function filtrarPayloadClubColumnasReales(
   return { payload, extras, hayExtras };
 }
 
+export const CAMPOS_DETALLE_OFERTA_MERCADO = new Set([
+  'clave_idempotencia',
+  'rol_prometido',
+  'incentivos_contrato',
+  'clausula_recompra',
+  'porcentaje_pase',
+  'duracion_anios',
+  'contrato_vence_en',
+  'respuesta_chat',
+  'es_clausula',
+]);
+
+const COLUMNAS_JSON_OFERTA_CANDIDATAS = ['condiciones', 'detalle', 'metadata', 'condiciones_oferta', 'datos'] as const;
+
+export function filtrarPayloadOfertaMercadoColumnasReales(
+  columnasReales: Iterable<string> | null | undefined,
+  rawPayload: Record<string, unknown>,
+  extrasPrev?: Record<string, unknown> | null
+): { payload: Record<string, unknown>; extras: Record<string, unknown>; colJsonDestino: string | null } {
+  const allowedSet = columnasReales ? new Set(columnasReales) : null;
+  const colJsonDestino =
+    COLUMNAS_JSON_OFERTA_CANDIDATAS.find((col) => Boolean(allowedSet && allowedSet.has(col))) || null;
+  const payload: Record<string, unknown> = {};
+  const extras: Record<string, unknown> = { ...(extrasPrev || {}) };
+
+  for (const [k, v] of Object.entries(rawPayload || {})) {
+    if (k === '_salaScope' || v === undefined) continue;
+    if (CAMPOS_DETALLE_OFERTA_MERCADO.has(k)) {
+      if (v !== null && v !== '') extras[k] = v;
+      continue;
+    }
+    if (k === 'condiciones' || k === 'detalle' || k === 'metadata' || k === 'condiciones_oferta' || k === 'datos') {
+      if (v && typeof v === 'object') Object.assign(extras, v as Record<string, unknown>);
+      continue;
+    }
+    if (!allowedSet || allowedSet.has(k) || k === 'id') {
+      payload[k] = v;
+    } else if (v !== null && v !== '') {
+      extras[k] = v;
+    }
+  }
+
+  if (colJsonDestino && Object.keys(extras).length > 0) {
+    payload[colJsonDestino] = extras;
+  }
+  return { payload, extras, colJsonDestino };
+}
+
+export function formatearErrorMercadoSupabase(err: unknown): string | null {
+  if (!err || typeof err !== 'object') return null;
+  const e = err as { status?: number; statusCode?: number; code?: string; message?: string; details?: string };
+  const status = Number(e.status ?? e.statusCode ?? 0);
+  const code = String(e.code ?? '');
+  const esValidacion =
+    status === 400 ||
+    status === 422 ||
+    code === 'PGRST204' ||
+    code === '42703' ||
+    code === '23502' ||
+    code === '23503' ||
+    code === '23505' ||
+    code === '23514' ||
+    code === '22P02';
+  if (!esValidacion) return null;
+  const msg = String(e.message || '').trim();
+  const details = String(e.details || '').trim();
+  return [`Error Supabase (${status || code})${msg ? `: ${msg}` : ''}`, details].filter(Boolean).join(' · ');
+}
+
 export function PanelVivoSeguro({
   vivo,
   mapaCalor,
@@ -2535,6 +2604,8 @@ export function PanelInicioSeguro({
 export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGateProps) {
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
+  const [compSubTab, setCompSubTab] = useState<'tabla' | 'fixture' | 'estadisticas' | 'salon_fama'>('tabla');
+  const [competicionActivaId, setCompeticionActivaId] = useState<string>('');
   const [inicioSubtab, setInicioSubtab] = useState<'resumen' | 'pretemporada_vivo' | 'correos_dt'>('resumen');
   const [toastPresencia, setToastPresencia] = useState<string | null>(null);
   const [enviandoOferta, setEnviandoOferta] = useState<boolean>(false);
@@ -2559,6 +2630,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   const [mercadoBusquedaDebounced, setMercadoBusquedaDebounced] = useState<string>('');
   const [mercadoFiltroPos, setMercadoFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
   const [mercadoOrden, setMercadoOrden] = useState<'media_desc' | 'valor_asc' | 'edad_asc'>('media_desc');
+  const [mercadoSubtab, setMercadoSubtab] = useState<'todos' | 'libres'>('todos');
   const [mercadoPagina, setMercadoPagina] = useState<number>(1);
   const presenciaVerificadaRef = useRef<Set<string>>(new Set());
   const avanceEnCursoRef = useRef<boolean>(false);
@@ -2607,6 +2679,68 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     const rows = Array.isArray(inicioDatos?.estadisticas_torneo) ? inicioDatos.estadisticas_torneo : [];
     return rows.slice().sort((a, b) => Number(b?.goles || 0) - Number(a?.goles || 0) || Number(b?.asistencias || 0) - Number(a?.asistencias || 0));
   }, [inicioDatos?.estadisticas_torneo]);
+
+  // Torneos: calcular únicamente la competición seleccionada y la sub-pestaña visible.
+  const competicionesDisponiblesMemo = useMemo(() => {
+    if (tab !== 'competiciones') return [] as Array<{ id: string; nombre: string }>;
+    const vistas = new Map<string, string>();
+    const cal = Array.isArray(inicioDatos?.mi_calendario) ? inicioDatos.mi_calendario : [];
+    for (const item of cal) {
+      const nombre = String(item?.comp_nombre || '').trim();
+      const id = nombre.toLowerCase();
+      if (id && !vistas.has(id)) vistas.set(id, nombre);
+    }
+    const cierres = Array.isArray(inicioDatos?.cierres_competiciones) ? inicioDatos.cierres_competiciones : [];
+    for (const c of cierres) {
+      const nombre = String(c?.competicion_nombre || c?.competicion_id || '').trim();
+      const id = String(c?.competicion_id || nombre).trim().toLowerCase();
+      if (id && !vistas.has(id)) vistas.set(id, nombre);
+    }
+    if (vistas.size === 0) {
+      vistas.set('primera_division', 'Primera División');
+    }
+    return Array.from(vistas.entries()).map(([id, nombre]) => ({ id, nombre }));
+  }, [tab, inicioDatos?.mi_calendario, inicioDatos?.cierres_competiciones]);
+
+  const competicionSeleccionadaMemo = useMemo(() => {
+    if (tab !== 'competiciones' || competicionesDisponiblesMemo.length === 0) return null;
+    return (
+      competicionesDisponiblesMemo.find((c) => c.id === competicionActivaId) ||
+      competicionesDisponiblesMemo[0]
+    );
+  }, [tab, competicionesDisponiblesMemo, competicionActivaId]);
+
+  const torneosTablaMemo = useMemo(() => {
+    if (tab !== 'competiciones' || compSubTab !== 'tabla' || !competicionSeleccionadaMemo) return [];
+    return tablaPosicionesMemo;
+  }, [tab, compSubTab, competicionSeleccionadaMemo, tablaPosicionesMemo]);
+
+  const torneosFixtureMemo = useMemo(() => {
+    if (tab !== 'competiciones' || compSubTab !== 'fixture' || !competicionSeleccionadaMemo) return [];
+    const cal = Array.isArray(inicioDatos?.mi_calendario) ? inicioDatos.mi_calendario : [];
+    const targetId = competicionSeleccionadaMemo.id;
+    const filtrados = cal.filter((item) => {
+      const itemId = String(item?.comp_nombre || '').trim().toLowerCase();
+      return !itemId || itemId === targetId;
+    });
+    return filtrados.slice().sort((a, b) => Number(a?.jornada || 0) - Number(b?.jornada || 0));
+  }, [tab, compSubTab, competicionSeleccionadaMemo, inicioDatos?.mi_calendario]);
+
+  const torneosEstadisticasMemo = useMemo(() => {
+    if (tab !== 'competiciones' || compSubTab !== 'estadisticas' || !competicionSeleccionadaMemo) return [];
+    return estadisticasTorneoMemo;
+  }, [tab, compSubTab, competicionSeleccionadaMemo, estadisticasTorneoMemo]);
+
+  const torneosSalonFamaMemo = useMemo(() => {
+    if (tab !== 'competiciones' || compSubTab !== 'salon_fama' || !competicionSeleccionadaMemo) return [];
+    const cierres = Array.isArray(inicioDatos?.cierres_competiciones) ? inicioDatos.cierres_competiciones : [];
+    const targetId = competicionSeleccionadaMemo.id;
+    const filtrados = cierres.filter((c) => {
+      const cId = String(c?.competicion_id || c?.competicion_nombre || '').trim().toLowerCase();
+      return !cId || cId === targetId;
+    });
+    return filtrados.slice().sort((a, b) => Number(b?.temporada || 0) - Number(a?.temporada || 0));
+  }, [tab, compSubTab, competicionSeleccionadaMemo, inicioDatos?.cierres_competiciones]);
 
   const plantelConGrupoMemo = useMemo(() => {
     const base = Array.isArray(inicioDatos?.plantel_lista) ? inicioDatos.plantel_lista : [];
@@ -2667,10 +2801,16 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     });
   }, [plantelConGrupoMemo, plantelFiltroGrupo, plantelFiltroPos, plantelFiltroEdad, plantelOrden]);
 
+  const libresCountMemo = useMemo(() => {
+    const base = Array.isArray(inicioDatos?.mercado_lista) ? inicioDatos.mercado_lista : [];
+    return base.filter((j) => !j.club_id).length;
+  }, [inicioDatos?.mercado_lista]);
+
   const mercadoFiltradoMemo = useMemo(() => {
     const base = Array.isArray(inicioDatos?.mercado_lista) ? inicioDatos.mercado_lista : [];
     const q = mercadoBusquedaDebounced.trim().toLowerCase();
     const filtrados = base.filter((j) => {
+      if (mercadoSubtab === 'libres' && j.club_id) return false;
       if (mercadoFiltroPos !== 'TODOS' && j.posicion !== mercadoFiltroPos) return false;
       if (!q) return true;
       return (
@@ -2684,7 +2824,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       if (mercadoOrden === 'edad_asc') return a.edad - b.edad || b.media - a.media;
       return b.media - a.media || Number(a.valor || 0) - Number(b.valor || 0);
     });
-  }, [inicioDatos?.mercado_lista, mercadoBusquedaDebounced, mercadoFiltroPos, mercadoOrden]);
+  }, [inicioDatos?.mercado_lista, mercadoSubtab, mercadoBusquedaDebounced, mercadoFiltroPos, mercadoOrden]);
 
   const totalPaginasMercado = Math.max(1, Math.ceil(mercadoFiltradoMemo.length / MERCADO_PAGE_SIZE));
   const paginaMercadoActual = Math.max(1, Math.min(mercadoPagina, totalPaginasMercado));
@@ -2833,8 +2973,14 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       await params.enviar(clave);
       delete clavesIdempotenciaRef.current[params.formScope];
       return true;
-    } catch {
-      setAvisoRedMercado('Sin respuesta de red, reintentá');
+    } catch (err) {
+      const msgSupabase = formatearErrorMercadoSupabase(err);
+      if (msgSupabase) {
+        console.error('Error real de Supabase en oferta de mercado:', err);
+        setAvisoRedMercado(msgSupabase);
+      } else {
+        setAvisoRedMercado('Sin respuesta de red, reintentá');
+      }
       return false;
     } finally {
       enviandoOfertaRef.current = false;
@@ -2940,7 +3086,11 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
         </div>
         <nav className="hidden md:flex items-center gap-1">
           {(['resumen', 'plantilla', 'mercado', 'club', 'competiciones'] as const).map((t) => (
-            <button key={t} type="button" onClick={() => setTab(t)}>
+            <button
+              key={t}
+              type="button"
+              onClick={() => startTransition(() => setTab(t))}
+            >
               {t}
             </button>
           ))}
@@ -3004,7 +3154,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                   <button
                     key={st.id}
                     type="button"
-                    onClick={() => setPlantelSubtab(st.id)}
+                    onClick={() => startTransition(() => setPlantelSubtab(st.id))}
                     className={`shrink-0 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold ${
                       plantelSubtab === st.id
                         ? st.id === 'altas_cesiones'
@@ -3312,6 +3462,20 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
           ) : tab === 'mercado' ? (
             <div className="p-4 space-y-2">
               <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => { setMercadoSubtab('todos'); setMercadoPagina(1); })}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${mercadoSubtab === 'todos' ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                >
+                  Todos
+                </button>
+                <button
+                  type="button"
+                  onClick={() => startTransition(() => { setMercadoSubtab('libres'); setMercadoPagina(1); })}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${mercadoSubtab === 'libres' ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                >
+                  Libres ({libresCountMemo})
+                </button>
                 <input
                   type="search"
                   value={mercadoBusquedaInput}
@@ -3323,7 +3487,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                   <button
                     key={pos}
                     type="button"
-                    onClick={() => { setMercadoFiltroPos(pos); setMercadoPagina(1); }}
+                    onClick={() => startTransition(() => { setMercadoFiltroPos(pos); setMercadoPagina(1); })}
                     className={`px-2.5 py-1 rounded-lg text-xs ${mercadoFiltroPos === pos ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
                   >
                     {pos}
@@ -3331,7 +3495,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                 ))}
                 <button
                   type="button"
-                  onClick={() => { setMercadoOrden(mercadoOrden === 'media_desc' ? 'valor_asc' : 'media_desc'); setMercadoPagina(1); }}
+                  onClick={() => startTransition(() => { setMercadoOrden(mercadoOrden === 'media_desc' ? 'valor_asc' : 'media_desc'); setMercadoPagina(1); })}
                 >
                   {mercadoOrden}
                 </button>
@@ -3355,14 +3519,14 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                 <button
                   type="button"
                   disabled={paginaMercadoActual <= 1}
-                  onClick={() => setMercadoPagina((p) => Math.max(1, p - 1))}
+                  onClick={() => startTransition(() => setMercadoPagina((p) => Math.max(1, p - 1)))}
                 >
                   Anterior
                 </button>
                 <button
                   type="button"
                   disabled={paginaMercadoActual >= totalPaginasMercado}
-                  onClick={() => setMercadoPagina((p) => Math.min(totalPaginasMercado, p + 1))}
+                  onClick={() => startTransition(() => setMercadoPagina((p) => Math.min(totalPaginasMercado, p + 1)))}
                 >
                   Siguiente
                 </button>
@@ -3388,6 +3552,113 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
               <button type="button" onClick={() => void responderCorreoDTOptimista(correosLocal[0]?.id || '', 'ANIMAR')}>
                 Animar
               </button>
+            </div>
+          ) : tab === 'competiciones' ? (
+            <div className="p-4 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#141d2b] p-2.5">
+                <select
+                  aria-label="Seleccionar competición"
+                  value={competicionSeleccionadaMemo?.id || ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    startTransition(() => setCompeticionActivaId(nextId));
+                  }}
+                  className="min-h-[40px] flex-1 rounded-lg border border-white/15 bg-black/30 px-3 text-xs font-semibold text-white"
+                >
+                  {competicionesDisponiblesMemo.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.nombre}
+                    </option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-4 gap-1 rounded-lg bg-black/25 p-1">
+                  {([
+                    { k: 'tabla', lbl: 'Tabla' },
+                    { k: 'fixture', lbl: 'Fixture' },
+                    { k: 'estadisticas', lbl: 'Estadísticas' },
+                    { k: 'salon_fama', lbl: 'Salón Fama' },
+                  ] as const).map((st) => (
+                    <button
+                      key={st.k}
+                      type="button"
+                      onClick={() => startTransition(() => setCompSubTab(st.k))}
+                      className={`min-h-[36px] rounded-md px-2.5 text-[11px] font-semibold transition-colors ${
+                        compSubTab === st.k
+                          ? 'bg-emerald-600 text-white'
+                          : 'text-slate-300 hover:text-white'
+                      }`}
+                    >
+                      {st.lbl}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {compSubTab === 'tabla' ? (
+                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-1.5 text-xs">
+                  <p className="font-bold text-emerald-400">
+                    Tabla · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
+                  </p>
+                  {torneosTablaMemo.length === 0 ? (
+                    <p className="text-slate-400">Sin datos de tabla disponibles todavía.</p>
+                  ) : (
+                    torneosTablaMemo.map((row, idx) => (
+                      <div key={row?.club_id || row?.nombre || idx} className="flex items-center justify-between border-b border-white/5 py-1.5">
+                        <span className="text-white truncate">{idx + 1}. {row?.nombre || 'Club'}</span>
+                        <span className="font-mono font-bold text-emerald-300">{row?.pts ?? 0} pts</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : compSubTab === 'fixture' ? (
+                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-1.5 text-xs">
+                  <p className="font-bold text-emerald-400">
+                    Fixture · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
+                  </p>
+                  {torneosFixtureMemo.length === 0 ? (
+                    <p className="text-slate-400">Sin partidos programados para esta competición.</p>
+                  ) : (
+                    torneosFixtureMemo.map((item, idx) => (
+                      <div key={item?.id || `${item?.comp_nombre || 'c'}-${item?.jornada || idx}-${idx}`} className="flex items-center justify-between border-b border-white/5 py-1.5">
+                        <span className="text-white truncate">J{item?.jornada ?? '-'} · {item?.rival_nombre || 'Rival'}</span>
+                        <span className="font-mono text-slate-400">{item?.marcador || item?.estado || 'Pend.'}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : compSubTab === 'estadisticas' ? (
+                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-1.5 text-xs">
+                  <p className="font-bold text-emerald-400">
+                    Estadísticas · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
+                  </p>
+                  {torneosEstadisticasMemo.length === 0 ? (
+                    <p className="text-slate-400">Sin registros estadísticos todavía.</p>
+                  ) : (
+                    torneosEstadisticasMemo.map((est, idx) => (
+                      <div key={`${est?.clubId || 'c'}-${est?.nombre || 'j'}-${idx}`} className="flex items-center justify-between border-b border-white/5 py-1.5">
+                        <span className="text-white truncate">{idx + 1}. {est?.nombre || 'Jugador'}</span>
+                        <span className="font-mono text-emerald-300">{est?.goles ?? 0}G · {est?.asistencias ?? 0}A</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-1.5 text-xs">
+                  <p className="font-bold text-amber-300">
+                    Salón de la Fama · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
+                  </p>
+                  {torneosSalonFamaMemo.length === 0 ? (
+                    <p className="text-slate-400">Aún no hay cierres históricos registrados para esta competición.</p>
+                  ) : (
+                    torneosSalonFamaMemo.map((cierre, idx) => (
+                      <div key={`${cierre?.competicion_id || 'h'}-${cierre?.temporada || idx}-${idx}`} className="flex items-center justify-between border-b border-white/5 py-1.5">
+                        <span className="text-white truncate">T{cierre?.temporada ?? '-'} · {cierre?.campeon_nombre || 'Campeón'}</span>
+                        <span className="font-mono text-amber-300">{cierre?.competicion_nombre || ''}</span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
           ) : null}
         </ErrorBoundary>
