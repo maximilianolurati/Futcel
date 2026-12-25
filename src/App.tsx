@@ -1964,6 +1964,87 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
   }
 }
 
+export function obtenerJornadaActivaUi(datos?: ResumenInicioDatos | null): number {
+  const proximoJ = Number(datos?.proximo_partido?.jornada ?? 0);
+  if (Number.isFinite(proximoJ) && proximoJ > 0) return proximoJ;
+  const proxJ = Number(datos?.proximo_jornada ?? 0);
+  if (Number.isFinite(proxJ) && proxJ > 0) return proxJ;
+  const salaJ = Number(datos?.jornada_actual ?? 1);
+  return Number.isFinite(salaJ) && salaJ > 0 ? salaJ : 1;
+}
+
+export function calcularSaltoCalendarioSeguro(params: {
+  calActual: CalendarioHibridoEstado;
+  ahoraMs?: number;
+  redistribuir?: boolean;
+  diasAvanzados?: number;
+  intervaloBaseMin?: number;
+  intervaloMinPiso?: number;
+}): CalendarioHibridoEstado {
+  const {
+    calActual,
+    ahoraMs = Date.now(),
+    redistribuir = false,
+    diasAvanzados = 1,
+    intervaloBaseMin = 120,
+    intervaloMinPiso = 15,
+  } = params;
+
+  const ahoraSeguro = Number.isFinite(Number(ahoraMs)) ? Number(ahoraMs) : Date.now();
+  // Avanzar como máximo +1 día virtual por tick (nunca un while sobre proximo_tick_en).
+  const dAdv = Math.min(1, Math.max(0, Math.round(Number(diasAvanzados) || 0)));
+  const idxBase = Number.isFinite(Number(calActual?.dia_semana_idx)) ? Number(calActual.dia_semana_idx) : 0;
+  const rawIdx = idxBase + dAdv;
+  const nextIdx = ((Math.round(rawIdx) % 7) + 7) % 7;
+  const semBase = Number.isFinite(Number(calActual?.semana_virtual)) ? Math.max(1, Number(calActual.semana_virtual)) : 1;
+  const nextSem = semBase + Math.floor(Math.max(0, rawIdx) / 7);
+
+  const [yy, mm, dd] = String(calActual?.fecha_virtual_iso || '2026-04-15').split('-').map(Number);
+  const dtVirt = new Date(Date.UTC(yy || 2026, (mm || 1) - 1, (dd || 1) + dAdv));
+  const nextFechaIso = `${dtVirt.getUTCFullYear()}-${String(dtVirt.getUTCMonth() + 1).padStart(2, '0')}-${String(dtVirt.getUTCDate()).padStart(2, '0')}`;
+
+  const arMs = ahoraSeguro - 3 * 3600000;
+  const arDate = new Date(arMs);
+  const arHour = arDate.getUTCHours();
+  const enPausaNocturna = arHour >= 0 && arHour < 8;
+
+  let intervaloFinal = intervaloBaseMin;
+  let proximoTickIso: string;
+
+  if (enPausaNocturna) {
+    const resumeUtcMs = Date.UTC(arDate.getUTCFullYear(), arDate.getUTCMonth(), arDate.getUTCDate(), 11, 0, 0);
+    proximoTickIso = new Date(resumeUtcMs).toISOString();
+    intervaloFinal = intervaloBaseMin;
+  } else {
+    const midnightUtcMs = Date.UTC(arDate.getUTCFullYear(), arDate.getUTCMonth(), arDate.getUTCDate() + 1, 3, 0, 0);
+    const minutosRestantes = Math.max(0, Math.floor((midnightUtcMs - ahoraSeguro) / 60000));
+    const diasRestantesSemana = nextIdx === 0 ? 7 : 7 - nextIdx;
+    const diasRestantes = Math.max(1, Number(diasRestantesSemana) || 1);
+    const rawInt = redistribuir ? Math.floor(minutosRestantes / diasRestantes) : intervaloBaseMin;
+    intervaloFinal = Math.max(
+      intervaloMinPiso,
+      Math.min(intervaloBaseMin, Number.isFinite(rawInt) ? rawInt : intervaloBaseMin)
+    );
+    const candMs = ahoraSeguro + intervaloFinal * 60000;
+    proximoTickIso =
+      candMs >= midnightUtcMs
+        ? new Date(Date.UTC(arDate.getUTCFullYear(), arDate.getUTCMonth(), arDate.getUTCDate() + 1, 11, 0, 0)).toISOString()
+        : new Date(candMs).toISOString();
+  }
+
+  return {
+    ...calActual,
+    dia_semana_idx: nextIdx,
+    semana_virtual: nextSem,
+    fecha_virtual_iso: nextFechaIso,
+    intervalo_min: intervaloFinal,
+    proximo_tick_en: proximoTickIso,
+    en_pausa_nocturna: enPausaNocturna,
+    redistribuido: redistribuir && intervaloFinal < intervaloBaseMin,
+    tipo_dia: nextIdx === 2 ? 'COPA' : nextIdx === 5 || nextIdx === 6 ? 'LIGA' : 'ENTRENO',
+  };
+}
+
 export function PanelVivoSeguro({
   vivo,
   mapaCalor,
@@ -2250,7 +2331,10 @@ export function PanelInicioSeguro({
       ) : null}
 
       <div className="p-4 rounded-2xl bg-[#141d2b] border border-white/10 space-y-2">
-        <p className="text-xs text-emerald-400 font-semibold">{safe?.club_nombre || 'Por definir'}</p>
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-xs text-emerald-400 font-semibold">{safe?.club_nombre || 'Por definir'}</p>
+          <span className="text-xs font-bold text-white tabular-nums">Jornada {obtenerJornadaActivaUi(safe)}</span>
+        </div>
         <p className="text-xs text-slate-300">
           {sponsorActivo
             ? `Sponsor activo: ${sponsorActivo.nombre} (${sponsorActivo.rubro})`
@@ -2406,7 +2490,23 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   const enviandoOfertaRef = useRef<boolean>(false);
   const clavesIdempotenciaRef = useRef<Record<string, string>>({});
   const respondiendoCorreoRef = useRef<Set<string>>(new Set());
+  const ultimaEvalCalendarioRef = useRef<number>(0);
   const usuarioEsAdminAprobado = Boolean(perfil?.es_admin ?? false);
+  const calFechaIsoKey = inicioDatos?.calendario?.fecha_virtual_iso || '';
+  const calProximoTickKey = inicioDatos?.calendario?.proximo_tick_en || '';
+  const calPausadoKey = Boolean(inicioDatos?.calendario?.pausado_inactividad);
+  const jornadaActivaHdr = obtenerJornadaActivaUi(inicioDatos);
+
+  // Enfriamiento mínimo de 5000 ms para evaluaciones automáticas del calendario (solo dependencias primitivas, nunca config_competiciones ni objeto calendario completo).
+  useEffect(() => {
+    if (!calProximoTickKey || calPausadoKey || avanceEnCursoRef.current) return;
+    if (vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario) return;
+    const ahoraMs = Date.now();
+    if (ahoraMs - ultimaEvalCalendarioRef.current < 5000) return;
+    const tsTick = Date.parse(calProximoTickKey);
+    if (!Number.isFinite(tsTick) || ahoraMs < tsTick) return;
+    ultimaEvalCalendarioRef.current = ahoraMs;
+  }, [calFechaIsoKey, calProximoTickKey, calPausadoKey, jornadaActivaHdr]);
 
   // Debounce de 300 ms para el buscador de Mercado (resetea a página 1)
   useEffect(() => {
@@ -2757,7 +2857,12 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       className="hidden"
     >
       <header className="h-14 flex items-center justify-between px-4">
-        <div className="font-bold text-white truncate">{inicioDatos?.club_nombre || 'FutCel'}</div>
+        <div className="min-w-0">
+          <div className="font-bold text-white truncate">{inicioDatos?.club_nombre || 'FutCel'}</div>
+          <div className="text-[11px] text-slate-400 tabular-nums truncate">
+            Temp {inicioDatos?.temporada_actual ?? 1} · Jor {jornadaActivaHdr}
+          </div>
+        </div>
         <nav className="hidden md:flex items-center gap-1">
           {(['resumen', 'plantilla', 'mercado', 'club', 'competiciones'] as const).map((t) => (
             <button key={t} type="button" onClick={() => setTab(t)}>
