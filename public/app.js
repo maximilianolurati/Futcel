@@ -8421,11 +8421,14 @@ const db = {
       const cargarPaginadoSupabase = async (construirConsulta, pageSize = 1000) => {
         const acumulado = [];
         let desde = 0;
-        while (true) {
+        let paginas = 0;
+        while (paginas < 50) {
+          paginas += 1;
           const { data, error, count } = await construirConsulta().range(desde, desde + pageSize - 1);
           if (error) return { data: null, error };
           if (!Array.isArray(data) || data.length === 0) break;
           acumulado.push(...data);
+          if (data.length < pageSize) break;
           if (typeof count === 'number' && acumulado.length >= count) break;
           desde += data.length;
         }
@@ -12989,6 +12992,27 @@ function obtenerCorteJornadaOficial(sala = state.sala, partidos = state.partidos
   };
 }
 
+function obtenerJornadaActivaUi(sala = state.sala, partidos = state.partidos, clubId = state.miClubId) {
+  const tempAct = Number(sala?.temporada_actual || 1);
+  const jornadaSala = Math.max(1, Number(sala?.jornada_actual || 1));
+  const partidosTemp = (Array.isArray(partidos) ? partidos : []).filter(
+    (p) => p && Number(p.temporada || 1) === tempAct
+  );
+  const proximo = partidosTemp
+    .filter((p) => !p.jugado && clubId && (String(p.local_id) === String(clubId) || String(p.visitante_id) === String(clubId)))
+    .sort((a, b) => Number(a.jornada || 0) - Number(b.jornada || 0))[0] || null;
+  if (proximo?.jornada != null && Number.isFinite(Number(proximo.jornada)) && Number(proximo.jornada) > 0) {
+    return Number(proximo.jornada);
+  }
+  const primerPend = partidosTemp
+    .filter((p) => !p.jugado)
+    .sort((a, b) => Number(a.jornada || 0) - Number(b.jornada || 0))[0] || null;
+  if (primerPend?.jornada != null && Number.isFinite(Number(primerPend.jornada)) && Number(primerPend.jornada) > 0) {
+    return Number(primerPend.jornada);
+  }
+  return jornadaSala;
+}
+
 function calcularTablaDesdePartidos(compId, grupo = null, opts = {}) {
   const {
     temporada = state.sala?.temporada_actual || 1,
@@ -15036,18 +15060,20 @@ function esCompeticionCopaCalendario(comp) {
   return false;
 }
 
+const _fmtHoraAR = new Intl.DateTimeFormat('en-CA', {
+  timeZone: CALENDARIO_TZ_AR,
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
 function obtenerPartesHoraArgentina(ms = Date.now()) {
   const dt = new Date(Number.isFinite(ms) ? ms : Date.now());
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: CALENDARIO_TZ_AR,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).formatToParts(dt);
+  const parts = _fmtHoraAR.formatToParts(dt);
   const map = {};
   for (const p of parts) map[p.type] = p.value;
   const hourRaw = Number(map.hour || 0);
@@ -15248,31 +15274,45 @@ function obtenerHumanosRequeridosHoy(cal = null, sala = state.sala, clubes = sta
 }
 
 function redistribuirCalendarioAlAdelantar(calActual, ahoraMs = Date.now(), { diasAvanzados = 1 } = {}) {
-  const cal = { ...calActual };
-  const dAdv = Math.max(0, Math.round(Number(diasAvanzados || 0)));
+  const cal = { ...(calActual && typeof calActual === 'object' ? calActual : {}) };
+  // Avanzar como máximo +1 día virtual por tick (sin bucles while ni saltos múltiples)
+  const dAdv = Math.min(1, Math.max(0, Math.round(Number(diasAvanzados || 0))));
+  const idxBase = Number.isFinite(Number(cal.dia_semana_idx)) ? Number(cal.dia_semana_idx) : 0;
   if (dAdv > 0) {
-    const rawIdx = Number(cal.dia_semana_idx || 0) + dAdv;
-    const semExtras = Math.floor(rawIdx / 7);
-    cal.dia_semana_idx = rawIdx % 7;
-    cal.semana_virtual = Math.max(1, Number(cal.semana_virtual || 1) + semExtras);
+    const rawIdx = idxBase + dAdv;
+    const semExtras = Math.floor(Math.max(0, rawIdx) / 7);
+    cal.dia_semana_idx = ((rawIdx % 7) + 7) % 7;
+    cal.semana_virtual = Math.max(1, (Number.isFinite(Number(cal.semana_virtual)) ? Number(cal.semana_virtual) : 1) + semExtras);
     cal.fecha_virtual_iso = sumarDiasFechaYMD(cal.fecha_virtual_iso || '2026-04-15', dAdv);
+  } else {
+    cal.dia_semana_idx = ((Math.round(idxBase) % 7) + 7) % 7;
   }
-  const pAr = obtenerPartesHoraArgentina(ahoraMs);
+  const ahoraSeguro = Number.isFinite(Number(ahoraMs)) ? Number(ahoraMs) : Date.now();
+  const pAr = obtenerPartesHoraArgentina(ahoraSeguro);
   if (pAr.hour >= 0 && pAr.hour < 8) {
     // En pausa nocturna, reanuda a las 08:00 con ritmo base de 2 h
-    const sig = calcularSiguienteTickEnFranja(ahoraMs, CALENDARIO_INTERVALO_BASE_MIN);
+    const sig = calcularSiguienteTickEnFranja(ahoraSeguro, CALENDARIO_INTERVALO_BASE_MIN);
     cal.intervalo_min = CALENDARIO_INTERVALO_BASE_MIN;
     cal.proximo_tick_en = sig.iso;
     cal.en_pausa_nocturna = true;
     cal.redistribuido = false;
   } else {
-    const minutos_restantes = minutosHastaMedianocheAR(ahoraMs);
+    const minutosRestantes = Math.max(0, Number(minutosHastaMedianocheAR(ahoraSeguro)) || 0);
     // Si recién terminó Dom (dia_semana_idx ahora es 0 = Lun), usar 7 para la semana nueva
-    const dias_restantes_semana = cal.dia_semana_idx === 0 ? 7 : Math.max(1, 7 - cal.dia_semana_idx);
-    const intervalo = Math.max(CALENDARIO_INTERVALO_MIN, Math.floor(minutos_restantes / dias_restantes_semana));
-    const sig = calcularSiguienteTickEnFranja(ahoraMs, intervalo);
+    const diaIdxSeguro = ((Math.round(Number(cal.dia_semana_idx)) % 7) + 7) % 7;
+    const diasRestantesSemana = diaIdxSeguro === 0 ? 7 : 7 - diaIdxSeguro;
+    const diasRestantes = Math.max(1, Number(diasRestantesSemana) || 1);
+    const intervaloCalc = Math.floor(minutosRestantes / diasRestantes);
+    const intervalo = Math.max(
+      CALENDARIO_INTERVALO_MIN,
+      Number.isFinite(intervaloCalc) ? intervaloCalc : CALENDARIO_INTERVALO_BASE_MIN
+    );
+    const sig = calcularSiguienteTickEnFranja(ahoraSeguro, intervalo);
+    const tsSig = Date.parse(sig.iso);
     cal.intervalo_min = sig.intervalo_min;
-    cal.proximo_tick_en = sig.iso;
+    cal.proximo_tick_en = Number.isFinite(tsSig) && tsSig > ahoraSeguro + 30000
+      ? sig.iso
+      : new Date(ahoraSeguro + Math.max(CALENDARIO_INTERVALO_MIN, 15) * 60000).toISOString();
     cal.en_pausa_nocturna = false;
     cal.redistribuido = sig.intervalo_min < CALENDARIO_INTERVALO_BASE_MIN;
     cal.redistribuido_en_dia = pAr.ymd;
@@ -15459,8 +15499,8 @@ async function registrarActividadHumanaCalendario(salaId) {
 function proyectarFechaYHoraRealAR(baseCal, diasDesdeHoy = 0) {
   const ahoraMs = Date.now();
   const cal = baseCal || normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
-  const d = Math.max(0, Math.round(Number(diasDesdeHoy || 0)));
-  const rawIdx = Number(cal.dia_semana_idx ?? 2) + d;
+  const d = Math.min(365, Math.max(0, Math.round(Number(diasDesdeHoy || 0))));
+  const rawIdx = (Number.isFinite(Number(cal.dia_semana_idx)) ? Number(cal.dia_semana_idx) : 2) + d;
   const diaIdx = ((rawIdx % 7) + 7) % 7;
   const fechaVirtualIso = sumarDiasFechaYMD(cal.fecha_virtual_iso || '2026-04-15', d);
   const intervaloBase = CALENDARIO_INTERVALO_BASE_MIN;
@@ -15791,24 +15831,31 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         await simularPartidosLote(infoHoy.partidos, true, { lockYaAdquirido: false });
       }
 
-      // Avanzar 1 día virtual en el calendario híbrido y redistribuir si fue adelanto
+      // Avanzar exactamente +1 día virtual en el calendario híbrido y redistribuir si fue adelanto
       const calNuevo = usarRedistribucion
         ? redistribuirCalendarioAlAdelantar(calAct, Date.now(), { diasAvanzados: 1 })
         : (() => {
-            const rawIdx = Number(calAct.dia_semana_idx || 0) + 1;
-            const sig = calcularSiguienteTickEnFranja(Date.now(), CALENDARIO_INTERVALO_BASE_MIN);
+            const nowTickMs = Date.now();
+            const idxBase = Number.isFinite(Number(calAct.dia_semana_idx)) ? Number(calAct.dia_semana_idx) : 0;
+            const rawIdx = idxBase + 1;
+            const sig = calcularSiguienteTickEnFranja(nowTickMs, CALENDARIO_INTERVALO_BASE_MIN);
+            const tsSig = Date.parse(sig.iso);
+            const isoSeguro = Number.isFinite(tsSig) && tsSig > nowTickMs + 30000
+              ? sig.iso
+              : new Date(nowTickMs + CALENDARIO_INTERVALO_BASE_MIN * 60000).toISOString();
             return {
               ...calAct,
-              dia_semana_idx: rawIdx % 7,
-              semana_virtual: Math.max(1, Number(calAct.semana_virtual || 1) + Math.floor(rawIdx / 7)),
+              dia_semana_idx: ((rawIdx % 7) + 7) % 7,
+              semana_virtual: Math.max(1, (Number.isFinite(Number(calAct.semana_virtual)) ? Number(calAct.semana_virtual) : 1) + Math.floor(Math.max(0, rawIdx) / 7)),
               fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, 1),
               intervalo_min: sig.intervalo_min,
-              proximo_tick_en: sig.iso,
+              proximo_tick_en: isoSeguro,
               en_pausa_nocturna: sig.en_pausa_nocturna,
               redistribuido: false,
             };
           })();
       calNuevo.tipo_dia = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones).tipo;
+      state.ultimaEvalRelojAutoTs = Date.now();
       await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
         cfg.calendario = calNuevo;
         if (estaVivoEnPantallaActivo()) {
@@ -15860,30 +15907,40 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
     }
   }
 
-  // Día de entrenamiento / recuperación (sin partidos hoy)
+  // Día de entrenamiento / recuperación (sin partidos hoy): avanza exactamente +1 día virtual
   await aplicarRecuperacionDiaEntreno();
+  const nowEntrenoMs = Date.now();
   const calNuevo = usarRedistribucion
-    ? redistribuirCalendarioAlAdelantar(calAct, ahoraMs, { diasAvanzados: 1 })
+    ? redistribuirCalendarioAlAdelantar(calAct, nowEntrenoMs, { diasAvanzados: 1 })
     : (() => {
-        const rawIdx = Number(calAct.dia_semana_idx || 0) + 1;
-        const sig = calcularSiguienteTickEnFranja(ahoraMs, CALENDARIO_INTERVALO_BASE_MIN);
+        const idxBase = Number.isFinite(Number(calAct.dia_semana_idx)) ? Number(calAct.dia_semana_idx) : 0;
+        const rawIdx = idxBase + 1;
+        const sig = calcularSiguienteTickEnFranja(nowEntrenoMs, CALENDARIO_INTERVALO_BASE_MIN);
+        const tsSig = Date.parse(sig.iso);
+        const isoSeguro = Number.isFinite(tsSig) && tsSig > nowEntrenoMs + 30000
+          ? sig.iso
+          : new Date(nowEntrenoMs + CALENDARIO_INTERVALO_BASE_MIN * 60000).toISOString();
         return {
           ...calAct,
-          dia_semana_idx: rawIdx % 7,
-          semana_virtual: Math.max(1, Number(calAct.semana_virtual || 1) + Math.floor(rawIdx / 7)),
+          dia_semana_idx: ((rawIdx % 7) + 7) % 7,
+          semana_virtual: Math.max(1, (Number.isFinite(Number(calAct.semana_virtual)) ? Number(calAct.semana_virtual) : 1) + Math.floor(Math.max(0, rawIdx) / 7)),
           fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, 1),
           intervalo_min: sig.intervalo_min,
-          proximo_tick_en: sig.iso,
+          proximo_tick_en: isoSeguro,
           en_pausa_nocturna: sig.en_pausa_nocturna,
           redistribuido: false,
         };
       })();
   calNuevo.tipo_dia = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones).tipo;
+  state.ultimaEvalRelojAutoTs = Date.now();
+  if (state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object') {
+    state.sala.config_competiciones = { ...state.sala.config_competiciones, calendario: calNuevo };
+  }
   await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
     cfg.calendario = calNuevo;
     return cfg;
   });
-  await abrirSala(state.sala.id);
+  renderizarTodo();
   toast(motivo || `Avanzaste a ${formatearFechaVirtualAR(calNuevo)} (${formatearIntervaloMin(calNuevo.intervalo_min)}).`);
   return true;
 }
@@ -15956,11 +16013,14 @@ function formatearRestanteHorario(horarioIso) {
 
 async function verificarInicioAutomaticoFecha() {
   if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.autoSimEnCurso || state.jornadaEnCursoLock || state.avanceEnCursoLock) return;
+  const ahoraMs = Date.now();
+  // Enfriamiento mínimo de 5000 ms entre evaluaciones automáticas del reloj para evitar re-disparos en bucle
+  if (ahoraMs - Number(state.ultimaEvalRelojAutoTs || 0) < 5000) return;
+  state.ultimaEvalRelojAutoTs = ahoraMs;
   if (estaAvanceBloqueadoRemoto(state.sala)) return;
   if (isTransmisionEnVivoActiva(state.sala)) return;
 
   const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
-  const ahoraMs = Date.now();
   const { requeridos } = obtenerHumanosRequeridosHoy(cal);
   const todosListos =
     requeridos.length >= 1 &&
@@ -16044,7 +16104,10 @@ function iniciarRelojSala() {
   if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
   state.relojSalaTimerId = setInterval(() => {
     if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
-    const cal = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
+    const ahoraTick = Date.now();
+    const calRaw = state.sala?.config_competiciones?.calendario;
+    const pausadoInact = Boolean(calRaw?.pausado_inactividad);
+    const proximoTickIso = typeof calRaw?.proximo_tick_en === 'string' ? calRaw.proximo_tick_en : '';
     const lblRest = document.getElementById('lbl-horario-restante');
     const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
     const tsHorario = horarioIso ? Date.parse(horarioIso) : NaN;
@@ -16052,21 +16115,29 @@ function iniciarRelojSala() {
       lblRest.textContent = formatearRestanteHorario(horarioIso);
     }
     const lblCalRest = document.getElementById('lbl-calendario-restante');
-    if (lblCalRest && !cal.pausado_inactividad) {
-      lblCalRest.textContent = formatearRestanteHorario(cal.proximo_tick_en);
+    if (lblCalRest && !pausadoInact && proximoTickIso) {
+      lblCalRest.textContent = formatearRestanteHorario(proximoTickIso);
     }
     const lblVivo = document.getElementById('lbl-en-vivo-min');
     if (lblVivo && (estaVivoEnPantallaActivo() || isTransmisionEnVivoActiva(state.sala))) {
       lblVivo.textContent = `${obtenerMinutoEnVivo(state.sala)}' / 90'`;
-    } else if (lblVivo && !estaVivoEnPantallaActivo() && !isTransmisionEnVivoActiva(state.sala) && !usuarioTieneControlAbierto()) {
+    } else if (
+      lblVivo &&
+      !estaVivoEnPantallaActivo() &&
+      !isTransmisionEnVivoActiva(state.sala) &&
+      !usuarioTieneControlAbierto() &&
+      ahoraTick - Number(state.ultimoRenderResumenRelojTs || 0) >= 5000
+    ) {
+      state.ultimoRenderResumenRelojTs = ahoraTick;
       renderResumen();
     }
-    const tsTick = cal.proximo_tick_en ? Date.parse(cal.proximo_tick_en) : NaN;
+    const tsTick = proximoTickIso ? Date.parse(proximoTickIso) : NaN;
     if (
-      !cal.pausado_inactividad &&
-      !estaEnPausaNocturnaAR(Date.now()) &&
-      ((horarioIso && Number.isFinite(tsHorario) && Date.now() >= tsHorario) ||
-        (Number.isFinite(tsTick) && Date.now() >= tsTick))
+      !pausadoInact &&
+      ahoraTick - Number(state.ultimaEvalRelojAutoTs || 0) >= 5000 &&
+      !estaEnPausaNocturnaAR(ahoraTick) &&
+      ((horarioIso && Number.isFinite(tsHorario) && ahoraTick >= tsHorario) ||
+        (Number.isFinite(tsTick) && ahoraTick >= tsTick))
     ) {
       verificarInicioAutomaticoFecha();
     }
@@ -22731,10 +22802,14 @@ function simularPartidoIndividual(partido) {
     const contBancoCount = banco.filter((b) => info.continuidadSet?.has(b.id)).length;
     const cuotaExtras = (hayMin45Banco ? 1 : 0) + revulsivosBanco + rotacionCancha;
     const maxCambiosTotal = Math.min(5, Math.max(maxCambiosBase, contBancoCount + 1, cuotaExtras));
-    while (minutosObjetivo.length < Math.min(maxCambiosTotal, banco.length) && minutosObjetivo.length < 5) {
+    const objMinutos = Math.min(maxCambiosTotal, banco.length, 5);
+    let intentosMin = 0;
+    while (minutosObjetivo.length < objMinutos && intentosMin < 30) {
       const baseM = revulsivosBanco > 0 ? 63 + minutosObjetivo.length * 4 : 56 + minutosObjetivo.length * 5;
-      const mExtra = clampNum(baseM, 55, 79);
+      const offsetM = Math.floor(intentosMin / 2) * (intentosMin % 2 === 0 ? 1 : -1);
+      const mExtra = clampNum(baseM + offsetM, 55, 84);
       if (!minutosObjetivo.includes(mExtra)) minutosObjetivo.push(mExtra);
+      intentosMin += 1;
     }
     minutosObjetivo.sort((a, b) => a - b);
 
@@ -34292,7 +34367,10 @@ function actualizarHeaderYNav() {
     crestEl.innerHTML = renderEscudoHTML(club, 'w-7 h-7');
     titleEl.textContent = club?.nombre || state.sala?.nombre || 'FutCel';
     const corteHdr = obtenerCorteJornadaOficial(state.sala, state.partidos, state.competiciones);
-    subEl.textContent = `Sala ${state.sala?.codigo || '-'} · Temp ${corteHdr.temporada} · Jor ${corteHdr.jornadaCabecera}`;
+    const jActivaHdr = esEtapaPretemporadaActiva(state.sala, state.partidos)
+      ? `Pre J${obtenerEstadoPretemporadaSala(state.sala)?.jornada_pre || 1}/5`
+      : `Jor ${obtenerJornadaActivaUi(state.sala, state.partidos, state.miClubId)}`;
+    subEl.textContent = `Sala ${state.sala?.codigo || '-'} · Temp ${corteHdr.temporada} · ${jActivaHdr}`;
     if (club?.id) {
       const abrirMiPerfil = () => abrirModalVisorClub(club.id, 'info');
       if (btnPerfil) {
@@ -35351,8 +35429,8 @@ function renderResumen() {
     </div>`;
 
   const jornadaResumenMostrar =
-    !finTemporada && !enEtapaPretemporada && proximo?.jornada != null
-      ? Number(proximo.jornada)
+    !finTemporada && !enEtapaPretemporada
+      ? obtenerJornadaActivaUi(state.sala, partidosArr, miClub?.id)
       : jornadaActRes;
 
   const bloqueJornadaCompacto = `
