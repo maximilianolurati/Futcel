@@ -1802,6 +1802,8 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
   partidosJornada?: Array<{ id: string }>;
   esPretemporada?: boolean;
   temporada?: number;
+  esManual?: boolean;
+  enPausaNocturna?: boolean;
   actualizarSalaCondicional: (payload: {
     id: string;
     jornadaActualEsperada: number;
@@ -1814,6 +1816,8 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
   siguienteJornada?: number;
   vivoActual?: TransmisionVivoConfig;
   partidosSimulados?: PartidoVivoItem[];
+  candadoLimpio?: boolean;
+  vivoLimpio?: boolean;
 }> {
   const {
     salaId,
@@ -1822,24 +1826,54 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
     configActual,
     esPretemporada = false,
     temporada = 1,
+    esManual = false,
+    enPausaNocturna = false,
     actualizarSalaCondicional,
     simularUnicaJornada,
   } = params;
 
+  // La pausa nocturna (00:00–08:00 GMT-3) solo frena el disparo automático, nunca un inicio manual.
+  if (!esManual && enPausaNocturna) {
+    return {
+      ok: false,
+      motivo: 'Pausa nocturna activa (00:00–08:00 GMT-3): el avance automático se reanuda a las 08:00 hs.',
+    };
+  }
+
   const cfg = configActual && typeof configActual === 'object' ? { ...configActual } : {};
-  const vivoPrev = (cfg.vivo_actual || cfg.transmision_vivo) as TransmisionVivoConfig | undefined;
-  if (vivoPrev && vivoPrev.activa !== false) {
-    const inicioPrev = Number(vivoPrev.inicio_ms || vivoPrev.iniciada_en_ms || 0);
-    const durPrev = Math.max(1000, Number(vivoPrev.duracion_ms || 90000));
-    if (inicioPrev > 0 && Date.now() - inicioPrev < durPrev) {
-      return { ok: false, motivo: 'Hay una transmisión en vivo abierta sin llegar al minuto 90.' };
+  let candadoLimpio = false;
+  let vivoLimpio = false;
+
+  const lockPrevIso = typeof cfg.avanzando_lock_hasta === 'string' ? cfg.avanzando_lock_hasta : '';
+  if (lockPrevIso) {
+    const lockPrevTs = Date.parse(lockPrevIso);
+    if (!Number.isFinite(lockPrevTs) || Date.now() > lockPrevTs) {
+      cfg.avanzando_lock_hasta = null;
+      candadoLimpio = true;
+    } else {
+      return {
+        ok: false,
+        motivo: 'Ya hay una simulación de jornada corriendo en este mismo segundo. Esperá unos segundos y volvé a intentar.',
+      };
     }
   }
 
-  const lockPrevIso = typeof cfg.avanzando_lock_hasta === 'string' ? cfg.avanzando_lock_hasta : '';
-  const lockPrevTs = lockPrevIso ? Date.parse(lockPrevIso) : NaN;
-  if (Number.isFinite(lockPrevTs) && lockPrevTs > Date.now()) {
-    return { ok: false, motivo: 'Ya hay un avance de jornada en curso.' };
+  const vivoPrev = (cfg.vivo_actual || cfg.transmision_vivo) as TransmisionVivoConfig | undefined;
+  if (vivoPrev) {
+    const inicioPrev = Number(vivoPrev.inicio_ms || vivoPrev.iniciada_en_ms || 0);
+    const durPrev = Number(vivoPrev.duracion_ms || 90000);
+    const esDeJornadaAnterior =
+      !vivoPrev.es_pretemporada &&
+      Number(vivoPrev.jornada || 0) > 0 &&
+      Number(vivoPrev.jornada) < Number(jornadaActual);
+    const expirado = vivoPrev.activa === false || inicioPrev <= 0 || durPrev <= 0 || Date.now() - inicioPrev >= durPrev;
+    if (esDeJornadaAnterior || expirado) {
+      cfg.vivo_actual = null;
+      cfg.transmision_vivo = null;
+      vivoLimpio = true;
+    } else {
+      return { ok: false, motivo: 'Hay una transmisión en vivo abierta de esta jornada sin llegar al minuto 90.' };
+    }
   }
 
   // Regla dura: constante literal +1 jornada por ejecución (sin saltos ni bucles).
@@ -1912,7 +1946,7 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
       actualizacionFinalOk = true;
     }
 
-    return { ok: true, siguienteJornada, vivoActual, partidosSimulados };
+    return { ok: true, siguienteJornada, vivoActual, partidosSimulados, candadoLimpio, vivoLimpio };
   } finally {
     // Solo liberar el candado si la escritura única final NO ocurrió (nunca pisar vivo_actual tras guardarlo).
     if (!actualizacionFinalOk) {
@@ -2054,11 +2088,21 @@ export function PanelInicioSeguro({
   const boletin = [...noticias, ...eventos].filter(Boolean);
 
   const transmisionVivo = safe?.vivo_actual || safe?.transmision_vivo || null;
+  const jornadaActPanel = Number(safe?.jornada_actual || 1);
+  const vivoEsDeJornadaAnterior = Boolean(
+    transmisionVivo &&
+      !transmisionVivo.es_pretemporada &&
+      Number(transmisionVivo.jornada || 0) > 0 &&
+      Number(transmisionVivo.jornada) < jornadaActPanel
+  );
   const vivoActivoPanel = Boolean(
     transmisionVivo &&
+      !vivoEsDeJornadaAnterior &&
       transmisionVivo.activa !== false &&
       Number(transmisionVivo.duracion_ms || 0) > 0 &&
-      Number(transmisionVivo.inicio_ms || transmisionVivo.iniciada_en_ms || 0) > 0
+      Number(transmisionVivo.inicio_ms || transmisionVivo.iniciada_en_ms || 0) > 0 &&
+      Date.now() - Number(transmisionVivo.inicio_ms || transmisionVivo.iniciada_en_ms || 0) <
+        Math.max(1000, Number(transmisionVivo.duracion_ms || 90000))
   );
   const minVivoPanel = vivoActivoPanel
     ? Math.max(
@@ -2476,6 +2520,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
 
   const [vivoEnPantalla, setVivoEnPantalla] = useState<VivoEnPantallaEstado | null>(null);
   const vivoEnPantallaRef = useRef<VivoEnPantallaEstado | null>(null);
+  const [avisoBloqueoJornada, setAvisoBloqueoJornada] = useState<string>('');
 
   const abrirVivoEnPantalla = (
     partidosSimulados: PartidoVivoItem[],
@@ -2548,19 +2593,30 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   const ejecutarAvanceLocalProtegido = async (
     accion: () => Promise<PartidoVivoItem[] | void>
   ): Promise<boolean> => {
-    if (avanceEnCursoRef.current) return false;
+    setAvisoBloqueoJornada('');
+    if (avanceEnCursoRef.current) {
+      setAvisoBloqueoJornada('Ya hay una simulación corriendo en este mismo segundo. Esperá un instante y volvé a intentar.');
+      return false;
+    }
     if (vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario) {
       setTab('resumen');
       setInicioSubtab('pretemporada_vivo');
+      setAvisoBloqueoJornada('Hay una transmisión en vivo abierta de esta jornada sin llegar al minuto 90.');
       return false;
     }
     const vivo = inicioDatos?.vivo_actual || inicioDatos?.transmision_vivo || null;
+    const jornadaAct = Number(inicioDatos?.jornada_actual || 1);
     if (vivo && vivo.activa !== false) {
+      const esDeJornadaAnterior =
+        !vivo.es_pretemporada &&
+        Number(vivo.jornada || 0) > 0 &&
+        Number(vivo.jornada) < jornadaAct;
       const ini = Number(vivo.inicio_ms || vivo.iniciada_en_ms || 0);
       const dur = Math.max(1000, Number(vivo.duracion_ms || 90000));
-      if (ini > 0 && Date.now() - ini < dur) {
+      if (!esDeJornadaAnterior && ini > 0 && Date.now() - ini < dur) {
         setTab('resumen');
         setInicioSubtab('pretemporada_vivo');
+        setAvisoBloqueoJornada('Ya hay una jornada en vivo en curso hasta el minuto 90.');
         return false;
       }
     }
@@ -2571,6 +2627,10 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
         abrirVivoEnPantalla(partidosRes);
       }
       return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error inesperado al iniciar la jornada.';
+      setAvisoBloqueoJornada(`No se pudo iniciar la jornada: ${msg}`);
+      return false;
     } finally {
       avanceEnCursoRef.current = false;
     }
@@ -2708,6 +2768,22 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       </header>
       <main>
         <ErrorBoundary onReload={onRecargarDatos}>
+          {avisoBloqueoJornada ? (
+            <div
+              role="alert"
+              className="mx-4 mt-3 px-3 py-2 rounded-xl bg-amber-950/50 border border-amber-500/45 text-xs text-amber-200 flex items-center justify-between gap-2"
+            >
+              <span>{avisoBloqueoJornada}</span>
+              <button
+                type="button"
+                onClick={() => setAvisoBloqueoJornada('')}
+                className="text-amber-300 hover:text-white font-bold px-1.5"
+                aria-label="Cerrar aviso"
+              >
+                ×
+              </button>
+            </div>
+          ) : null}
           {(tab === 'resumen' && inicioSubtab === 'pretemporada_vivo') || (vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario) ? (
             <ErrorBoundary
               fallbackTitle="No se pudo mostrar el partido en vivo"
