@@ -2045,6 +2045,81 @@ export function calcularSaltoCalendarioSeguro(params: {
   };
 }
 
+export const COLUMNAS_VIRTUALES_CLUBES_PROHIBIDAS = new Set<string>([
+  'media_general',
+  'plantel_count',
+  'calendario',
+  'seguro_medico',
+]);
+
+const _erroresPatchClubLogueados = new Set<string>();
+const _patchesClubBloqueados = new Set<string>();
+
+export function esErrorPatchNoReintentable(error?: { status?: number; statusCode?: number; code?: string } | null): boolean {
+  const status = Number(error?.status ?? error?.statusCode ?? 0);
+  const code = String(error?.code ?? '');
+  return status === 400 || status === 404 || code === 'PGRST204' || code === '42703' || code === 'PGRST205' || code === '42P01';
+}
+
+export function registrarErrorPatchClubUnaVez(
+  clubId: string,
+  colsIntentadas: string[],
+  error?: { status?: number; statusCode?: number; code?: string; message?: string; details?: string } | null
+): void {
+  const status = Number(error?.status ?? error?.statusCode ?? 0);
+  const code = String(error?.code ?? '');
+  const colsKey = colsIntentadas.slice().sort().join(',');
+  _patchesClubBloqueados.add(`clubes:${clubId}:${colsKey}`);
+  const logKey = `clubes:${status || code}:${colsKey}`;
+  if (!_erroresPatchClubLogueados.has(logKey)) {
+    _erroresPatchClubLogueados.add(logKey);
+    console.error(`[Supabase PATCH ${status || code}] tabla=clubes`, error?.message || error, error?.details || '');
+  }
+}
+
+export function estaPatchClubBloqueado(clubId: string, colsIntentadas: string[]): boolean {
+  const colsKey = colsIntentadas.slice().sort().join(',');
+  return _patchesClubBloqueados.has(`clubes:${clubId}:${colsKey}`);
+}
+
+export function filtrarPayloadClubColumnasReales(
+  clubFilaOriginal: Record<string, unknown> | null | undefined,
+  cambiosRaw: Record<string, unknown>
+): { payload: Record<string, unknown>; extras: Record<string, unknown>; hayExtras: boolean } {
+  const allowedSet = clubFilaOriginal ? new Set(Object.keys(clubFilaOriginal)) : null;
+  const payload: Record<string, unknown> = {};
+  const extras: Record<string, unknown> = {};
+  let hayExtras = false;
+
+  for (const [k, v] of Object.entries(cambiosRaw || {})) {
+    if (k === 'id' || v === undefined) continue;
+    const esVirtual = COLUMNAS_VIRTUALES_CLUBES_PROHIBIDAS.has(k) && (!allowedSet || !allowedSet.has(k));
+    const esColReal = !allowedSet || allowedSet.has(k);
+    if (!esVirtual && esColReal) {
+      payload[k] = v;
+    } else {
+      extras[k] = v;
+      hayExtras = true;
+    }
+  }
+
+  const esHumano = Boolean(clubFilaOriginal?.es_humano);
+  if (hayExtras && esHumano && allowedSet?.has('opinion_aficion')) {
+    const opPrev =
+      payload.opinion_aficion && typeof payload.opinion_aficion === 'object'
+        ? (payload.opinion_aficion as Record<string, unknown>)
+        : clubFilaOriginal?.opinion_aficion && typeof clubFilaOriginal.opinion_aficion === 'object'
+        ? (clubFilaOriginal.opinion_aficion as Record<string, unknown>)
+        : {};
+    const extrasPrev = opPrev._extras_club && typeof opPrev._extras_club === 'object'
+      ? (opPrev._extras_club as Record<string, unknown>)
+      : {};
+    payload.opinion_aficion = { ...opPrev, _extras_club: { ...extrasPrev, ...extras } };
+  }
+
+  return { payload, extras, hayExtras };
+}
+
 export function PanelVivoSeguro({
   vivo,
   mapaCalor,
