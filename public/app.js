@@ -3492,10 +3492,21 @@ async function persistirAfiliadosClubSupabase(clubId, nuevoAfiliados) {
       return { ok: false, error: 'Cliente de Supabase no inicializado.' };
     }
     try {
-      let q = sbClient.from('clubes').update({ afiliados: payload }).eq('id', clubId);
+      const clubOrig = (state.clubes || []).find((c) => c.id === clubId) || null;
+      const { payload: payloadFiltrado } = filtrarPayloadClubPorColumnasReales(clubOrig, { afiliados: payload });
+      if (Object.keys(payloadFiltrado).length === 0) {
+        return { ok: true, data: payload };
+      }
+      if (estaPatchBloqueado('clubes', clubId, Object.keys(payloadFiltrado))) {
+        return { ok: false, error: 'Actualización omitida tras error previo 400/404.' };
+      }
+      let q = sbClient.from('clubes').update(payloadFiltrado).eq('id', clubId);
       if (state.sala?.id) q = q.eq('sala_id', state.sala.id);
       const { data, error } = await q.select('id,afiliados').single();
       if (error) {
+        if (esErrorHttpNoReintentable(error)) {
+          registrarErrorPatchUnaVez('clubes', clubId, error, Object.keys(payloadFiltrado), { bloquearKey: true });
+        }
         return { ok: false, error: error.message || error.details || error.hint || String(error) };
       }
       const guardado = data && 'afiliados' in data ? normalizarEstructuraAfiliados(data.afiliados) : payload;
@@ -5004,21 +5015,25 @@ async function responderCorreoVestuarioDT(correoId, accion) {
   try {
     state.calActividadSelfWriteTs = Date.now();
     if (USAR_SUPABASE) {
-      let { error } = await conTimeoutRed(
-        sbClient.from('clubes').update({ correos_vestuario: correosUpd }).eq('id', miClub.id),
-        12000
-      );
-      if (error && (error.code === 'PGRST204' || error.code === '42703')) {
-        const retry = await conTimeoutRed(
-          sbClient
-            .from('clubes')
-            .update({ armonia_vestuario: nuevaArmonia, directiva_presidente: dirUpd })
-            .eq('id', miClub.id),
+      const { payload: payloadCorreo } = filtrarPayloadClubPorColumnasReales(miClub, {
+        correos_vestuario: correosUpd,
+        armonia_vestuario: nuevaArmonia,
+        directiva_presidente: dirUpd,
+      });
+      const colsCorreo = Object.keys(payloadCorreo);
+      if (colsCorreo.length > 0 && !estaPatchBloqueado('clubes', miClub.id, colsCorreo)) {
+        const { error } = await conTimeoutRed(
+          sbClient.from('clubes').update(payloadCorreo).eq('id', miClub.id),
           12000
         );
-        error = retry.error;
+        if (error) {
+          if (esErrorHttpNoReintentable(error)) {
+            registrarErrorPatchUnaVez('clubes', miClub.id, error, colsCorreo, { bloquearKey: true });
+          } else {
+            throw error;
+          }
+        }
       }
-      if (error) throw error;
     } else {
       await conTimeoutRed(
         db.actualizarPorId('clubes', miClub.id, {
@@ -8486,6 +8501,14 @@ const db = {
       ]);
       if (e1 || e2 || e3 || e4 || e5 || e6 || e7 || e8) throw e1 || e2 || e3 || e4 || e5 || e6 || e7 || e8;
 
+      // Registrar exactamente las columnas reales devueltas por Supabase antes de cualquier normalización en memoria
+      registrarColumnasRealesTabla('salas', sala);
+      registrarColumnasRealesTabla('competiciones', competicionesRaw);
+      registrarColumnasRealesTabla('clubes', clubesRaw);
+      registrarColumnasRealesTabla('jugadores', jugadores);
+      registrarColumnasRealesTabla('partidos', partidosRaw);
+      registrarColumnasRealesTabla('entrenadores', entrenadores);
+
       let ofertas_mercado = [];
       try {
         const { data: oMkt, error: eMkt } = await sbClient
@@ -8650,12 +8673,21 @@ const db = {
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     const tieneCond = condicionesExtra && typeof condicionesExtra === 'object' && Object.keys(condicionesExtra).length > 0;
     const prevJugMem = tablaReal === 'jugadores' ? (state.jugadores || []).find((x) => x.id === id) || null : null;
+    const prevClubMem = tablaReal === 'clubes' ? (state.clubes || []).find((x) => x.id === id) || null : null;
     const cambiosProtegidos =
       tablaReal === 'jugadores'
         ? fusionarActualizacionJugadorSegura(prevJugMem, cambios)
         : cambios;
     if (USAR_SUPABASE) {
-      const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambiosProtegidos) : cambiosProtegidos;
+      let cambiosIni = tablaReal === 'ofertas_fichajes'
+        ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambiosProtegidos)
+        : cambiosProtegidos;
+      if (tablaReal === 'clubes') {
+        const filtrado = filtrarPayloadClubPorColumnasReales(prevClubMem, cambiosIni);
+        cambiosIni = filtrado.payload;
+        if (Object.keys(cambiosIni).length === 0) return prevClubMem;
+        if (estaPatchBloqueado('clubes', id, Object.keys(cambiosIni))) return prevClubMem;
+      }
       const scopeId = TABLAS_SALA_SCOPED.has(tablaReal) ? (salaIdScope || cambiosProtegidos?.sala_id || state.sala?.id || null) : null;
       const buildQ = (payload) => {
         let q = sbClient.from(tablaReal).update(payload).eq('id', id);
@@ -8670,14 +8702,33 @@ const db = {
         return q.select().single();
       };
       let { data, error } = await buildQ(cambiosIni);
-      if (error && (error.code === 'PGRST204' || error.code === '42703' || error.code === '23514')) {
+      if (error && esErrorHttpNoReintentable(error)) {
+        const colFaltante = extraerColumnaFaltanteErrorSupabase(error);
+        if (colFaltante && Object.prototype.hasOwnProperty.call(cambiosIni, colFaltante)) {
+          registrarErrorPatchUnaVez(tablaReal, id, error, Object.keys(cambiosIni), { bloquearKey: false });
+          const cambiosReintento = { ...cambiosIni };
+          delete cambiosReintento[colFaltante];
+          if (Object.keys(cambiosReintento).length === 0) return prevClubMem;
+          const retry = await buildQ(cambiosReintento);
+          data = retry.data;
+          error = retry.error;
+          if (error && esErrorHttpNoReintentable(error)) {
+            registrarErrorPatchUnaVez(tablaReal, id, error, Object.keys(cambiosReintento), { bloquearKey: true });
+            return prevClubMem;
+          }
+        } else {
+          registrarErrorPatchUnaVez(tablaReal, id, error, Object.keys(cambiosIni), { bloquearKey: true });
+          return prevClubMem;
+        }
+      } else if (error && error.code === '23514') {
         const cambiosCompat = sanitizarCompatibilidadSupabase(tablaReal, cambiosIni);
-        if (Object.keys(cambiosCompat).length === 0) return null;
+        if (Object.keys(cambiosCompat).length === 0) return prevClubMem;
         const retry = await buildQ(cambiosCompat);
         data = retry.data;
         error = retry.error;
       }
       if (error) throw error;
+      if (data && tablaReal === 'clubes') registrarColumnasRealesTabla('clubes', data);
       return data ?? null;
     }
     await hidratarLocalDB();
@@ -8713,17 +8764,32 @@ const db = {
     if (!listaActualizaciones || listaActualizaciones.length === 0) return;
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     const jugMemMap = tablaReal === 'jugadores' ? new Map((state.jugadores || []).map((x) => [x.id, x])) : null;
+    const clubMemMap = tablaReal === 'clubes' ? new Map((state.clubes || []).map((x) => [x.id, x])) : null;
     if (USAR_SUPABASE) {
-      const lote = 40;
-      for (let i = 0; i < listaActualizaciones.length; i += lote) {
-        const slice = listaActualizaciones.slice(i, i + lote);
-        await Promise.all(
+      // Deduplicar por id y omitir actualizaciones vacías o bloqueadas tras 400/404
+      const dedupMap = new Map();
+      for (const item of listaActualizaciones) {
+        if (item && item.id) dedupMap.set(item.id, item);
+      }
+      const listaFinal = Array.from(dedupMap.values());
+      const lote = tablaReal === 'clubes' ? 6 : 30;
+      for (let i = 0; i < listaFinal.length; i += lote) {
+        const slice = listaFinal.slice(i, i + lote);
+        await Promise.allSettled(
           slice.map(async ({ id, _salaScope, ...cambios }) => {
             const cambiosSeg =
               tablaReal === 'jugadores'
                 ? fusionarActualizacionJugadorSegura(jugMemMap?.get(id) || null, cambios)
                 : cambios;
-            const cambiosIni = tablaReal === 'ofertas_fichajes' ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambiosSeg) : cambiosSeg;
+            let cambiosIni = tablaReal === 'ofertas_fichajes'
+              ? sanitizarCompatibilidadSupabase('ofertas_fichajes', cambiosSeg)
+              : cambiosSeg;
+            if (tablaReal === 'clubes') {
+              const filtrado = filtrarPayloadClubPorColumnasReales(clubMemMap?.get(id) || null, cambiosIni);
+              cambiosIni = filtrado.payload;
+              if (Object.keys(cambiosIni).length === 0) return;
+              if (estaPatchBloqueado('clubes', id, Object.keys(cambiosIni))) return;
+            }
             const scopeId = TABLAS_SALA_SCOPED.has(tablaReal)
               ? (salaIdScope || _salaScope || cambiosSeg.sala_id || state.sala?.id || null)
               : null;
@@ -8733,13 +8799,32 @@ const db = {
               return q;
             };
             let { error } = await buildQ(cambiosIni);
-            if (error && (error.code === 'PGRST204' || error.code === '42703' || error.code === '23514')) {
+            if (error && esErrorHttpNoReintentable(error)) {
+              const colFaltante = extraerColumnaFaltanteErrorSupabase(error);
+              if (colFaltante && Object.prototype.hasOwnProperty.call(cambiosIni, colFaltante)) {
+                registrarErrorPatchUnaVez(tablaReal, id, error, Object.keys(cambiosIni), { bloquearKey: false });
+                const cambiosReintento = { ...cambiosIni };
+                delete cambiosReintento[colFaltante];
+                if (Object.keys(cambiosReintento).length === 0) return;
+                const retry = await buildQ(cambiosReintento);
+                error = retry.error;
+                if (error && esErrorHttpNoReintentable(error)) {
+                  registrarErrorPatchUnaVez(tablaReal, id, error, Object.keys(cambiosReintento), { bloquearKey: true });
+                }
+              } else {
+                registrarErrorPatchUnaVez(tablaReal, id, error, Object.keys(cambiosIni), { bloquearKey: true });
+              }
+              return;
+            }
+            if (error && error.code === '23514') {
               const cambiosCompat = sanitizarCompatibilidadSupabase(tablaReal, cambiosIni);
               if (Object.keys(cambiosCompat).length === 0) return;
               const retry = await buildQ(cambiosCompat);
               error = retry.error;
             }
-            if (error) throw error;
+            if (error) {
+              registrarErrorPatchUnaVez(tablaReal, id, error, Object.keys(cambiosIni), { bloquearKey: false });
+            }
           })
         );
       }
@@ -8959,6 +9044,133 @@ const db = {
 // ============================================================================
 // COMPATIBILIDAD SUPABASE (SI EL ESQUEMA REMOTO AÚN NO SE ACTUALIZÓ)
 // ============================================================================
+const COLUMNAS_VIRTUALES_CLUBES_PROHIBIDAS = new Set([
+  'media_general',
+  'plantel_count',
+  'calendario',
+  'seguro_medico',
+]);
+const _columnasRealesPorTabla = new Map();
+const _erroresPatchRegistrados = new Set();
+const _patchesBloqueadosKeys = new Set();
+const _columnasBloqueadasPorTabla = new Map();
+
+function registrarColumnasRealesTabla(tabla, filaOLista) {
+  if (!tabla || !filaOLista) return;
+  const arr = Array.isArray(filaOLista) ? filaOLista : [filaOLista];
+  let setCols = _columnasRealesPorTabla.get(tabla);
+  if (!setCols) {
+    setCols = new Set();
+    _columnasRealesPorTabla.set(tabla, setCols);
+  }
+  for (const row of arr) {
+    if (!row || typeof row !== 'object') continue;
+    for (const k of Object.keys(row)) {
+      if (tabla === 'clubes' && COLUMNAS_VIRTUALES_CLUBES_PROHIBIDAS.has(k) && arr.length > 1) {
+        // solo agregar si vino realmente de Supabase (se llama antes de normalizar en cargarMundoCompleto)
+        setCols.add(k);
+      } else {
+        setCols.add(k);
+      }
+    }
+  }
+}
+
+function extraerColumnaFaltanteErrorSupabase(err) {
+  const txt = `${err?.message || ''} ${err?.details || ''} ${err?.hint || ''}`;
+  const m1 = txt.match(/Could not find the ['"]([a-zA-Z0-9_]+)['"] column/i);
+  if (m1 && m1[1]) return m1[1];
+  const m2 = txt.match(/column\s+(?:[a-zA-Z0-9_]+\.)?["']?([a-zA-Z0-9_]+)["']?\s+of relation/i);
+  if (m2 && m2[1]) return m2[1];
+  const m3 = txt.match(/column\s+["']?([a-zA-Z0-9_]+)["']?\s+does not exist/i);
+  if (m3 && m3[1]) return m3[1];
+  return null;
+}
+
+function esErrorHttpNoReintentable(err) {
+  const st = Number(err?.status || err?.statusCode || 0);
+  const code = String(err?.code || '');
+  return st === 400 || st === 404 || code === 'PGRST204' || code === '42703' || code === 'PGRST205' || code === '42P01';
+}
+
+function estaPatchBloqueado(tabla, id, cols = []) {
+  const key = `${tabla}:${id || 'all'}:${(Array.isArray(cols) ? cols : []).slice().sort().join(',')}`;
+  return _patchesBloqueadosKeys.has(key);
+}
+
+function registrarErrorPatchUnaVez(tabla, id, err, colsIntentadas = [], { bloquearKey = false } = {}) {
+  const st = Number(err?.status || err?.statusCode || 0);
+  const code = String(err?.code || '');
+  const colFaltante = extraerColumnaFaltanteErrorSupabase(err);
+  if (colFaltante) {
+    const setCols = _columnasRealesPorTabla.get(tabla);
+    if (setCols) setCols.delete(colFaltante);
+    let bloqSet = _columnasBloqueadasPorTabla.get(tabla);
+    if (!bloqSet) {
+      bloqSet = new Set();
+      _columnasBloqueadasPorTabla.set(tabla, bloqSet);
+    }
+    bloqSet.add(colFaltante);
+  }
+  const colsKey = (Array.isArray(colsIntentadas) ? colsIntentadas : []).slice().sort().join(',');
+  if (bloquearKey) {
+    _patchesBloqueadosKeys.add(`${tabla}:${id || 'all'}:${colsKey}`);
+  }
+  const claveLog = `${tabla}:${st || code}:${colFaltante || colsKey}`;
+  if (!_erroresPatchRegistrados.has(claveLog)) {
+    _erroresPatchRegistrados.add(claveLog);
+    console.error(`[Supabase PATCH ${st || code}] tabla=${tabla}`, err?.message || err, err?.details || '');
+  }
+}
+
+function filtrarPayloadClubPorColumnasReales(clubFilaOriginal, cambiosRaw) {
+  if (!cambiosRaw || typeof cambiosRaw !== 'object') return { payload: {}, extras: {}, hayExtras: false };
+  const tablaColsSet = _columnasRealesPorTabla.get('clubes');
+  const bloqColsSet = _columnasBloqueadasPorTabla.get('clubes');
+  const rowKeys = clubFilaOriginal && typeof clubFilaOriginal === 'object' ? Object.keys(clubFilaOriginal) : [];
+  // Preferir las columnas reales devueltas por Supabase; si aún no se leyó, usar las claves de la fila original.
+  const allowedSet = tablaColsSet && tablaColsSet.size > 0
+    ? tablaColsSet
+    : (rowKeys.length > 0 ? new Set(rowKeys) : null);
+
+  const payload = {};
+  const extras = {};
+  let hayExtras = false;
+
+  for (const [k, v] of Object.entries(cambiosRaw)) {
+    if (k === 'id' || k === '_salaScope' || v === undefined) continue;
+    const bloq = Boolean(bloqColsSet && bloqColsSet.has(k));
+    const virtualNoPermitida = COLUMNAS_VIRTUALES_CLUBES_PROHIBIDAS.has(k) && (!allowedSet || !allowedSet.has(k));
+    const existeReal = !allowedSet || allowedSet.has(k);
+    if (!bloq && !virtualNoPermitida && existeReal) {
+      payload[k] = v;
+    } else {
+      extras[k] = v;
+      hayExtras = true;
+    }
+  }
+
+  // Persistir extras/virtuales dentro de opinion_aficion solo para clubes humanos (evita PATCH masivos sobre CPU)
+  const esHumano = Boolean(clubFilaOriginal?.es_humano || (clubFilaOriginal?.id && clubFilaOriginal.id === state.miClubId));
+  if (
+    hayExtras &&
+    esHumano &&
+    (!allowedSet || allowedSet.has('opinion_aficion')) &&
+    (!bloqColsSet || !bloqColsSet.has('opinion_aficion'))
+  ) {
+    const opBase =
+      payload.opinion_aficion && typeof payload.opinion_aficion === 'object'
+        ? payload.opinion_aficion
+        : clubFilaOriginal?.opinion_aficion && typeof clubFilaOriginal.opinion_aficion === 'object'
+        ? clubFilaOriginal.opinion_aficion
+        : {};
+    const extrasPrev = opBase._extras_club && typeof opBase._extras_club === 'object' ? opBase._extras_club : {};
+    payload.opinion_aficion = { ...opBase, _extras_club: { ...extrasPrev, ...extras } };
+  }
+
+  return { payload, extras, hayExtras };
+}
+
 function sanitizarCompatibilidadSupabase(tabla, registro) {
   const copia = { ...registro };
   if (tabla === 'jugadores') {
@@ -24903,32 +25115,47 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     const listoSiguiente = club.es_humano ? Boolean(dir.modo_vacaciones) : false;
     const cambioListo = Boolean(club.listo_siguiente_jornada) !== listoSiguiente;
 
-    if (cambioObra || cambioEstEstado || delta !== 0 || moralNueva !== moralAnterior || cambioCrisis || cambioListo || cambioMesa || armoniaClub.score !== club.armonia_vestuario) {
+    // Prohibir PATCH masivos sobre los ~66 clubes CPU en cada fecha:
+    // solo persistir clubes humanos modificados o clubes con cambio real de presupuesto/estadio/moral/listo.
+    const esClubHumanoUpd = Boolean(club.es_humano || club.id === state.miClubId);
+    const hayCambioEconomicoOReal =
+      delta !== 0 ||
+      cambioObra ||
+      cambioEstEstado ||
+      moralNueva !== moralAnterior ||
+      cambioCrisis ||
+      cambioListo ||
+      (esClubHumanoUpd && cambioMesa);
+    if (hayCambioEconomicoOReal) {
       estCfg.obras = obrasRestantes;
       const nuevoNivel = Math.max(1, Math.min(5, Math.round((estCfg.tribunas + estCfg.cesped + estCfg.comercio) / 3)));
-      const nuevaDir = {
-        ...dir,
-        fechas_negativo: nuevoNeg,
-        crisis_financiera: nuevaCrisis,
-        crisis_jugadores_ids: crisisIds,
-        hitos_presidente: hitosAct,
-        enojo_dt: enojoNuevo,
-        decisiones_mesa: {
-          ...mesaAct,
-          activos: nuevosActivosMesa,
-          cadena_pendiente: nuevaCadena,
-        },
-      };
-      clubesActualizados.push({
-        id: club.id,
-        presupuesto: nuevoPres,
-        estadio_config: estCfg,
-        estadio_nivel: nuevoNivel,
-        moral_hinchada: moralNueva,
-        armonia_vestuario: armoniaClub.score,
-        directiva_presidente: nuevaDir,
-        listo_siguiente_jornada: listoSiguiente,
-      });
+      const patchClub = { id: club.id };
+      if (delta !== 0 || nuevoPres !== (club.presupuesto || 0)) patchClub.presupuesto = nuevoPres;
+      if (cambioObra || cambioEstEstado) {
+        patchClub.estadio_config = estCfg;
+        patchClub.estadio_nivel = nuevoNivel;
+      }
+      if (moralNueva !== moralAnterior) patchClub.moral_hinchada = moralNueva;
+      if (cambioListo) patchClub.listo_siguiente_jornada = listoSiguiente;
+      if (esClubHumanoUpd) {
+        patchClub.armonia_vestuario = armoniaClub.score;
+        patchClub.directiva_presidente = {
+          ...dir,
+          fechas_negativo: nuevoNeg,
+          crisis_financiera: nuevaCrisis,
+          crisis_jugadores_ids: crisisIds,
+          hitos_presidente: hitosAct,
+          enojo_dt: enojoNuevo,
+          decisiones_mesa: {
+            ...mesaAct,
+            activos: nuevosActivosMesa,
+            cadena_pendiente: nuevaCadena,
+          },
+        };
+      }
+      if (Object.keys(patchClub).length > 1) {
+        clubesActualizados.push(patchClub);
+      }
     }
   }
 
