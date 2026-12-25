@@ -12629,6 +12629,100 @@ function obtenerVivoActualCfg(sala = state.sala) {
   return cfg.vivo_actual || cfg.transmision_vivo || null;
 }
 
+function esVivoActualColgado(tv, sala = state.sala, jornadaActual = null) {
+  if (!tv || typeof tv !== 'object') return false;
+  if (
+    estaVivoEnPantallaActivo() &&
+    String(state.vivoEnPantalla?.id || '') === String(tv.id || '') &&
+    state.vivoEnPantalla?.finalizadoVisual !== true
+  ) {
+    return false;
+  }
+  const jAct = jornadaActual !== null ? Number(jornadaActual) : Number(sala?.jornada_actual || 1);
+  if (
+    !tv.es_pretemporada &&
+    Number(tv.jornada || 0) > 0 &&
+    Number.isFinite(jAct) &&
+    Number(tv.jornada) < jAct
+  ) {
+    return true;
+  }
+  if (tv.activa === false) return true;
+  const inicioMs = Number(tv.inicio_ms || tv.iniciada_en_ms || 0);
+  const dur = Number(tv.duracion_ms || 90000);
+  if (inicioMs <= 0 || dur <= 0) return true;
+  return Date.now() - inicioMs >= dur;
+}
+
+function esLockAvanceExpirado(lockIso) {
+  if (!lockIso) return false;
+  const ts = Date.parse(lockIso);
+  return !Number.isFinite(ts) || Date.now() > ts;
+}
+
+function avisarBloqueoJornada(mensaje, tipo = 'error') {
+  state.avisoBloqueoJornada = String(mensaje || '').trim();
+  const el = document.getElementById('aviso-bloqueo-jornada');
+  if (el) {
+    el.textContent = state.avisoBloqueoJornada;
+    el.classList.toggle('hidden', !state.avisoBloqueoJornada);
+  }
+  if (state.avisoBloqueoJornada) {
+    toast(state.avisoBloqueoJornada, tipo);
+  }
+}
+
+function limpiarAvisoBloqueoJornada() {
+  state.avisoBloqueoJornada = '';
+  const el = document.getElementById('aviso-bloqueo-jornada');
+  if (el) {
+    el.textContent = '';
+    el.classList.add('hidden');
+  }
+}
+
+async function limpiarCandadoYVivoColgados(salaRef = state.sala, { jornadaActual = null, persistir = true } = {}) {
+  if (!salaRef || typeof salaRef !== 'object') return { limpio: false, lockLimpio: false, vivoLimpio: false, cfg: null };
+  const jAct = jornadaActual !== null ? Number(jornadaActual) : Number(salaRef.jornada_actual || 1);
+  const prevCfg = salaRef.config_competiciones && typeof salaRef.config_competiciones === 'object'
+    ? { ...salaRef.config_competiciones }
+    : {};
+  let lockLimpio = false;
+  let vivoLimpio = false;
+
+  if (prevCfg.avanzando_lock_hasta && esLockAvanceExpirado(prevCfg.avanzando_lock_hasta)) {
+    prevCfg.avanzando_lock_hasta = null;
+    lockLimpio = true;
+  }
+  if (prevCfg.vivo_actual && esVivoActualColgado(prevCfg.vivo_actual, salaRef, jAct)) {
+    prevCfg.vivo_actual = null;
+    vivoLimpio = true;
+  }
+  if (prevCfg.transmision_vivo && esVivoActualColgado(prevCfg.transmision_vivo, salaRef, jAct)) {
+    prevCfg.transmision_vivo = null;
+    vivoLimpio = true;
+  }
+
+  const limpio = lockLimpio || vivoLimpio;
+  if (limpio) {
+    salaRef.config_competiciones = prevCfg;
+    if (persistir && salaRef.id) {
+      try {
+        await db.actualizarPorId(
+          'salas',
+          salaRef.id,
+          { config_competiciones: prevCfg },
+          null,
+          { jornada_actual: jAct }
+        );
+      } catch {
+        // continuar con limpieza local; la escritura del candado también guardará el estado limpio
+      }
+    }
+  }
+  return { limpio, lockLimpio, vivoLimpio, cfg: prevCfg };
+}
+
 function estaAvanceBloqueadoRemoto(sala = state.sala) {
   const lockIso = sala?.config_competiciones?.avanzando_lock_hasta;
   if (!lockIso) return false;
@@ -12640,8 +12734,10 @@ async function adquirirCandadoAvanceSala(salaId, { jornadaActual = null } = {}) 
   const salaRef = state.sala?.id === salaId ? state.sala : await db.cargarMundoCompleto(salaId).then((m) => m?.sala);
   if (!salaRef) return { ok: false, motivo: 'Sala no disponible.' };
   const jAct = jornadaActual !== null ? Number(jornadaActual) : Number(salaRef.jornada_actual || 1);
+  // Liberar automáticamente candados expirados o vivo_actual colgados de jornadas anteriores
+  await limpiarCandadoYVivoColgados(salaRef, { jornadaActual: jAct, persistir: false });
   if (estaAvanceBloqueadoRemoto(salaRef)) {
-    return { ok: false, motivo: 'Hay un avance de jornada en curso por otro usuario.' };
+    return { ok: false, motivo: 'Ya hay una simulación de jornada corriendo en este mismo segundo por otro usuario. Esperá unos segundos y volvé a intentar.' };
   }
   const ahoraMs = Date.now();
   const calAct = normalizarCalendarioSala(salaRef, state.competiciones, state.partidos);
@@ -12667,7 +12763,7 @@ async function adquirirCandadoAvanceSala(salaId, { jornadaActual = null } = {}) 
     { jornada_actual: jAct }
   );
   if (!updated) {
-    return { ok: false, motivo: 'La jornada ya fue actualizada por otro usuario.' };
+    return { ok: false, motivo: 'La jornada ya fue actualizada por otro usuario. Recargá e intentá nuevamente.' };
   }
   if (state.sala?.id === salaId) {
     state.sala.config_competiciones = nextCfg;
@@ -15626,19 +15722,35 @@ async function aplicarRecuperacionDiaEntreno(clubIdsExcluidos = new Set()) {
   }
 }
 
-async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVencimiento = false, motivo = '' } = {}) {
-  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.jornadaEnCursoLock || state.avanceEnCursoLock) return false;
-  if (estaAvanceBloqueadoRemoto(state.sala)) return false;
+async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVencimiento = false, esManual = false, motivo = '' } = {}) {
+  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') {
+    if (esManual) avisarBloqueoJornada('La sala no está en curso en este momento.');
+    return false;
+  }
+  if (state.jornadaEnCursoLock || state.avanceEnCursoLock) {
+    if (esManual) avisarBloqueoJornada('Ya hay una simulación corriendo en este mismo segundo. Esperá un instante y volvé a intentar.', 'info');
+    return false;
+  }
+  if (esManual) {
+    limpiarAvisoBloqueoJornada();
+    await limpiarCandadoYVivoColgados(state.sala, { jornadaActual: Number(state.sala.jornada_actual || 1), persistir: true });
+  }
+  if (estaAvanceBloqueadoRemoto(state.sala)) {
+    if (esManual) avisarBloqueoJornada('Hay un avance de jornada en curso por otro usuario en este mismo segundo. Esperá unos segundos y volvé a intentar.', 'info');
+    return false;
+  }
   if (isTransmisionEnVivoActiva(state.sala)) {
     activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+    if (esManual) avisarBloqueoJornada('Ya hay una transmisión en vivo de esta jornada en curso hasta el minuto 90.', 'info');
     return false;
   }
   const ahoraMs = Date.now();
   const calAct = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
-  if (calAct.pausado_inactividad && porVencimiento) {
+  if (calAct.pausado_inactividad && porVencimiento && !esManual) {
     return false;
   }
-  if (estaEnPausaNocturnaAR(ahoraMs) && porVencimiento) {
+  // La pausa nocturna (00:00–08:00 GMT-3) solo frena el disparo automático, nunca un clic manual.
+  if (estaEnPausaNocturnaAR(ahoraMs) && porVencimiento && !esManual) {
     return false;
   }
 
@@ -17279,19 +17391,20 @@ async function elegirInvitacionPretemporada(opcionId, { autoIniciarFase = true }
 }
 
 async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdquirido = false } = {}) {
-  if (!state.sala) return;
+  if (!state.sala) return false;
   if (!lockYaAdquirido && state.avanceEnCursoLock) {
-    toast('Hay un avance de jornada en curso. Aguardá un instante.', 'info');
-    return;
+    avisarBloqueoJornada('Ya hay una simulación corriendo en este mismo segundo. Esperá un instante y volvé a intentar.', 'info');
+    return false;
   }
+  await limpiarCandadoYVivoColgados(state.sala, { jornadaActual: Number(state.sala.jornada_actual || 1), persistir: true });
   if (estaAvanceBloqueadoRemoto(state.sala)) {
-    toast('Hay un avance de jornada en curso por otro usuario.', 'info');
-    return;
+    avisarBloqueoJornada('Hay un avance de jornada en curso por otro usuario en este mismo segundo. Esperá unos segundos y volvé a intentar.', 'info');
+    return false;
   }
   if (isTransmisionEnVivoActiva(state.sala)) {
     activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
-    toast('Hay una transmisión en vivo en curso hasta el minuto 90.', 'error');
-    return;
+    avisarBloqueoJornada('Hay una transmisión en vivo en curso hasta el minuto 90.', 'error');
+    return false;
   }
   const salaId = state.sala.id;
   const tempAct = Number(state.sala.temporada_actual || 1);
@@ -24271,13 +24384,14 @@ function verificarYProgramarCopasYCampeones({
 
 async function simularPartidosLote(partidosASimular, recargarUI = true) {
   if (!state.sala || !Array.isArray(partidosASimular) || partidosASimular.length === 0) return;
-  if (isTransmisionEnVivoActiva(state.sala)) {
-    activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
-    toast('Ya hay una transmisión en vivo abierta hasta el minuto 90.', 'info');
-    return;
-  }
   const salaIdSim = state.sala.id;
   const jornadaActual = Number(state.sala.jornada_actual || 1);
+  await limpiarCandadoYVivoColgados(state.sala, { jornadaActual, persistir: false });
+  if (isTransmisionEnVivoActiva(state.sala)) {
+    activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+    avisarBloqueoJornada('Ya hay una transmisión en vivo abierta hasta el minuto 90.', 'info');
+    return;
+  }
   // Regla dura: incremento literal de exactamente +1 jornada por ejecución (sin saltos ni bucles).
   const siguienteJornada = jornadaActual + 1;
 
@@ -24285,7 +24399,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   // exigiendo en el .update() que jornada_actual siga siendo exactamente jornadaActual.
   const candado = await adquirirCandadoAvanceSala(salaIdSim, { jornadaActual });
   if (!candado.ok) {
-    toast(candado.motivo || 'Avance bloqueado: la jornada ya está siendo procesada.', 'info');
+    avisarBloqueoJornada(candado.motivo || 'Avance bloqueado: la jornada ya está siendo procesada.', 'info');
     return;
   }
 
@@ -26076,21 +26190,26 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
 }
 
-async function jugarProximaJornada(forzadoPorRegla = false) {
-  if (!state.sala) return;
+async function jugarProximaJornada(forzadoPorRegla = false, { esManual = true } = {}) {
+  if (!state.sala) return false;
+  if (esManual) limpiarAvisoBloqueoJornada();
   if (state.jornadaEnCursoLock || state.avanceEnCursoLock) {
-    toast('Hay un avance de jornada en curso. Aguardá un instante.', 'info');
-    return;
+    avisarBloqueoJornada('Ya hay una simulación corriendo en este mismo segundo. Esperá un instante y volvé a intentar.', 'info');
+    return false;
   }
+  const jActClick = Number(state.sala.jornada_actual || 1);
+  // Limpiar automáticamente candados vencidos y transmisiones colgadas de jornadas anteriores antes de validar/simular
+  await limpiarCandadoYVivoColgados(state.sala, { jornadaActual: jActClick, persistir: true });
   if (estaAvanceBloqueadoRemoto(state.sala)) {
-    toast('Otro usuario está iniciando esta jornada. Aguardá un instante.', 'info');
-    return;
+    avisarBloqueoJornada('Otro usuario está iniciando esta jornada en este mismo segundo. Esperá unos segundos y volvé a intentar.', 'info');
+    return false;
   }
   if (isTransmisionEnVivoActiva(state.sala)) {
     activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
-    toast('Hay una jornada en vivo en curso hasta el minuto 90.', 'error');
-    return;
+    avisarBloqueoJornada('Hay una jornada en vivo en curso hasta el minuto 90.', 'error');
+    return false;
   }
+  const esAdminRol = usuarioEsAdminAprobado();
   if (esEtapaPretemporadaActiva(state.sala, state.partidos)) {
     const preEst = obtenerEstadoPretemporadaSala(state.sala);
     const humanosPre = state.clubes.filter((c) => c.es_humano);
@@ -26100,13 +26219,12 @@ async function jugarProximaJornada(forzadoPorRegla = false) {
     const horPre = state.sala?.config_competiciones?.horario_proxima_fecha;
     const tsHorPre = horPre ? Date.parse(horPre) : NaN;
     const horVencidoPre = Number.isFinite(tsHorPre) && Date.now() >= tsHorPre;
-    if (preEst.fase_pretemporada === 'EN_CURSO' || forzadoPorRegla || todosListosPre || horVencidoPre) {
-      await ejecutarJornadaPretemporada(forzadoPorRegla || todosListosPre || horVencidoPre);
-      return;
+    if (preEst.fase_pretemporada === 'EN_CURSO' || forzadoPorRegla || todosListosPre || horVencidoPre || (esManual && esAdminRol)) {
+      return await ejecutarJornadaPretemporada(forzadoPorRegla || todosListosPre || horVencidoPre || (esManual && esAdminRol));
     }
-    toast('Elige una Copa de Pretemporada o marca Listo para iniciar la Jornada 1/5.', 'info');
+    avisarBloqueoJornada('Elige una Copa de Pretemporada o marca Listo para iniciar la Jornada 1/5.', 'info');
     await abrirModalPretemporada();
-    return;
+    return false;
   }
   const calJ = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
   const { requeridos: humanosReq } = obtenerHumanosRequeridosHoy(calJ, state.sala, state.clubes, state.partidos, state.competiciones);
@@ -26116,19 +26234,20 @@ async function jugarProximaJornada(forzadoPorRegla = false) {
   const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
   const tsHorario = horarioIso ? Date.parse(horarioIso) : NaN;
   const horaVencida = Number.isFinite(tsHorario) && Date.now() >= tsHorario;
-  if (!forzadoPorRegla && !state.autoSimEnCurso && !todosListos && !horaVencida) {
-    toast('La jornada solo avanza cuando todos confirman Listo o se cumple el Horario Pactado.', 'error');
-    return;
+  if (!forzadoPorRegla && !state.autoSimEnCurso && !todosListos && !horaVencida && !(esManual && esAdminRol)) {
+    avisarBloqueoJornada('La jornada solo avanza cuando todos confirman Listo, se cumple el Horario Pactado o con rol Admin.', 'error');
+    return false;
   }
   const pendientes = state.partidos.filter((p) => p.temporada === state.sala.temporada_actual && !p.jugado);
   if (pendientes.length === 0) {
-    toast('Todos los partidos de la temporada ya finalizaron.');
-    return;
+    avisarBloqueoJornada('Todos los partidos de la temporada ya finalizaron.', 'info');
+    return false;
   }
   const minJ = Math.min(...pendientes.map((p) => Number(p.jornada || 1)));
-  await avanzarDiaVirtualCalendario({
-    usarRedistribucion: Boolean(todosListos && !horaVencida),
+  return await avanzarDiaVirtualCalendario({
+    usarRedistribucion: Boolean((todosListos || (esManual && esAdminRol)) && !horaVencida),
     porVencimiento: Boolean(!todosListos && horaVencida),
+    esManual: Boolean(esManual),
     motivo: `Jornada ${minJ} en vivo (90 minutos en 90 segundos)`,
   });
 }
@@ -34760,7 +34879,10 @@ function renderResumen() {
   const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha || '';
   const tsHorarioRes = horarioIso ? Date.parse(horarioIso) : NaN;
   const horaVencida = Number.isFinite(tsHorarioRes) && Date.now() >= tsHorarioRes;
-  const puedeAvanzarJornada = !vivoActivo && (todosListos || horaVencida);
+  const vivoBloqueaBoton =
+    estaVivoEnPantallaActivo() ||
+    (vivoActivo && !esVivoActualColgado(tvCfg, state.sala, jornadaActRes));
+  const puedeAvanzarJornada = !vivoBloqueaBoton && (todosListos || horaVencida || usuarioEsAdminAprobado());
   const horarioInputVal = (() => {
     if (!horarioIso) return '';
     try {
@@ -35276,7 +35398,7 @@ function renderResumen() {
           ? `<button id="btn-avanzar-temporada" class="w-full min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition-colors">Avanzar Temporada</button>`
           : `<button id="btn-jugar-jornada" ${puedeAvanzarJornada ? '' : 'disabled'} class="w-full min-h-[46px] rounded-xl ${puedeAvanzarJornada ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-panel border border-white/10 text-slate-400 opacity-75 cursor-not-allowed'} font-semibold text-sm transition-colors tabular-nums">
               ${
-                vivoActivo
+                vivoBloqueaBoton
                   ? `Transmisión En Vivo (${minVivo}' / 90')`
                   : enEtapaPretemporada
                   ? puedeAvanzarJornada
@@ -35286,7 +35408,8 @@ function renderResumen() {
                   ? `Iniciar Jornada ${jornadaResumenMostrar} En Vivo`
                   : `Esperando Listos (${listosCount}/${reqRes.length}) o Horario`
               }
-            </button>`
+            </button>
+            <div id="aviso-bloqueo-jornada" role="alert" class="${state.avisoBloqueoJornada ? '' : 'hidden'} px-3 py-2 rounded-xl bg-amber-950/50 border border-amber-500/45 text-xs text-amber-200 leading-snug">${esc(state.avisoBloqueoJornada || '')}</div>`
       }
       ${
         !finTemporada
@@ -35574,7 +35697,25 @@ function renderResumen() {
   enlazarBarraCuentaEventos();
 
   const btnJugar = document.getElementById('btn-jugar-jornada');
-  if (btnJugar) btnJugar.onclick = async () => { btnJugar.disabled = true; await jugarProximaJornada(); };
+  if (btnJugar) {
+    btnJugar.onclick = async () => {
+      const txtPrev = btnJugar.textContent;
+      btnJugar.disabled = true;
+      btnJugar.textContent = 'Iniciando jornada en vivo...';
+      let inicioOk = false;
+      try {
+        inicioOk = Boolean(await jugarProximaJornada(false, { esManual: true }));
+      } catch (err) {
+        avisarBloqueoJornada(`No se pudo iniciar la jornada: ${err?.message || 'error inesperado.'}`, 'error');
+      } finally {
+        const btnAct = document.getElementById('btn-jugar-jornada');
+        if (btnAct && !inicioOk && !estaVivoEnPantallaActivo()) {
+          btnAct.disabled = false;
+          btnAct.textContent = txtPrev;
+        }
+      }
+    };
+  }
 
   const btnAvanzar = document.getElementById('btn-avanzar-temporada');
   if (btnAvanzar) {
@@ -35638,8 +35779,21 @@ function renderResumen() {
   const btnJugarPreAhora = document.getElementById('btn-jugar-pre-ahora');
   if (btnJugarPreAhora) {
     btnJugarPreAhora.onclick = async () => {
+      const txtPrev = btnJugarPreAhora.textContent;
       btnJugarPreAhora.disabled = true;
-      await jugarProximaJornada();
+      btnJugarPreAhora.textContent = 'Iniciando...';
+      let inicioOk = false;
+      try {
+        inicioOk = Boolean(await jugarProximaJornada(false, { esManual: true }));
+      } catch (err) {
+        avisarBloqueoJornada(`No se pudo iniciar la fecha: ${err?.message || 'error inesperado.'}`, 'error');
+      } finally {
+        const btnAct = document.getElementById('btn-jugar-pre-ahora');
+        if (btnAct && !inicioOk && !estaVivoEnPantallaActivo()) {
+          btnAct.disabled = false;
+          btnAct.textContent = txtPrev;
+        }
+      }
     };
   }
 
