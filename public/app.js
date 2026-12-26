@@ -8630,6 +8630,7 @@ const db = {
       registrarColumnasRealesTabla('clubes', clubesRaw);
       registrarColumnasRealesTabla('jugadores', jugadores);
       registrarColumnasRealesTabla('partidos', partidosRaw);
+      registrarColumnasRealesTabla('movimientos_financieros', movimientos);
       registrarColumnasRealesTabla('entrenadores', entrenadores);
 
       let ofertas_mercado = [];
@@ -8768,9 +8769,12 @@ const db = {
     if (rows.length === 0) return [];
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     const esOfertas = tablaReal === 'ofertas_mercado' || tablaReal === 'ofertas_fichajes';
+    const esMovFin = tablaReal === 'movimientos_financieros';
     if (USAR_SUPABASE) {
       if (esOfertas) {
         await asegurarColumnasRealesOfertasMercado();
+      } else if (esMovFin) {
+        await asegurarColumnasRealesMovimientosFinancieros();
       }
       const resultado = [];
       const lote = 250;
@@ -8778,15 +8782,19 @@ const db = {
         const slice = rows.slice(i, i + lote);
         let sliceFinal = esOfertas
           ? slice.map((r) => filtrarPayloadOfertaMercadoPorColumnasReales(tablaReal, r).payload)
+          : esMovFin
+          ? slice.map((r) => filtrarPayloadMovimientoFinancieroPorColumnasReales(r))
           : slice;
         let { data, error } = await sbClient.from(tablaReal).insert(sliceFinal).select();
         let intentosCols = 0;
-        while (error && esOfertas && intentosCols < 6 && (error.code === 'PGRST204' || error.code === '42703' || Number(error.status || error.statusCode || 0) === 400)) {
+        while (error && (esOfertas || esMovFin) && intentosCols < 6 && (error.code === 'PGRST204' || error.code === '42703' || Number(error.status || error.statusCode || 0) === 400)) {
           const colFalt = extraerColumnaFaltanteErrorSupabase(error);
           if (!colFalt) break;
           registrarErrorPatchUnaVez(tablaReal, 'insert', error, Object.keys(sliceFinal[0] || {}), { bloquearKey: false });
           intentosCols += 1;
-          sliceFinal = slice.map((r) => filtrarPayloadOfertaMercadoPorColumnasReales(tablaReal, r).payload);
+          sliceFinal = esOfertas
+            ? slice.map((r) => filtrarPayloadOfertaMercadoPorColumnasReales(tablaReal, r).payload)
+            : slice.map((r) => filtrarPayloadMovimientoFinancieroPorColumnasReales(r));
           const retryCol = await sbClient.from(tablaReal).insert(sliceFinal).select();
           data = retryCol.data;
           error = retryCol.error;
@@ -8799,7 +8807,7 @@ const db = {
         }
         if (error) throw error;
         if (data) {
-          if (esOfertas) registrarColumnasRealesTabla(tablaReal, data);
+          if (esOfertas || esMovFin) registrarColumnasRealesTabla(tablaReal, data);
           resultado.push(...data);
         }
       }
@@ -8825,11 +8833,15 @@ const db = {
         : cambios;
     if (USAR_SUPABASE) {
       const esOfertas = tablaReal === 'ofertas_mercado' || tablaReal === 'ofertas_fichajes';
+      const esMovFin = tablaReal === 'movimientos_financieros';
       if (esOfertas) await asegurarColumnasRealesOfertasMercado();
+      else if (esMovFin) await asegurarColumnasRealesMovimientosFinancieros();
       let cambiosIni = esOfertas
         ? filtrarPayloadOfertaMercadoPorColumnasReales(tablaReal, cambiosProtegidos, {
             filaOriginal: (state.ofertas || []).find((x) => x.id === id) || null,
           }).payload
+        : esMovFin
+        ? filtrarPayloadMovimientoFinancieroPorColumnasReales(cambiosProtegidos)
         : cambiosProtegidos;
       if (tablaReal === 'clubes') {
         const filtrado = filtrarPayloadClubPorColumnasReales(prevClubMem, cambiosIni);
@@ -8837,8 +8849,8 @@ const db = {
         if (Object.keys(cambiosIni).length === 0) return prevClubMem;
         if (estaPatchBloqueado('clubes', id, Object.keys(cambiosIni))) return prevClubMem;
       }
-      if (esOfertas && Object.keys(cambiosIni).length === 0) {
-        return (state.ofertas || []).find((x) => x.id === id) || null;
+      if ((esOfertas || esMovFin) && Object.keys(cambiosIni).length === 0) {
+        return esOfertas ? (state.ofertas || []).find((x) => x.id === id) || null : null;
       }
       const scopeId = TABLAS_SALA_SCOPED.has(tablaReal) ? (salaIdScope || cambiosProtegidos?.sala_id || state.sala?.id || null) : null;
       const buildQ = (payload) => {
@@ -8880,7 +8892,7 @@ const db = {
         error = retry.error;
       }
       if (error) throw error;
-      if (data && (tablaReal === 'clubes' || tablaReal === 'ofertas_mercado' || tablaReal === 'ofertas_fichajes')) {
+      if (data && (tablaReal === 'clubes' || tablaReal === 'ofertas_mercado' || tablaReal === 'ofertas_fichajes' || tablaReal === 'movimientos_financieros')) {
         registrarColumnasRealesTabla(tablaReal, data);
       }
       return data ?? null;
@@ -8936,10 +8948,13 @@ const db = {
                 ? fusionarActualizacionJugadorSegura(jugMemMap?.get(id) || null, cambios)
                 : cambios;
             const esOfertas = tablaReal === 'ofertas_mercado' || tablaReal === 'ofertas_fichajes';
+            const esMovFin = tablaReal === 'movimientos_financieros';
             let cambiosIni = esOfertas
               ? filtrarPayloadOfertaMercadoPorColumnasReales(tablaReal, cambiosSeg, {
                   filaOriginal: (state.ofertas || []).find((x) => x.id === id) || null,
                 }).payload
+              : esMovFin
+              ? filtrarPayloadMovimientoFinancieroPorColumnasReales(cambiosSeg)
               : cambiosSeg;
             if (tablaReal === 'clubes') {
               const filtrado = filtrarPayloadClubPorColumnasReales(clubMemMap?.get(id) || null, cambiosIni);
@@ -8947,7 +8962,7 @@ const db = {
               if (Object.keys(cambiosIni).length === 0) return;
               if (estaPatchBloqueado('clubes', id, Object.keys(cambiosIni))) return;
             }
-            if (esOfertas && Object.keys(cambiosIni).length === 0) return;
+            if ((esOfertas || esMovFin) && Object.keys(cambiosIni).length === 0) return;
             const scopeId = TABLAS_SALA_SCOPED.has(tablaReal)
               ? (salaIdScope || _salaScope || cambiosSeg.sala_id || state.sala?.id || null)
               : null;
@@ -9250,6 +9265,84 @@ async function asegurarColumnasRealesOfertasMercado() {
   return null;
 }
 
+const COLUMNAS_BASE_MOVIMIENTOS_FINANCIEROS = new Set([
+  'id',
+  'sala_id',
+  'club_id',
+  'temporada',
+  'tipo',
+  'concepto',
+  'monto',
+  'created_at',
+]);
+
+async function asegurarColumnasRealesMovimientosFinancieros() {
+  const tablaReal = 'movimientos_financieros';
+  const actual = _columnasRealesPorTabla.get(tablaReal);
+  if (actual && actual.size > 0) return actual;
+  if (Array.isArray(state.movimientos) && state.movimientos.length > 0) {
+    registrarColumnasRealesTabla(tablaReal, state.movimientos);
+    const loaded = _columnasRealesPorTabla.get(tablaReal);
+    if (loaded && loaded.size > 0) return loaded;
+  }
+  if (!USAR_SUPABASE || typeof sbClient === 'undefined' || !sbClient) return null;
+  if (_probeEsquemaOfertasHecho.has(tablaReal)) return null;
+  _probeEsquemaOfertasHecho.add(tablaReal);
+  try {
+    const { data, error } = await conTimeoutRed(sbClient.from(tablaReal).select('*').limit(1), 15000);
+    if (!error && Array.isArray(data) && data.length > 0) {
+      registrarColumnasRealesTabla(tablaReal, data);
+      return _columnasRealesPorTabla.get(tablaReal) || null;
+    }
+  } catch {
+    // continuar con respaldo seguro de columnas base conocidas
+  }
+  return null;
+}
+
+function filtrarPayloadMovimientoFinancieroPorColumnasReales(rawPayload) {
+  if (!rawPayload || typeof rawPayload !== 'object') return {};
+  const setTabla = _columnasRealesPorTabla.get('movimientos_financieros');
+  const bloqSet = _columnasBloqueadasPorTabla.get('movimientos_financieros');
+  const stateSample = Array.isArray(state.movimientos) && state.movimientos.length > 0 ? Object.keys(state.movimientos[0] || {}) : [];
+  const allowedSet =
+    setTabla && setTabla.size > 0
+      ? setTabla
+      : stateSample.length > 0
+      ? new Set(stateSample)
+      : COLUMNAS_BASE_MOVIMIENTOS_FINANCIEROS;
+
+  const copia = { ...rawPayload };
+  const jornadaVal = copia.jornada;
+  delete copia.jornada;
+
+  if (jornadaVal !== undefined && jornadaVal !== null && String(jornadaVal).trim() !== '') {
+    const tagJ = `[J${jornadaVal}]`;
+    const colTexto =
+      Object.prototype.hasOwnProperty.call(copia, 'concepto') || allowedSet.has('concepto')
+        ? 'concepto'
+        : Object.prototype.hasOwnProperty.call(copia, 'descripcion') || allowedSet.has('descripcion')
+        ? 'descripcion'
+        : null;
+    if (colTexto) {
+      const txtAct = String(copia[colTexto] || '').trim();
+      if (!new RegExp(`\\[J${String(jornadaVal).replace(/[^\w-]/g, '')}\\]`, 'i').test(txtAct)) {
+        copia[colTexto] = txtAct ? `${tagJ} ${txtAct}` : tagJ;
+      }
+    }
+  }
+
+  const payload = {};
+  for (const [k, v] of Object.entries(copia)) {
+    if (k === '_salaScope' || k === 'jornada' || v === undefined) continue;
+    const bloq = Boolean(bloqSet && bloqSet.has(k));
+    if (!bloq && allowedSet.has(k)) {
+      payload[k] = v;
+    }
+  }
+  return payload;
+}
+
 function filtrarPayloadOfertaMercadoPorColumnasReales(tabla, rawPayload, { filaOriginal = null, extrasBase = null } = {}) {
   const tablaReal = tabla || tablaOfertasRemota || 'ofertas_mercado';
   if (!rawPayload || typeof rawPayload !== 'object') {
@@ -9488,6 +9581,8 @@ function sanitizarCompatibilidadSupabase(tabla, registro) {
     delete copia.clave_idempotencia;
     if (copia.estado === 'CONTRAOFERTA') copia.estado = 'PENDIENTE';
     if (copia.estado === 'EXPIRADA') copia.estado = 'RECHAZADA';
+  } else if (tabla === 'movimientos_financieros') {
+    return filtrarPayloadMovimientoFinancieroPorColumnasReales(copia);
   }
   return copia;
 }
@@ -11280,36 +11375,48 @@ async function elegirDecisionAsesor(asesorClave, opcionId, esCadena = false) {
   };
 
   const nuevoEnojo = opcion.calmarEnojoDt ? 0 : dir.enojo_dt || 0;
-  await Promise.all([
-    updatesJug.length > 0 ? db.actualizarLote('jugadores', updatesJug) : Promise.resolve(),
-    db.actualizarPorId('clubes', club.id, {
-      presupuesto: nuevoPres,
-      moral_hinchada: nuevaMoral,
-      estadio_config: estCfg,
-      directiva_presidente: {
-        ...dir,
-        enojo_dt: nuevoEnojo,
-        afectos_jugadores: afectosMap,
-        decisiones_mesa: nuevaMesa,
-      },
-    }),
-    costo > 0 || opcion.ingresoInmediato
-      ? db.insertar('movimientos_financieros', {
-          id: uuid(),
-          sala_id: state.sala.id,
-          club_id: club.id,
-          temporada: state.sala.temporada_actual,
-          jornada: jornadaAct,
-          tipo: opcion.ingresoInmediato ? 'DECISION_ASESOR_INGRESO' : 'DECISION_ASESOR_GASTO',
-          concepto: `Mesa de Decisiones: ${opcion.titulo}`,
-          monto: Number(opcion.ingresoInmediato || 0) - costo,
-          created_at: new Date().toISOString(),
-        })
-      : Promise.resolve(),
-  ]);
-  cerrarModal();
-  await abrirSala(state.sala.id);
-  toast(`Decisión aplicada: ${opcion.titulo}`);
+  try {
+    await Promise.all([
+      updatesJug.length > 0 ? db.actualizarLote('jugadores', updatesJug) : Promise.resolve(),
+      db.actualizarPorId('clubes', club.id, {
+        presupuesto: nuevoPres,
+        moral_hinchada: nuevaMoral,
+        estadio_config: estCfg,
+        directiva_presidente: {
+          ...dir,
+          enojo_dt: nuevoEnojo,
+          afectos_jugadores: afectosMap,
+          decisiones_mesa: nuevaMesa,
+        },
+      }),
+      costo > 0 || opcion.ingresoInmediato
+        ? db.insertar(
+            'movimientos_financieros',
+            filtrarPayloadMovimientoFinancieroPorColumnasReales({
+              id: uuid(),
+              sala_id: state.sala.id,
+              club_id: club.id,
+              temporada: state.sala.temporada_actual,
+              tipo: opcion.ingresoInmediato ? 'DECISION_ASESOR_INGRESO' : 'DECISION_ASESOR_GASTO',
+              concepto: `[J${jornadaAct}] Mesa de Decisiones: ${opcion.titulo}`,
+              monto: Number(opcion.ingresoInmediato || 0) - costo,
+              created_at: new Date().toISOString(),
+            })
+          )
+        : Promise.resolve(),
+    ]);
+    cerrarModal();
+    await abrirSala(state.sala.id);
+    toast(`Decisión aplicada: ${opcion.titulo}`);
+  } catch (err) {
+    console.error('Error al aplicar decisión de asesor:', err, {
+      code: err?.code,
+      details: err?.details,
+      hint: err?.hint,
+    });
+    const detalleErr = [err?.message || String(err), err?.details || '', err?.hint || ''].filter(Boolean).join(' · ');
+    toast(`No se pudo guardar la decisión: ${detalleErr}`, 'error');
+  }
 }
 
 function abrirModalMesaDecisiones() {
@@ -11409,10 +11516,24 @@ function abrirModalMesaDecisiones() {
   abrirModal(html);
   document.getElementById('cerrar-modal-mesa')?.addEventListener('click', cerrarModal);
   document.querySelectorAll('.btn-decision-cadena').forEach((btn) => {
-    btn.addEventListener('click', () => elegirDecisionAsesor(btn.dataset.asesor, btn.dataset.op, true));
+    btn.addEventListener('click', async () => {
+      try {
+        await elegirDecisionAsesor(btn.dataset.asesor, btn.dataset.op, true);
+      } catch (err) {
+        console.error('Error en decisión encadenada:', err);
+        toast(`No se pudo guardar la decisión: ${err?.message || String(err)}`, 'error');
+      }
+    });
   });
   document.querySelectorAll('.btn-decision-asesor').forEach((btn) => {
-    btn.addEventListener('click', () => elegirDecisionAsesor(btn.dataset.asesor, btn.dataset.op, false));
+    btn.addEventListener('click', async () => {
+      try {
+        await elegirDecisionAsesor(btn.dataset.asesor, btn.dataset.op, false);
+      } catch (err) {
+        console.error('Error en decisión de asesor:', err);
+        toast(`No se pudo guardar la decisión: ${err?.message || String(err)}`, 'error');
+      }
+    });
   });
 }
 
