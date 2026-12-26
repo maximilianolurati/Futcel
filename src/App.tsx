@@ -135,11 +135,23 @@ export interface PatrocinioClub {
   ofertas: SponsorOferta[];
 }
 
+export const COPAS_SPONSORS_OFICIALES = [
+  'Copa Inkorpo Servicios',
+  'Copa Repairalot',
+  'Copa Lurati Consultora',
+  'Copa Cercos Banroso',
+  'Copa Liga de Reyes',
+] as const;
+
 export interface PretemporadaEstadoSala {
   temporada: number;
   fase_pretemporada?: 'ELECCION' | 'EN_CURSO' | 'FINALIZADA';
   jornada_pre?: number;
-  max_jornadas?: 5;
+  max_jornadas?: number;
+  formato?: string | null;
+  es_mini_pretemporada?: boolean;
+  sponsor_nombre?: string | null;
+  sponsors?: string[] | null;
   completada: boolean;
   elecciones: Record<string, string>;
   simulada_club_ids: string[];
@@ -276,9 +288,13 @@ export interface ResumenInicioPretemporada {
   en_pretemporada?: boolean;
   fase_pretemporada?: 'ELECCION' | 'EN_CURSO' | 'FINALIZADA' | null;
   jornada_pre?: number | null;
-  max_jornadas?: 5;
+  max_jornadas?: number;
+  formato?: string | null;
+  es_mini_pretemporada?: boolean;
   puede_inscribirse?: boolean;
   titulo_copa?: string | null;
+  sponsor_nombre?: string | null;
+  sponsors?: string[] | null;
   cupos_disponibles?: number | null;
   inscriptos_humanos?: string[] | null;
   pendientes_eleccion?: string[] | null;
@@ -1532,12 +1548,16 @@ export interface CalendarioHibridoEstado {
   tipo_dia?: 'COPA' | 'LIGA' | 'ENTRENO';
   jornada_dia?: number | null;
   partidos_hoy_count?: number;
+  etapa_actual?: string | null;
 }
 
 export interface TransmisionVivoConfig {
   id?: string;
   activa: boolean;
   es_pretemporada: boolean;
+  es_mini_pretemporada?: boolean;
+  max_jornadas?: number;
+  sponsor_nombre?: string | null;
   temporada: number;
   jornada: number;
   minuto_inicial?: number;
@@ -2168,11 +2188,13 @@ export function filtrarPayloadOfertaMercadoColumnasReales(
   return { payload, extras, colJsonDestino };
 }
 
-export function formatearErrorMercadoSupabase(err: unknown): string | null {
-  if (!err || typeof err !== 'object') return null;
-  const e = err as { status?: number; statusCode?: number; code?: string; message?: string; details?: string };
+export function formatearErrorMercadoSupabase(err: unknown): string {
+  if (!err) return 'Error desconocido al ejecutar la operación de mercado.';
+  if (typeof err === 'string') return err.trim() || 'Error desconocido al ejecutar la operación de mercado.';
+  if (typeof err !== 'object') return String(err);
+  const e = err as { status?: number; statusCode?: number; code?: string; message?: string; details?: string; hint?: string };
   const status = Number(e.status ?? e.statusCode ?? 0);
-  const code = String(e.code ?? '');
+  const code = String(e.code ?? '').trim();
   const esValidacion =
     status === 400 ||
     status === 422 ||
@@ -2183,10 +2205,13 @@ export function formatearErrorMercadoSupabase(err: unknown): string | null {
     code === '23505' ||
     code === '23514' ||
     code === '22P02';
-  if (!esValidacion) return null;
   const msg = String(e.message || '').trim();
   const details = String(e.details || '').trim();
-  return [`Error Supabase (${status || code})${msg ? `: ${msg}` : ''}`, details].filter(Boolean).join(' · ');
+  const hint = String(e.hint || '').trim();
+  const tag = status || code ? ` (${[status || null, code || null].filter(Boolean).join(' · ')})` : '';
+  const prefijo = esValidacion ? `Error Supabase${tag}` : `Error de mercado${tag}`;
+  const cuerpo = msg || (details ? '' : String(err));
+  return [prefijo + (cuerpo ? `: ${cuerpo}` : ''), details, hint].filter(Boolean).join(' · ');
 }
 
 export function PanelVivoSeguro({
@@ -2220,7 +2245,10 @@ export function PanelVivoSeguro({
         <div className="flex items-center gap-2 min-w-0">
           {escudoLocal ? <img src={escudoLocal} alt="Local" className="w-6 h-6 object-contain rounded" /> : null}
           <span className="font-bold text-rose-300 truncate">
-            {vivo?.es_pretemporada ? `Pretemporada J${vivo?.jornada || 1}/5` : `Jornada ${vivo?.jornada || 1}`} · {minAct}&apos; / 90&apos;
+            {vivo?.es_pretemporada
+              ? `${vivo?.es_mini_pretemporada ? 'Mini Pretemporada' : vivo?.sponsor_nombre || 'Pretemporada'} J${vivo?.jornada || 1}/${vivo?.max_jornadas ?? (vivo?.es_mini_pretemporada ? 2 : 4)}`
+              : `Jornada ${vivo?.jornada || 1}`}{' '}
+            · {minAct}&apos; / 90&apos;
           </span>
           {escudoVisitante ? <img src={escudoVisitante} alt="Visitante" className="w-6 h-6 object-contain rounded" /> : null}
         </div>
@@ -2381,9 +2409,22 @@ export function PanelInicioSeguro({
           }`}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="text-xs font-bold text-amber-300">
-              {fechaCalLabel} · Sem. {cal.semana_virtual}
-            </span>
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span className="text-xs font-bold text-amber-300">
+                {fechaCalLabel} · Sem. {cal.semana_virtual}
+              </span>
+              {(cal.etapa_actual ||
+                (pretemporada?.en_pretemporada
+                  ? pretemporada?.es_mini_pretemporada
+                    ? 'Mini Pretemporada'
+                    : 'Pretemporada'
+                  : null)) ? (
+                <span className="px-2 py-0.5 rounded-lg bg-emerald-500/10 border border-emerald-400/35 text-[10px] font-semibold text-emerald-200 truncate">
+                  {cal.etapa_actual ||
+                    (pretemporada?.es_mini_pretemporada ? 'Mini Pretemporada' : 'Pretemporada')}
+                </span>
+              ) : null}
+            </div>
             <span
               className={`text-[10px] font-semibold px-2 py-0.5 rounded-lg border ${
                 cal.pausado_inactividad
@@ -2444,7 +2485,11 @@ export function PanelInicioSeguro({
       {vivoActivoPanel && minVivoPanel < 90 ? (
         <div className="p-4 rounded-2xl bg-rose-950/35 border border-rose-500/45 space-y-1">
           <p className="text-xs text-rose-300 font-bold uppercase tracking-wider">
-            En Vivo · {transmisionVivo?.es_pretemporada ? `Pretemporada J${transmisionVivo?.jornada || 1}/5` : `Jornada ${transmisionVivo?.jornada || 1}`} · {minVivoPanel}&apos; / 90&apos;
+            En Vivo ·{' '}
+            {transmisionVivo?.es_pretemporada
+              ? `${transmisionVivo?.es_mini_pretemporada ? 'Mini Pretemporada' : transmisionVivo?.sponsor_nombre || 'Pretemporada'} J${transmisionVivo?.jornada || 1}/${transmisionVivo?.max_jornadas ?? (transmisionVivo?.es_mini_pretemporada ? 2 : 4)}`
+              : `Jornada ${transmisionVivo?.jornada || 1}`}{' '}
+            · {minVivoPanel}&apos; / 90&apos;
           </p>
           <p className="text-xs text-slate-300">
             Transmisión en curso desde el minuto 0. El marcador final y la tabla definitiva se revelan al llegar al minuto 90.
@@ -2453,14 +2498,27 @@ export function PanelInicioSeguro({
       ) : null}
       {pretemporada?.en_pretemporada ? (
         <div className="p-4 rounded-2xl bg-emerald-950/30 border border-emerald-500/40 space-y-1.5">
-          <p className="text-xs text-emerald-300 font-semibold">
-            Pretemporada J{Math.min(5, Math.max(1, pretemporada?.jornada_pre ?? 1))}/5 ·{' '}
-            {pretemporada?.puede_inscribirse ? 'Inscripción abierta (reemplaza CPU)' : 'En curso'}
-          </p>
-          <p className="text-sm font-bold text-white">{pretemporada?.titulo_copa || 'Elige tu Torneo de Pretemporada'}</p>
-          {typeof pretemporada?.cupos_disponibles === 'number' ? (
-            <p className="text-xs text-slate-300">Cupos disponibles en grupo: {pretemporada.cupos_disponibles}/4</p>
-          ) : null}
+          {(() => {
+            const maxJPreUi = Number(pretemporada?.max_jornadas ?? (pretemporada?.es_mini_pretemporada ? 2 : 4));
+            const jPreUi = Math.min(maxJPreUi, Math.max(1, pretemporada?.jornada_pre ?? 1));
+            const cuposMaxUi = pretemporada?.formato === 'LLAVE_2_SEM' ? Math.max(8, pretemporada?.cupos_disponibles ?? 8) : 4;
+            return (
+              <>
+                <p className="text-xs text-emerald-300 font-semibold">
+                  {pretemporada?.es_mini_pretemporada ? 'Mini Pretemporada' : 'Pretemporada'} J{jPreUi}/{maxJPreUi} ·{' '}
+                  {pretemporada?.puede_inscribirse ? 'Inscripción abierta (reemplaza CPU)' : 'En curso'}
+                </p>
+                <p className="text-sm font-bold text-white">
+                  {pretemporada?.sponsor_nombre || pretemporada?.titulo_copa || 'Elige tu Torneo de Pretemporada'}
+                </p>
+                {typeof pretemporada?.cupos_disponibles === 'number' ? (
+                  <p className="text-xs text-slate-300">
+                    Cupos disponibles: {pretemporada.cupos_disponibles}/{cuposMaxUi}
+                  </p>
+                ) : null}
+              </>
+            );
+          })()}
           {inscriptosPre.length > 0 ? (
             <p className="text-xs text-sky-300">
               Clubes humanos en copa: {inscriptosPre.map((n) => n || 'Club').join(', ')}
@@ -2956,11 +3014,16 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     formScope: string;
     jugadorId: string;
     tipoOperacion: string;
+    timeoutMs?: number;
+    esAgenteLibre?: boolean;
+    clubVendedorId?: string | null;
+    clubDestinoId?: string | null;
     enviar: (claveIdempotencia: string) => Promise<void>;
   }): Promise<boolean> => {
     if (enviandoOfertaRef.current || enviandoOferta) return false;
     const clubId = inicioDatos?.club_id || 'club';
     const jornadaAct = Number(inicioDatos?.jornada_actual || 1);
+    const waitMs = Math.max(15000, Number(params.timeoutMs || 20000));
     const clave =
       clavesIdempotenciaRef.current[params.formScope] ||
       crearClaveIdempotenciaOferta(clubId, params.jugadorId, params.tipoOperacion, jornadaAct);
@@ -2969,20 +3032,43 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     enviandoOfertaRef.current = true;
     setEnviandoOferta(true);
     setAvisoRedMercado(null);
+    let timerId: ReturnType<typeof setTimeout> | null = null;
     try {
-      await params.enviar(clave);
+      await Promise.race([
+        Promise.resolve().then(() => params.enviar(clave)),
+        new Promise<never>((_, reject) => {
+          timerId = setTimeout(() => {
+            const timeoutErr = new Error(`Tiempo de espera agotado (${waitMs} ms) al comunicar con Supabase`) as Error & {
+              code?: string;
+              details?: string;
+              hint?: string;
+            };
+            timeoutErr.code = 'NETWORK_TIMEOUT';
+            timeoutErr.details = 'La operación tardó más de lo esperado; verificá la conexión o reintentá.';
+            timeoutErr.hint = 'Si la oferta ya se registró, revisá Negociaciones antes de reenviar.';
+            reject(timeoutErr);
+          }, waitMs);
+        }),
+      ]);
       delete clavesIdempotenciaRef.current[params.formScope];
       return true;
     } catch (err) {
-      const msgSupabase = formatearErrorMercadoSupabase(err);
-      if (msgSupabase) {
-        console.error('Error real de Supabase en oferta de mercado:', err);
-        setAvisoRedMercado(msgSupabase);
-      } else {
-        setAvisoRedMercado('Sin respuesta de red, reintentá');
-      }
+      const e = err as { status?: number; statusCode?: number; code?: string; message?: string; details?: string; hint?: string };
+      console.error(
+        'Error real en oferta de mercado:',
+        {
+          status: e?.status ?? e?.statusCode ?? null,
+          code: e?.code ?? null,
+          message: e?.message ?? (typeof err === 'string' ? err : null),
+          details: e?.details ?? null,
+          hint: e?.hint ?? null,
+        },
+        err
+      );
+      setAvisoRedMercado(formatearErrorMercadoSupabase(err));
       return false;
     } finally {
+      if (timerId !== null) clearTimeout(timerId);
       enviandoOfertaRef.current = false;
       setEnviandoOferta(false);
     }
