@@ -15707,8 +15707,11 @@ function abrirModalTransmisionEnVivo() {
 const CALENDARIO_TZ_AR = 'America/Argentina/Buenos_Aires';
 const CALENDARIO_DIAS_CORTOS = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
 const CALENDARIO_MESES_CORTOS = ['Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic'];
-const CALENDARIO_INTERVALO_BASE_MIN = 120; // 2 h reales por día virtual (ritmo base: 7 días / 16 h activas ≈ 1 sem/día)
+const CALENDARIO_INTERVALO_BASE_MIN = 120; // 2 h reales por día virtual (ritmo base: 7 días / 14 h activas 08:00–22:00)
 const CALENDARIO_INTERVALO_MIN = 15; // mínimo 15 min reales por día virtual al redistribuir
+const CALENDARIO_HORA_INICIO_AUTO_AR = 8; // 08:00 GMT-3
+const CALENDARIO_HORA_CORTE_AUTO_AR = 22; // tope automático estricto 22:00 GMT-3
+const PRESENCIA_COOLDOWN_MS = 10 * 60 * 1000; // 10 min entre escrituras de presencia
 const CODIGOS_COPAS_CALENDARIO = new Set([
   'COPA_LIBERTADORES',
   'COPA_SUDAMERICANA',
@@ -15778,37 +15781,54 @@ function sumarDiasFechaYMD(ymd, deltaDias = 1) {
 
 function estaEnPausaNocturnaAR(ms = Date.now()) {
   const { hour } = obtenerPartesHoraArgentina(ms);
-  return hour >= 0 && hour < 8;
+  // Tope automático estricto: pausa entre 22:00 y 07:59 GMT-3
+  return hour >= CALENDARIO_HORA_CORTE_AUTO_AR || hour < CALENDARIO_HORA_INICIO_AUTO_AR;
+}
+
+function minutosHastaCorteAutoAR(ms = Date.now()) {
+  const p = obtenerPartesHoraArgentina(ms);
+  if (p.hour >= CALENDARIO_HORA_CORTE_AUTO_AR || p.hour < CALENDARIO_HORA_INICIO_AUTO_AR) return 0;
+  const corteMs = construirMsEnArgentina(p.ymd, CALENDARIO_HORA_CORTE_AUTO_AR, 0, 0);
+  return Math.max(0, Math.floor((corteMs - ms) / 60000));
 }
 
 function minutosHastaMedianocheAR(ms = Date.now()) {
-  const p = obtenerPartesHoraArgentina(ms);
-  if (p.hour >= 0 && p.hour < 8) return 0;
-  const mananaYmd = sumarDiasFechaYMD(p.ymd, 1);
-  const medianocheMs = construirMsEnArgentina(mananaYmd, 0, 0, 0);
-  return Math.max(0, Math.floor((medianocheMs - ms) / 60000));
+  return minutosHastaCorteAutoAR(ms);
 }
 
 function calcularSiguienteTickEnFranja(ahoraMs = Date.now(), intervaloMin = CALENDARIO_INTERVALO_BASE_MIN) {
   const p = obtenerPartesHoraArgentina(ahoraMs);
-  // Si estamos en pausa nocturna (00:00–07:59 GMT-3), el próximo salto se programa a las 08:00 de hoy con ritmo base 2 h
-  if (p.hour >= 0 && p.hour < 8) {
+  // Entre 00:00 y 07:59 GMT-3 retoma hoy a las 08:00 GMT-3
+  if (p.hour < CALENDARIO_HORA_INICIO_AUTO_AR) {
     return {
-      iso: new Date(construirMsEnArgentina(p.ymd, 8, 0, 0)).toISOString(),
+      iso: new Date(construirMsEnArgentina(p.ymd, CALENDARIO_HORA_INICIO_AUTO_AR, 0, 0)).toISOString(),
       intervalo_min: CALENDARIO_INTERVALO_BASE_MIN,
       en_pausa_nocturna: true,
     };
   }
-  const intSafe = clampNum(Math.round(Number(intervaloMin || CALENDARIO_INTERVALO_BASE_MIN)), CALENDARIO_INTERVALO_MIN, CALENDARIO_INTERVALO_BASE_MIN);
-  const candMs = ahoraMs + intSafe * 60000;
-  const mananaYmd = sumarDiasFechaYMD(p.ymd, 1);
-  const medianocheMs = construirMsEnArgentina(mananaYmd, 0, 0, 0);
-  if (candMs >= medianocheMs) {
-    // Lo pendiente al llegar a 00:00 se reanuda a las 08:00 con ritmo base de 2 h
+  // Si ya llegó o pasó el tope de las 22:00 GMT-3, proyecta mañana a las 08:00 GMT-3
+  if (p.hour >= CALENDARIO_HORA_CORTE_AUTO_AR) {
+    const mananaYmd = sumarDiasFechaYMD(p.ymd, 1);
     return {
-      iso: new Date(construirMsEnArgentina(mananaYmd, 8, 0, 0)).toISOString(),
+      iso: new Date(construirMsEnArgentina(mananaYmd, CALENDARIO_HORA_INICIO_AUTO_AR, 0, 0)).toISOString(),
       intervalo_min: CALENDARIO_INTERVALO_BASE_MIN,
+      en_pausa_nocturna: true,
+    };
+  }
+  const intSafe = clampNum(
+    Math.round(Number(intervaloMin || CALENDARIO_INTERVALO_BASE_MIN)),
+    CALENDARIO_INTERVALO_MIN,
+    CALENDARIO_INTERVALO_BASE_MIN
+  );
+  const candMs = ahoraMs + intSafe * 60000;
+  const corteHoyMs = construirMsEnArgentina(p.ymd, CALENDARIO_HORA_CORTE_AUTO_AR, 0, 0);
+  if (candMs >= corteHoyMs) {
+    const mananaYmd = sumarDiasFechaYMD(p.ymd, 1);
+    return {
+      iso: new Date(construirMsEnArgentina(mananaYmd, CALENDARIO_HORA_INICIO_AUTO_AR, 0, 0)).toISOString(),
+      intervalo_min: intSafe,
       en_pausa_nocturna: false,
+      corte_22_alcanzado: true,
     };
   }
   return {
@@ -16045,23 +16065,23 @@ function redistribuirCalendarioAlAdelantar(calActual, ahoraMs = Date.now(), { di
   }
   const ahoraSeguro = Number.isFinite(Number(ahoraMs)) ? Number(ahoraMs) : Date.now();
   const pAr = obtenerPartesHoraArgentina(ahoraSeguro);
-  if (pAr.hour >= 0 && pAr.hour < 8) {
-    // En pausa nocturna, reanuda a las 08:00 con ritmo base de 2 h
+  if (pAr.hour >= CALENDARIO_HORA_CORTE_AUTO_AR || pAr.hour < CALENDARIO_HORA_INICIO_AUTO_AR) {
+    // Entre 22:00 y 07:59 GMT-3, pausa automática y retoma a las 08:00 GMT-3 (arrancando en Lun si cerró Dom)
     const sig = calcularSiguienteTickEnFranja(ahoraSeguro, CALENDARIO_INTERVALO_BASE_MIN);
     cal.intervalo_min = CALENDARIO_INTERVALO_BASE_MIN;
     cal.proximo_tick_en = sig.iso;
     cal.en_pausa_nocturna = true;
     cal.redistribuido = false;
   } else {
-    const minutosRestantes = Math.max(0, Number(minutosHastaMedianocheAR(ahoraSeguro)) || 0);
-    // Si recién terminó Dom (dia_semana_idx ahora es 0 = Lun), usar 7 para la semana nueva
+    const minutosRestantes = Math.max(0, Number(minutosHastaCorteAutoAR(ahoraSeguro)) || 0);
+    // Si recién terminó Dom (dia_semana_idx ahora es 0 = Lun), repartir entre los 7 días virtuales pendientes hasta las 22:00 GMT-3
     const diaIdxSeguro = ((Math.round(Number(cal.dia_semana_idx)) % 7) + 7) % 7;
     const diasRestantesSemana = diaIdxSeguro === 0 ? 7 : 7 - diaIdxSeguro;
     const diasRestantes = Math.max(1, Number(diasRestantesSemana) || 1);
     const intervaloCalc = Math.floor(minutosRestantes / diasRestantes);
     const intervalo = Math.max(
       CALENDARIO_INTERVALO_MIN,
-      Number.isFinite(intervaloCalc) ? intervaloCalc : CALENDARIO_INTERVALO_BASE_MIN
+      Math.min(CALENDARIO_INTERVALO_BASE_MIN, Number.isFinite(intervaloCalc) ? intervaloCalc : CALENDARIO_INTERVALO_BASE_MIN)
     );
     const sig = calcularSiguienteTickEnFranja(ahoraSeguro, intervalo);
     const tsSig = Date.parse(sig.iso);
@@ -16077,6 +16097,14 @@ function redistribuirCalendarioAlAdelantar(calActual, ahoraMs = Date.now(), { di
   return cal;
 }
 
+function obtenerHoraFicticiaPartido(tipo = 'LIGA', fase = '', diaIdx = 6) {
+  const f = String(fase || '').toUpperCase();
+  if (f.includes('FINAL') || f.includes('SUPER')) return '18:00 hs';
+  if (tipo === 'PRETEMPORADA') return '19:30 hs';
+  if (tipo === 'COPA' || Number(diaIdx) === 2) return '21:00 hs';
+  return '17:00 hs';
+}
+
 function formatearFechaVirtualAR(cal) {
   const idx = clampNum(Number(cal?.dia_semana_idx ?? 0), 0, 6);
   const diaNom = CALENDARIO_DIAS_CORTOS[idx] || 'Lun';
@@ -16086,12 +16114,47 @@ function formatearFechaVirtualAR(cal) {
   return `${diaNom} ${dd || 1} ${mesNom} · ${etiTipo}`;
 }
 
+function formatearHoraFicticiaCompletaAR(cal, { tipo = null, fase = '' } = {}) {
+  const idx = clampNum(Number(cal?.dia_semana_idx ?? 0), 0, 6);
+  const diaNom = CALENDARIO_DIAS_CORTOS[idx] || 'Lun';
+  const [, mm, dd] = String(cal?.fecha_virtual_iso || '2026-04-15').split('-').map(Number);
+  const mesNom = CALENDARIO_MESES_CORTOS[Math.max(0, (mm || 1) - 1)] || 'Ene';
+  const tUse = tipo || cal?.tipo_dia || 'LIGA';
+  const horaFic = obtenerHoraFicticiaPartido(tUse, fase, idx);
+  return `${diaNom} ${dd || 1} ${mesNom} · ${horaFic} (hora del torneo)`;
+}
+
 function formatearHoraRealAR(iso) {
   if (!iso) return '--:--';
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return '--:--';
   const p = obtenerPartesHoraArgentina(ts);
   return `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')}`;
+}
+
+function formatearFechaHoraRealAR(iso) {
+  if (!iso) return 'Sin registro';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'Sin registro';
+  const p = obtenerPartesHoraArgentina(ts);
+  return `${String(p.day).padStart(2, '0')}/${String(p.month).padStart(2, '0')} ${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')} hs`;
+}
+
+function formatearHoraRealConexionAR(isoOMs, ahoraMs = Date.now(), { prefijoHoy = 'Jugás hoy' } = {}) {
+  const ts = typeof isoOMs === 'number' ? isoOMs : Date.parse(String(isoOMs || ''));
+  if (!Number.isFinite(ts)) return 'Por definir (GMT-3)';
+  const p = obtenerPartesHoraArgentina(ts);
+  const pHoy = obtenerPartesHoraArgentina(ahoraMs);
+  const hhmm = `${String(p.hour).padStart(2, '0')}:${String(p.minute).padStart(2, '0')} hs`;
+  if (p.ymd === pHoy.ymd) {
+    return `${prefijoHoy} ${hhmm} (hora real GMT-3)`;
+  }
+  const mananaYmd = sumarDiasFechaYMD(pHoy.ymd, 1);
+  if (p.ymd === mananaYmd) {
+    return `Mañana ${hhmm} (hora real GMT-3)`;
+  }
+  const diaRealSem = CALENDARIO_DIAS_CORTOS[(new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay() + 6) % 7] || 'Lun';
+  return `${diaRealSem} ${String(p.day).padStart(2, '0')}/${String(p.month).padStart(2, '0')} · ${hhmm} (hora real GMT-3)`;
 }
 
 function formatearIntervaloMin(min) {
@@ -16221,10 +16284,92 @@ async function registrarPresenciaDiariaClub(salaId) {
   return true;
 }
 
+function obtenerClavePresenciaUsuario() {
+  const uid = obtenerUsuarioAuthId();
+  if (uid) return String(uid);
+  return String(MANAGER_TOKEN || '');
+}
+
+async function registrarPresenciaUsuarioAdminLigera(salaId, { forzar = false } = {}) {
+  if (!salaId || !state.sala || state.sala.id !== salaId) return false;
+  const uid = obtenerClavePresenciaUsuario();
+  if (!uid) return false;
+  const ahoraMs = Date.now();
+  const hoyAr = obtenerPartesHoraArgentina(ahoraMs).ymd;
+  const lsKey = `futcel_pres_u_${salaId}_${uid}`;
+  const ultMem = Number(state.presenciaAdminUltimaEscrituraMs || 0);
+  if (!forzar && ultMem > 0 && ahoraMs - ultMem < PRESENCIA_COOLDOWN_MS) return false;
+  try {
+    const ultLs = Number(localStorage.getItem(lsKey) || 0);
+    if (!forzar && ultLs > 0 && ahoraMs - ultLs < PRESENCIA_COOLDOWN_MS) {
+      state.presenciaAdminUltimaEscrituraMs = ultLs;
+      return false;
+    }
+  } catch {
+    // ignorar si localStorage no está disponible
+  }
+
+  const prevMap =
+    state.sala?.config_competiciones?.presencia_usuarios &&
+    typeof state.sala.config_competiciones.presencia_usuarios === 'object'
+      ? state.sala.config_competiciones.presencia_usuarios
+      : {};
+  const prevEntry = prevMap[uid] && typeof prevMap[uid] === 'object' ? prevMap[uid] : {};
+  const prevIsoTs = prevEntry.ultima_conexion_iso ? Date.parse(prevEntry.ultima_conexion_iso) : 0;
+  if (!forzar && Number.isFinite(prevIsoTs) && prevIsoTs > 0 && ahoraMs - prevIsoTs < PRESENCIA_COOLDOWN_MS) {
+    state.presenciaAdminUltimaEscrituraMs = prevIsoTs;
+    try {
+      localStorage.setItem(lsKey, String(prevIsoTs));
+    } catch {
+      // ignorar
+    }
+    return false;
+  }
+
+  const ingresosHoy =
+    prevEntry.fecha_dia_gmt3 === hoyAr
+      ? Math.max(0, Math.round(Number(prevEntry.ingresos_hoy || 0))) + 1
+      : 1;
+  const nuevoRegistro = {
+    ultima_conexion_iso: new Date(ahoraMs).toISOString(),
+    fecha_dia_gmt3: hoyAr,
+    ingresos_hoy: ingresosHoy,
+  };
+
+  state.presenciaAdminUltimaEscrituraMs = ahoraMs;
+  try {
+    localStorage.setItem(lsKey, String(ahoraMs));
+  } catch {
+    // ignorar
+  }
+  state.calActividadSelfWriteTs = ahoraMs;
+  try {
+    await guardarConfigCompeticionesSala(salaId, (cfg) => {
+      const actualMap =
+        cfg.presencia_usuarios && typeof cfg.presencia_usuarios === 'object'
+          ? { ...cfg.presencia_usuarios }
+          : {};
+      actualMap[uid] = nuevoRegistro;
+      cfg.presencia_usuarios = actualMap;
+      return cfg;
+    });
+    if (state.sala?.config_competiciones) {
+      state.sala.config_competiciones.presencia_usuarios = {
+        ...(state.sala.config_competiciones.presencia_usuarios || {}),
+        [uid]: nuevoRegistro,
+      };
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function registrarActividadHumanaCalendario(salaId) {
   if (!salaId || !state.sala || state.sala.id !== salaId) return;
   if (!obtenerUsuarioAuthId() && !state.miClubId) return;
   await registrarPresenciaDiariaClub(salaId).catch(() => {});
+  await registrarPresenciaUsuarioAdminLigera(salaId).catch(() => {});
   const calRaw = state.sala?.config_competiciones?.calendario;
   const ahoraMs = Date.now();
   const prevTs = calRaw?.ultima_actividad_humana ? Date.parse(calRaw.ultima_actividad_humana) : 0;
@@ -16269,8 +16414,11 @@ function proyectarFechaYHoraRealAR(baseCal, diasDesdeHoy = 0) {
   }
   const ajustarFranja = (tMs) => {
     const p = obtenerPartesHoraArgentina(tMs);
-    if (p.hour >= 0 && p.hour < 8) {
-      return construirMsEnArgentina(p.ymd, 8, 0, 0);
+    if (p.hour < CALENDARIO_HORA_INICIO_AUTO_AR) {
+      return construirMsEnArgentina(p.ymd, CALENDARIO_HORA_INICIO_AUTO_AR, 0, 0);
+    }
+    if (p.hour >= CALENDARIO_HORA_CORTE_AUTO_AR) {
+      return construirMsEnArgentina(sumarDiasFechaYMD(p.ymd, 1), CALENDARIO_HORA_INICIO_AUTO_AR, 0, 0);
     }
     return tMs;
   };
@@ -16298,6 +16446,7 @@ function proyectarFechaYHoraRealAR(baseCal, diasDesdeHoy = 0) {
     etiquetaFechaVirtual: `${diaNomV} ${ddV || 1} ${mesNomV}`,
     horaRealMs: ms,
     etiquetaRealAR: `${diaRealSem} ${String(ddR || 1).padStart(2, '0')}/${String(mmR || 1).padStart(2, '0')} · ${String(pAr.hour).padStart(2, '0')}:${String(pAr.minute).padStart(2, '0')} hs`,
+    etiquetaConexionAR: formatearHoraRealConexionAR(ms, ahoraMs),
   };
 }
 
@@ -16349,12 +16498,13 @@ function construirMiCalendarioUnificado({ soloMiClub = true, limite = 28, inclui
         const soyVis = miId && String(mp.visitante_id) === miId;
         const rivalId = soyVis ? mp.local_id : mp.visitante_id;
         const rivalNom = soyVis ? mp.local : mp.visitante;
+        const horaFicPre = obtenerHoraFicticiaPartido('PRETEMPORADA', mp.fase || '', proy.diaIdx);
         items.push({
           id: mp.id || `pre_${jP}_${mp.local_id}_${mp.visitante_id}`,
           ordenMs: proy.horaRealMs,
           ordenKey: offset * 100 + jP,
-          fecha_virtual: `${proy.etiquetaFechaVirtual} · ${esMiniCal ? 'Mini Pretemp.' : 'Pretemp.'}`,
-          hora_real_ar: proy.etiquetaRealAR,
+          fecha_virtual: `${proy.etiquetaFechaVirtual} · ${horaFicPre} (hora del torneo)`,
+          hora_real_ar: proy.etiquetaConexionAR,
           tipo: 'PRETEMPORADA',
           comp_nombre: nombreCopaCal,
           jornada: jP,
@@ -16402,13 +16552,14 @@ function construirMiCalendarioUnificado({ soloMiClub = true, limite = 28, inclui
     const visObj = clubMap.get(m.visitante_id) || { id: m.visitante_id, nombre: 'Visitante' };
     const rivalObj = soyVis ? locObj : visObj;
     const liveScore = esVivoPart ? calcularMarcadorEnVivo(m, minVivo) : null;
+    const horaFicOf = obtenerHoraFicticiaPartido(esCopa ? 'COPA' : 'LIGA', m.fase || '', proy.diaIdx);
 
     items.push({
       id: m.id,
       ordenMs: m.jugado && !esVivoPart ? 0 : proy.horaRealMs,
       ordenKey: (m.jugado && !esVivoPart ? -10000 : Math.max(0, offset) * 100) + jNum,
-      fecha_virtual: m.jugado && !esVivoPart ? `Disputado · J${jNum}` : `${proy.etiquetaFechaVirtual} · ${esCopa ? 'Copa' : 'Liga'}`,
-      hora_real_ar: m.jugado && !esVivoPart ? 'Finalizado' : esVivoPart ? `En vivo (${minVivo}')` : proy.etiquetaRealAR,
+      fecha_virtual: m.jugado && !esVivoPart ? `Disputado · J${jNum}` : `${proy.etiquetaFechaVirtual} · ${horaFicOf} (hora del torneo)`,
+      hora_real_ar: m.jugado && !esVivoPart ? 'Finalizado' : esVivoPart ? `En vivo (${minVivo}')` : proy.etiquetaConexionAR,
       tipo: esCopa ? 'COPA' : 'LIGA',
       comp_id: m.competicion_id,
       comp_nombre: obtenerNombreCompeticion(comp) || 'Torneo',
@@ -16452,7 +16603,7 @@ function renderMiCalendarioUnificadoHTML({ soloMiClub = true, compacto = false, 
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="min-w-0">
           <h4 class="font-display text-lg font-bold text-white leading-tight">Mi Calendario</h4>
-          <p class="text-[11px] text-slate-400">Días virtuales y hora real estimada (GMT-3, respeta pausa 00:00–08:00).</p>
+          <p class="text-[11px] text-slate-400">Horario del torneo (ficción) y hora real para entrar (GMT-3, pausa automática 22:00–08:00).</p>
         </div>
         ${
           mostrarControles
@@ -16475,13 +16626,15 @@ function renderMiCalendarioUnificadoHTML({ soloMiClub = true, compacto = false, 
                       : it.estado === 'FINAL'
                       ? `<span class="font-mono text-xs font-bold text-emerald-400 tabular-nums">${esc(it.marcador || '')}</span>`
                       : `<span class="px-2 py-0.5 rounded-md bg-canvas border border-white/10 text-[10px] font-semibold text-slate-300">Pendiente</span>`;
-                  return `<div class="px-3 py-2 rounded-xl bg-panel/75 border ${it.es_vivo ? 'border-rose-500/45' : it.es_mio ? 'border-emerald-500/35' : 'border-white/5'} flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs">
-                    <div class="min-w-0 flex-1 space-y-0.5">
+                  return `<div class="px-3 py-2.5 rounded-xl bg-panel/75 border ${it.es_vivo ? 'border-rose-500/45' : it.es_mio ? 'border-emerald-500/35' : 'border-white/5'} flex flex-wrap sm:flex-nowrap items-center justify-between gap-2 text-xs">
+                    <div class="min-w-0 flex-1 space-y-1">
                       <div class="flex flex-wrap items-center gap-1.5">
-                        <span class="px-1.5 py-0.5 rounded border text-[10px] font-bold ${badgeTipo(it.tipo)}">${esc(it.fecha_virtual)}</span>
-                        <span class="text-[10px] font-mono text-amber-300 tabular-nums">${esc(it.hora_real_ar)}</span>
-                        <span class="text-[10px] text-slate-400 truncate">· ${esc(it.comp_nombre)}</span>
+                        <span class="px-1.5 py-0.5 rounded border text-[10px] font-semibold ${badgeTipo(it.tipo)}">${esc(it.fecha_virtual)}</span>
+                        <span class="text-[10px] text-slate-400 truncate">${esc(it.comp_nombre)}</span>
                       </div>
+                      <p class="text-[11px] font-semibold text-amber-300 tabular-nums">
+                        ${it.estado === 'FINAL' || it.estado === 'EN_VIVO' ? esc(it.hora_real_ar) : `Hora real para entrar: ${esc(it.hora_real_ar)}`}
+                      </p>
                       <div class="flex items-center gap-1.5 min-w-0">
                         ${
                           soloMiClub
@@ -16556,7 +16709,7 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
   if (calAct.pausado_inactividad && porVencimiento && !esManual) {
     return false;
   }
-  // La pausa nocturna (00:00–08:00 GMT-3) solo frena el disparo automático, nunca un clic manual.
+  // El tope nocturno (22:00–08:00 GMT-3) solo frena el disparo automático, nunca un clic manual ni consenso.
   if (estaEnPausaNocturnaAR(ahoraMs) && porVencimiento && !esManual) {
     return false;
   }
@@ -16598,8 +16751,9 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         await simularPartidosLote(infoHoy.partidos, true, { lockYaAdquirido: false });
       }
 
-      // Avanzar exactamente +1 día virtual en el calendario híbrido y redistribuir si fue adelanto
-      const calNuevo = usarRedistribucion
+      // Al cerrar partido de Dom virtual (dia_semana_idx === 6), pasa a Lun y reparte equitativamente hasta las 22:00 GMT-3
+      const cerroDomingoVirtual = Number(calAct.dia_semana_idx) === 6;
+      const calNuevo = usarRedistribucion || cerroDomingoVirtual
         ? redistribuirCalendarioAlAdelantar(calAct, Date.now(), { diasAvanzados: 1 })
         : (() => {
             const nowTickMs = Date.now();
@@ -16811,7 +16965,7 @@ async function verificarInicioAutomaticoFecha() {
     return;
   }
 
-  // 2. Si está pausado por inactividad (48–72 h sin ingresos humanos) o en pausa nocturna (00:00–08:00 GMT-3), no avanzar automáticamente
+  // 2. Si está pausado por inactividad (48–72 h sin ingresos humanos) o fuera de horario automático (22:00–08:00 GMT-3), no avanzar automáticamente
   if (cal.pausado_inactividad || estaEnPausaNocturnaAR(ahoraMs)) return;
 
   const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
@@ -35749,12 +35903,44 @@ function renderContenidoModalAdminUsuarios() {
   const aprobados = lista.filter((u) => u.aprobado).length;
   const miUid = state.auth.user?.id;
 
+  const hoyArAdmin = obtenerPartesHoraArgentina(Date.now()).ymd;
+  const presenciaMapAdmin =
+    state.sala?.config_competiciones?.presencia_usuarios &&
+    typeof state.sala.config_competiciones.presencia_usuarios === 'object'
+      ? state.sala.config_competiciones.presencia_usuarios
+      : {};
+  const humanosSalaAdmin = (state.clubes || []).filter((c) => c && c.es_humano);
+  const buscarPresenciaUsuario = (u) => {
+    const porUid = u?.user_id ? presenciaMapAdmin[String(u.user_id)] : null;
+    if (porUid && typeof porUid === 'object') return porUid;
+    const clubMatch = humanosSalaAdmin.find(
+      (c) =>
+        (u?.user_id && String(c.owner_id || c.user_id || '') === String(u.user_id)) ||
+        (u?.email && String(c.manager_email || '').toLowerCase() === String(u.email).toLowerCase())
+    );
+    if (clubMatch?.manager_token && presenciaMapAdmin[String(clubMatch.manager_token)]) {
+      return presenciaMapAdmin[String(clubMatch.manager_token)];
+    }
+    return null;
+  };
+  const obtenerClubNombreUsuario = (u) => {
+    const clubMatch = humanosSalaAdmin.find(
+      (c) =>
+        (u?.user_id && String(c.owner_id || c.user_id || '') === String(u.user_id)) ||
+        (u?.email && String(c.manager_email || '').toLowerCase() === String(u.email).toLowerCase())
+    );
+    return clubMatch?.nombre || null;
+  };
+  const clavesPresenciaLista = Object.entries(presenciaMapAdmin)
+    .filter(([, v]) => v && typeof v === 'object')
+    .sort((a, b) => String(b[1]?.ultima_conexion_iso || '').localeCompare(String(a[1]?.ultima_conexion_iso || '')));
+
   abrirModal(`
     <div class="space-y-4">
       <div class="flex items-start justify-between gap-3">
         <div>
           <p class="text-[11px] font-semibold text-amber-300">Panel de Administrador</p>
-          <h3 class="font-display text-2xl font-bold text-white">Aprobar Usuarios</h3>
+          <h3 class="font-display text-2xl font-bold text-white">Aprobar Usuarios / Actividad</h3>
           <p class="text-xs text-slate-400 tabular-nums">${pendientes} pendiente(s) · ${aprobados} aprobado(s)</p>
         </div>
         <div class="flex items-center gap-2">
@@ -35772,21 +35958,29 @@ function renderContenidoModalAdminUsuarios() {
           ? `<p class="py-8 text-center text-xs text-slate-400">Cargando usuarios registrados...</p>`
           : lista.length === 0
           ? `<p class="py-6 text-center text-xs text-slate-400">No hay usuarios registrados todavía.</p>`
-          : `<div class="space-y-2 max-h-[58vh] overflow-y-auto pr-1">
+          : `<div class="space-y-2 max-h-[42vh] overflow-y-auto pr-1">
               ${lista
                 .map((u) => {
                   const esYo = u.user_id === miUid;
                   const ocupado = state.auth.adminActualizandoId === u.user_id;
                   const fechaTxt = u.creado_en ? new Date(u.creado_en).toLocaleDateString('es-AR') : '';
+                  const pres = buscarPresenciaUsuario(u);
+                  const clubNom = obtenerClubNombreUsuario(u);
+                  const ultConTxt = pres?.ultima_conexion_iso ? formatearFechaHoraRealAR(pres.ultima_conexion_iso) : 'Sin registro';
+                  const ingHoy = pres?.fecha_dia_gmt3 === hoyArAdmin ? Math.max(0, Number(pres.ingresos_hoy || 0)) : 0;
                   return `
                   <div class="p-3.5 rounded-2xl bg-panel/75 border ${u.aprobado ? 'border-white/10' : 'border-amber-500/35'} flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                     <div class="min-w-0 space-y-0.5">
                       <div class="flex flex-wrap items-center gap-1.5">
                         <p class="text-sm font-semibold text-white truncate">${esc(u.email)}</p>
+                        ${clubNom ? `<span class="text-[10px] font-semibold text-emerald-300">· ${esc(clubNom)}</span>` : ''}
                         ${u.es_admin ? `<span class="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 text-[10px] font-bold">ADMIN</span>` : ''}
                       </div>
                       <p class="text-[11px] ${u.aprobado ? 'text-emerald-400' : 'text-amber-300'} tabular-nums">
                         ${u.aprobado ? 'Aprobado' : 'En espera de aprobación'}${fechaTxt ? ` · Alta ${esc(fechaTxt)}` : ''}
+                      </p>
+                      <p class="text-[10.5px] text-slate-300 tabular-nums">
+                        Última conexión (GMT-3): <strong class="text-white">${esc(ultConTxt)}</strong> · Ingresos hoy: <strong class="text-amber-300">${ingHoy}</strong>
                       </p>
                     </div>
                     <div class="shrink-0">
@@ -35806,6 +36000,36 @@ function renderContenidoModalAdminUsuarios() {
                 })
                 .join('')}
             </div>`
+      }
+
+      ${
+        state.sala && clavesPresenciaLista.length > 0
+          ? `<div class="pt-3 border-t border-white/10 space-y-2">
+              <p class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Actividad de la Sala (GMT-3)</p>
+              <div class="space-y-1.5 max-h-[24vh] overflow-y-auto pr-1">
+                ${clavesPresenciaLista
+                  .map(([keyId, pres]) => {
+                    const userObj = lista.find((u) => String(u.user_id) === String(keyId));
+                    const clubObj = humanosSalaAdmin.find(
+                      (c) => String(c.owner_id || c.user_id || '') === String(keyId) || String(c.manager_token || '') === String(keyId)
+                    );
+                    const ingHoy = pres.fecha_dia_gmt3 === hoyArAdmin ? Math.max(0, Number(pres.ingresos_hoy || 0)) : 0;
+                    return `<div class="px-3 py-2 rounded-xl bg-canvas/80 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] tabular-nums">
+                      <div class="min-w-0">
+                        <span class="font-semibold text-white">${esc(clubObj?.nombre || 'Sin club')}</span>
+                        <span class="text-slate-400"> · ${esc(userObj?.email || keyId.slice(0, 12))}</span>
+                      </div>
+                      <div class="text-right text-slate-300 shrink-0">
+                        <span>${esc(formatearFechaHoraRealAR(pres.ultima_conexion_iso))}</span>
+                        <span class="text-slate-600 mx-1">|</span>
+                        <span class="text-amber-300 font-semibold">Ingresos hoy: ${ingHoy}</span>
+                      </div>
+                    </div>`;
+                  })
+                  .join('')}
+              </div>
+            </div>`
+          : ''
       }
     </div>
   `);
@@ -37213,19 +37437,39 @@ function renderResumen() {
       </div>
       ${
         proximo
-          ? `<div class="p-3 rounded-xl bg-panel/80 border ${proximoEsClasico ? 'border-rose-500/40' : 'border-white/5'} flex items-center justify-between gap-2">
-              <div class="min-w-0">
-                <p class="text-[11px] text-emerald-400 font-medium truncate">
-                  ${esc(compNombre(proximo?.competicion_id))} · ${esc(proximo?.fase || 'Partido')}${proximoEsClasico ? ` · <span class="text-rose-300 font-bold">${esc(rivProximo?.etiqueta || 'Clásico')}</span>` : ''}
-                </p>
-                <p class="text-xs sm:text-sm font-semibold text-white truncate mt-0.5 flex flex-wrap items-center gap-1">
-                  <button type="button" data-visor-club="${esc(proximo?.local_id || '')}" class="btn-visor-club ${clasesTextoNombreClub(proximo?.local_id)} hover:text-emerald-300 text-left">${esc(clubNombre(proximo?.local_id))}</button>
-                  <span class="text-slate-500 font-normal">vs</span>
-                  <button type="button" data-visor-club="${esc(proximo?.visitante_id || '')}" class="btn-visor-club ${clasesTextoNombreClub(proximo?.visitante_id)} hover:text-emerald-300 text-left">${esc(clubNombre(proximo?.visitante_id))}</button>
-                </p>
-              </div>
-              <span class="font-mono text-xs text-slate-400 shrink-0 tabular-nums">J${proximo?.jornada ?? jornadaResumenMostrar}</span>
-            </div>`
+          ? (() => {
+              const compProx = competicionesArr.find((c) => c?.id === proximo?.competicion_id);
+              const esCopaProx = esCompeticionCopaCalendario(compProx);
+              const diaTargetProx = esCopaProx ? 2 : 6;
+              const diffProx = ((diaTargetProx - Number(calRes.dia_semana_idx ?? 0)) + 7) % 7;
+              const proyProx = proyectarFechaYHoraRealAR(calRes, diffProx);
+              const horarioFicticioProx = formatearHoraFicticiaCompletaAR(
+                { ...calRes, dia_semana_idx: proyProx.diaIdx, fecha_virtual_iso: proyProx.fechaVirtualIso },
+                { tipo: esCopaProx ? 'COPA' : 'LIGA', fase: proximo?.fase || '' }
+              );
+              const horaRealProx = horarioIso
+                ? formatearHoraRealConexionAR(horarioIso)
+                : proyProx.etiquetaConexionAR;
+              return `<div class="p-3 rounded-xl bg-panel/80 border ${proximoEsClasico ? 'border-rose-500/40' : 'border-white/5'} space-y-2">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="min-w-0">
+                      <p class="text-[11px] text-emerald-400 font-medium truncate">
+                        ${esc(compNombre(proximo?.competicion_id))} · ${esc(proximo?.fase || 'Partido')}${proximoEsClasico ? ` · <span class="text-rose-300 font-bold">${esc(rivProximo?.etiqueta || 'Clásico')}</span>` : ''}
+                      </p>
+                      <p class="text-xs sm:text-sm font-semibold text-white truncate mt-0.5 flex flex-wrap items-center gap-1">
+                        <button type="button" data-visor-club="${esc(proximo?.local_id || '')}" class="btn-visor-club ${clasesTextoNombreClub(proximo?.local_id)} hover:text-emerald-300 text-left">${esc(clubNombre(proximo?.local_id))}</button>
+                        <span class="text-slate-500 font-normal">vs</span>
+                        <button type="button" data-visor-club="${esc(proximo?.visitante_id || '')}" class="btn-visor-club ${clasesTextoNombreClub(proximo?.visitante_id)} hover:text-emerald-300 text-left">${esc(clubNombre(proximo?.visitante_id))}</button>
+                      </p>
+                    </div>
+                    <span class="font-mono text-xs text-slate-400 shrink-0 tabular-nums">J${proximo?.jornada ?? jornadaResumenMostrar}</span>
+                  </div>
+                  <div class="pt-2 border-t border-white/10 space-y-1 text-[11px]">
+                    <p class="text-slate-300">Horario del partido (ficción): <strong class="text-white">${esc(horarioFicticioProx)}</strong></p>
+                    <p class="px-2 py-1 rounded-lg bg-amber-500/15 border border-amber-400/40 text-amber-200 font-semibold tabular-nums">Hora real para entrar: ${esc(horaRealProx)}</p>
+                  </div>
+                </div>`;
+            })()
           : `<div class="p-3 rounded-xl bg-amber-950/30 border border-amber-500/25 text-xs text-amber-200 space-y-2">
               <p>Todos los partidos concluidos. Listo para cambiar de temporada.</p>
               ${
@@ -37489,13 +37733,19 @@ function renderResumen() {
                 ${soyCreadorSala ? `<button id="btn-cal-reanudar-top" type="button" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold">Reanudar</button>` : ''}
               </div>`
             : calRes.en_pausa_nocturna
-            ? `<span class="px-2 py-0.5 rounded-lg bg-indigo-500/20 border border-indigo-400/35 text-[10px] font-semibold text-indigo-200">Pausa nocturna (00:00–08:00 GMT-3)</span>`
-            : `<span class="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-semibold text-emerald-300">Activo 08:00–00:00 GMT-3</span>`
+            ? `<span class="px-2 py-0.5 rounded-lg bg-indigo-500/20 border border-indigo-400/35 text-[10px] font-semibold text-indigo-200">Pausa nocturna (22:00–08:00 GMT-3)</span>`
+            : `<span class="px-2 py-0.5 rounded-lg bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-semibold text-emerald-300">Auto activo 08:00–22:00 GMT-3</span>`
         }
       </div>
-      <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-slate-300">
-        <span>Intervalo: <strong class="font-mono text-white tabular-nums">${esc(formatearIntervaloMin(calRes.intervalo_min))}</strong>${calRes.redistribuido ? ` <span class="text-sky-300">(redistribuido)</span>` : ''}</span>
-        <span>Próximo salto (GMT-3): <strong class="font-mono text-amber-300 tabular-nums">${esc(formatearHoraRealAR(calRes.proximo_tick_en))} hs</strong> · <strong id="lbl-calendario-restante" class="font-mono text-slate-200 tabular-nums">${calRes.pausado_inactividad ? 'Pausado' : esc(formatearRestanteHorario(calRes.proximo_tick_en))}</strong></span>
+      <div class="space-y-1 text-[11px] text-slate-300">
+        <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+          <span>Horario del torneo (ficción): <strong class="text-white">${esc(formatearHoraFicticiaCompletaAR(calRes))}</strong></span>
+          <span>Ritmo: <strong class="font-mono text-white tabular-nums">${esc(formatearIntervaloMin(calRes.intervalo_min))}</strong>${calRes.redistribuido ? ` <span class="text-sky-300">(redistribuido)</span>` : ''}</span>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/35">
+          <span class="text-amber-200 font-semibold tabular-nums">Hora real para entrar: ${esc(formatearHoraRealConexionAR(calRes.proximo_tick_en, Date.now(), { prefijoHoy: 'Próximo salto hoy' }))}</span>
+          <strong id="lbl-calendario-restante" class="font-mono text-amber-300 tabular-nums">${calRes.pausado_inactividad ? 'Pausado' : esc(formatearRestanteHorario(calRes.proximo_tick_en))}</strong>
+        </div>
       </div>
       <div class="grid grid-cols-7 gap-1">
         ${CALENDARIO_DIAS_CORTOS.map((nom, idx) => {
@@ -47047,6 +47297,17 @@ document.addEventListener('DOMContentLoaded', async () => {
       }
     } catch {
       // ignorar
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.sala?.id && puedeEntrarAlJuego()) {
+      registrarPresenciaUsuarioAdminLigera(state.sala.id).catch(() => {});
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (state.sala?.id && puedeEntrarAlJuego()) {
+      registrarPresenciaUsuarioAdminLigera(state.sala.id).catch(() => {});
     }
   });
 
