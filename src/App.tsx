@@ -573,8 +573,18 @@ export interface TraspasoPendienteResumen {
   media?: number;
   club_origen_id?: string | null;
   club_origen_nombre?: string | null;
+  club_destino_id?: string | null;
+  club_comprador_id?: string | null;
   fecha_llegada?: string | null;
+  temporada_llegada?: number | null;
+  jornada_llegada?: number | null;
+  es_mitad_temporada?: boolean;
+  es_precontrato?: boolean;
+  tipo?: string | null;
   ventana_objetivo?: string | null;
+  ventana_llegada?: string | null;
+  momento_llegada?: string | null;
+  etiqueta_ventana?: string | null;
   monto_total?: number;
   monto?: number;
   porcentaje_adquirido?: number;
@@ -4688,3 +4698,210 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     </div>
   );
 }
+
+export interface ContextoVencimientoFichaje {
+  temporadaActual: number;
+  jornadaActual: number;
+  fechaActualIso?: string | null;
+  mitadTemporadaSuperada?: boolean;
+  esRecesoOMini?: boolean;
+  forzarTodosVentana?: boolean;
+  soloVencidos?: boolean;
+}
+
+export interface ResultadoPlanFichajesFuturos<T extends TraspasoPendienteResumen = TraspasoPendienteResumen> {
+  ejecutar: T[];
+  pendientesRestantes: T[];
+  precontratosRestantes: T[];
+  ejecutadosIds: string[];
+}
+
+export function construirClaveIdempotenciaFichaje(tr: TraspasoPendienteResumen): string {
+  if (tr.id) return `ID:${String(tr.id)}`;
+  const tipo = String(tr.tipo || (tr.cat_jugador ? 'CATALOGO' : 'JUGADOR'));
+  const jugKey = String(tr.jugador_id || tr.cat_jugador?.id || tr.nombre_deseado || tr.jugador_nombre || tr.nombre || '');
+  const buyerKey = String(tr.club_destino_id || tr.club_comprador_id || '');
+  const tempKey = String(tr.temporada_llegada || '');
+  const jorKey = String(tr.jornada_llegada || '');
+  const fechaKey = tr.fecha_llegada ? String(tr.fecha_llegada).slice(0, 10) : '';
+  return `${tipo}:${jugKey}:${buyerKey}:${tempKey}:${jorKey}:${fechaKey}`;
+}
+
+function esFichajeMitadTemporadaTs(tr: TraspasoPendienteResumen): boolean {
+  if (tr.es_mitad_temporada === true) return true;
+  const vent = String(tr.ventana_llegada || tr.momento_llegada || '').toUpperCase();
+  if (vent === 'MITAD_TEMPORADA' || vent === 'MINI_PRETEMPORADA' || vent === 'RECESO_APERTURA') return true;
+  return /mitad|apertura|mini\s*pretemporada/i.test(String(tr.etiqueta_ventana || ''));
+}
+
+export function evaluarVencimientoFichajeFuturo(
+  tr: TraspasoPendienteResumen,
+  ctx: ContextoVencimientoFichaje
+): boolean {
+  const temporadaActual = Math.max(1, Number(ctx.temporadaActual || 1));
+  const jornadaActual = Math.max(1, Number(ctx.jornadaActual || 1));
+  const fechaActualIso = ctx.fechaActualIso ? String(ctx.fechaActualIso).slice(0, 10) : '';
+  const mitadSuperada = Boolean(ctx.mitadTemporadaSuperada);
+  const esRecesoOMini = Boolean(ctx.esRecesoOMini);
+  const forzarTodosVentana = Boolean(ctx.forzarTodosVentana);
+
+  const tempLleg = Number(tr.temporada_llegada || 0);
+  const jorLleg = Number(tr.jornada_llegada || 0);
+  const fechaLleg = tr.fecha_llegada ? String(tr.fecha_llegada).slice(0, 10) : '';
+  const marcadoMitad = esFichajeMitadTemporadaTs(tr);
+
+  if (
+    fechaLleg &&
+    /^\d{4}-\d{2}-\d{2}$/.test(fechaLleg) &&
+    fechaActualIso &&
+    /^\d{4}-\d{2}-\d{2}$/.test(fechaActualIso) &&
+    fechaActualIso >= fechaLleg
+  ) {
+    return true;
+  }
+  if (tempLleg > 0 && temporadaActual > tempLleg) return true;
+  if (jorLleg > 0 && (tempLleg === 0 || temporadaActual >= tempLleg) && jornadaActual >= jorLleg) {
+    return true;
+  }
+  if (marcadoMitad && (tempLleg === 0 || temporadaActual >= tempLleg) && (esRecesoOMini || mitadSuperada)) {
+    return true;
+  }
+  if (tempLleg > 0 && temporadaActual === tempLleg && !marcadoMitad && jorLleg === 0) {
+    if (!fechaLleg || forzarTodosVentana || (fechaActualIso && fechaActualIso >= fechaLleg)) {
+      return true;
+    }
+    return false;
+  }
+  if (tempLleg > temporadaActual) return false;
+  if (!fechaLleg && jorLleg === 0 && tempLleg === 0 && !marcadoMitad) {
+    return Boolean(esRecesoOMini || forzarTodosVentana || ctx.soloVencidos === false);
+  }
+  return Boolean(forzarTodosVentana && !marcadoMitad && (!fechaLleg || (fechaActualIso && fechaActualIso >= fechaLleg)));
+}
+
+export function planificarEjecucionFichajesFuturosIdempotente<
+  T extends TraspasoPendienteResumen = TraspasoPendienteResumen,
+>(
+  pendientesRaw: T[],
+  precontratosRaw: T[],
+  ejecutadosPrevios: string[],
+  ctx: ContextoVencimientoFichaje,
+  opciones: {
+    clubActualPorJugador?: Map<string, string | null>;
+    fichadosCatalogoIds?: Set<string>;
+  } = {}
+): ResultadoPlanFichajesFuturos<T> {
+  const ejecutadosSet = new Set(ejecutadosPrevios || []);
+  const clavesCola = new Set<string>();
+  for (const t of pendientesRaw || []) {
+    const buyer = t.club_destino_id || t.club_comprador_id;
+    if (t.jugador_id && buyer) clavesCola.add(`${String(t.jugador_id)}::${String(buyer)}`);
+  }
+  const candidatos: T[] = [...(pendientesRaw || [])];
+  for (const pc of precontratosRaw || []) {
+    const buyer = pc.club_destino_id || pc.club_comprador_id;
+    if (!pc.jugador_id || !buyer) continue;
+    const par = `${String(pc.jugador_id)}::${String(buyer)}`;
+    if (!clavesCola.has(par)) {
+      clavesCola.add(par);
+      candidatos.push({ ...pc, es_precontrato: true } as T);
+    }
+  }
+
+  const ejecutar: T[] = [];
+  const pendientesRestantes: T[] = [];
+  const paresConsumidos = new Set<string>();
+  const clubPorJug = opciones.clubActualPorJugador;
+  const fichadosCat = opciones.fichadosCatalogoIds;
+
+  for (const tr of candidatos) {
+    const buyer = tr.club_destino_id || tr.club_comprador_id || '';
+    const clave = construirClaveIdempotenciaFichaje(tr);
+    if (clave && ejecutadosSet.has(clave)) {
+      if (tr.jugador_id && buyer) paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer)}`);
+      continue;
+    }
+    if (!evaluarVencimientoFichajeFuturo(tr, ctx)) {
+      if (pendientesRaw.includes(tr)) pendientesRestantes.push(tr);
+      continue;
+    }
+    if (tr.tipo === 'CATALOGO' && tr.cat_jugador?.id && fichadosCat?.has(tr.cat_jugador.id)) {
+      if (clave) ejecutadosSet.add(clave);
+      continue;
+    }
+    if (tr.jugador_id && buyer && clubPorJug && String(clubPorJug.get(tr.jugador_id) || '') === String(buyer)) {
+      if (clave) ejecutadosSet.add(clave);
+      paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer)}`);
+      continue;
+    }
+    ejecutar.push(tr);
+    if (clave) ejecutadosSet.add(clave);
+    if (tr.jugador_id && buyer) paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer)}`);
+  }
+
+  const precontratosRestantes = (precontratosRaw || []).filter((pc) => {
+    const buyer = pc.club_destino_id || pc.club_comprador_id;
+    if (!pc.jugador_id || !buyer) return false;
+    return !paresConsumidos.has(`${String(pc.jugador_id)}::${String(buyer)}`);
+  });
+
+  return {
+    ejecutar,
+    pendientesRestantes,
+    precontratosRestantes,
+    ejecutadosIds: Array.from(ejecutadosSet).slice(-500),
+  };
+}
+
+export interface ResultadoChequeoMiniPretemporada {
+  abrir: boolean;
+  marcarHechaSinAbrir: boolean;
+  motivo:
+    | 'YA_REALIZADA_ESTA_TEMP'
+    | 'TEMPORADA_EN_CURSO_POST_MITAD'
+    | 'FINAL_APERTURA_RECIEN_CERRADA'
+    | 'APERTURA_CERRADO_Y_PN_J17_COMPLETADO'
+    | 'PENDIENTE';
+}
+
+export function evaluarAperturaMiniPretemporada(params: {
+  temporadaActual: number;
+  jornadaActual: number;
+  miniPretemporadaHechaTemporada?: number | null;
+  recesoAperturaTempSellado?: number | null;
+  miniPretemporadaActivaOCompletadaTemp?: number | null;
+  aperturaRecienTermino?: boolean;
+  aperturaFinalizada?: boolean;
+  pnJ17Completado?: boolean;
+  clausuraYaEmpezo?: boolean;
+  pnJ18YaEmpezo?: boolean;
+}): ResultadoChequeoMiniPretemporada {
+  const tempInt = Math.max(1, Number(params.temporadaActual || 1));
+  const jornadaInt = Math.max(1, Number(params.jornadaActual || 1));
+
+  if (
+    Number(params.miniPretemporadaHechaTemporada || 0) >= tempInt ||
+    Number(params.recesoAperturaTempSellado || 0) === tempInt ||
+    Number(params.miniPretemporadaActivaOCompletadaTemp || 0) === tempInt
+  ) {
+    return { abrir: false, marcarHechaSinAbrir: false, motivo: 'YA_REALIZADA_ESTA_TEMP' };
+  }
+
+  if (
+    !params.aperturaRecienTermino &&
+    (params.clausuraYaEmpezo || params.pnJ18YaEmpezo || jornadaInt >= 19)
+  ) {
+    return { abrir: false, marcarHechaSinAbrir: true, motivo: 'TEMPORADA_EN_CURSO_POST_MITAD' };
+  }
+
+  if (params.aperturaRecienTermino) {
+    return { abrir: true, marcarHechaSinAbrir: false, motivo: 'FINAL_APERTURA_RECIEN_CERRADA' };
+  }
+
+  if (params.aperturaFinalizada && params.pnJ17Completado !== false) {
+    return { abrir: true, marcarHechaSinAbrir: false, motivo: 'APERTURA_CERRADO_Y_PN_J17_COMPLETADO' };
+  }
+
+  return { abrir: false, marcarHechaSinAbrir: false, motivo: 'PENDIENTE' };
+}
+
