@@ -11663,14 +11663,55 @@ function obtenerClimaPartido(partido) {
   return CLIMAS_PARTIDO[idx] || CLIMAS_PARTIDO[0];
 }
 
+function esEventoCronicaFiltrable(ev) {
+  if (!ev || typeof ev !== 'object') return true;
+  const tipo = String(ev.tipo || '').toUpperCase();
+  if (ev.lado === 'SYS') return true;
+  if (
+    !tipo ||
+    tipo === 'VALORACIONES' ||
+    tipo === 'META_ESTADIO' ||
+    tipo === 'META_XG' ||
+    tipo === 'META_FORMACIONES'
+  ) {
+    return true;
+  }
+  const minNum = Number(ev.min || 0);
+  const textoCheck = `${ev.titulo || ''} ${ev.texto || ''} ${ev.motivo || ''}`;
+  if (minNum === 0 && /alarma\s+m[eé]dica|siente\s+una\s+molestia/i.test(textoCheck)) {
+    return true;
+  }
+  if (tipo === 'LESION') {
+    const jug = String(ev.jugador || '').trim();
+    if (minNum < 3 || !jug || jug.toLowerCase() === 'jugador') return true;
+  }
+  return false;
+}
+
 function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null) {
+  if (!ev || typeof ev !== 'object') return null;
+  const tipo = String(ev.tipo || '').toUpperCase();
+  if (
+    ev.lado === 'SYS' ||
+    tipo === 'VALORACIONES' ||
+    tipo === 'META_ESTADIO' ||
+    tipo === 'META_XG' ||
+    tipo === 'META_FORMACIONES'
+  ) {
+    return null;
+  }
+  const minNum = Number(ev.min || 0);
+  if (minNum === 0 && /alarma\s+m[eé]dica|siente\s+una\s+molestia/i.test(`${ev.titulo || ''} ${ev.texto || ''} ${ev.motivo || ''}`)) {
+    return null;
+  }
+
   const c = clima || obtenerClimaPartido(partido);
-  const seed = `${partido?.id || 'p'}|${ev?.min || 0}|${ev?.tipo || ''}|${ev?.jugador || ev?.entra || ev?.sub || ''}`;
+  const seed = `${partido?.id || 'p'}|${minNum}|${tipo}|${ev?.jugador || ev?.entra || ev?.sub || ''}`;
   const pick = (arr) => arr[Math.floor(hashTextoUnidad(seed) * arr.length) % arr.length];
   const clubEv = ev?.lado === 'L' ? (locClub?.nombre || 'Local') : (visClub?.nombre || 'Visitante');
   const rivalEv = ev?.lado === 'L' ? (visClub?.nombre || 'Visitante') : (locClub?.nombre || 'Local');
 
-  if (ev?.tipo === 'GOL') {
+  if (tipo === 'GOL') {
     const jug = esc(ev.jugador || 'Delantero');
     const asis = ev.asistencia ? esc(ev.asistencia) : null;
     if (ev.sub === 'TIRO_LIBRE') {
@@ -11714,21 +11755,21 @@ function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null
     };
   }
 
-  if (ev?.tipo === 'DT_LECTURA') {
+  if (tipo === 'DT_LECTURA') {
     return {
       titulo: `🧠 Lectura táctica del DT en el entretiempo (${clubEv})`,
       texto: esc(ev.texto || `El técnico de ${clubEv} corrige marcas y ajusta la presión para el complemento.`),
     };
   }
 
-  if (ev?.tipo === 'LLAMADO_DT') {
+  if (tipo === 'LLAMADO_DT') {
     return {
       titulo: `📞 Llamado del Presidente al DT (${clubEv})`,
       texto: esc(ev.texto || `Orden desde el palco: ${ev.resumen_corto || 'ajuste táctico en cancha'}.`),
     };
   }
 
-  if (ev?.tipo === 'BALON_PARADO') {
+  if (tipo === 'BALON_PARADO') {
     const j = esc(ev.j || 'El ejecutante');
     const p = esc(ev.p || 'el arquero');
     if (ev.sub === 'TIRO_LIBRE') {
@@ -11749,7 +11790,7 @@ function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null
     };
   }
 
-  if (ev?.tipo === 'OCASION') {
+  if (tipo === 'OCASION') {
     const j = esc(ev.j || 'El atacante');
     const p = esc(ev.p || 'el arquero');
     if (ev.sub === 'PALO') {
@@ -11788,7 +11829,7 @@ function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null
     };
   }
 
-  if (ev?.tipo === 'CAMBIO') {
+  if (tipo === 'CAMBIO') {
     const entra = esc(ev.entra || '');
     const sale = esc(ev.sale || '');
     return {
@@ -11797,7 +11838,7 @@ function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null
     };
   }
 
-  if (ev?.tipo === 'TARJETA') {
+  if (tipo === 'TARJETA') {
     const jug = esc(ev.jugador || 'Jugador');
     if (ev.tarjeta === 'ROJA') {
       return {
@@ -11814,24 +11855,34 @@ function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null
     };
   }
 
-  if (ev?.tipo === 'CLIMA_CESPED') {
+  if (tipo === 'CLIMA_CESPED') {
     return {
       titulo: `🌱 Estado del campo de juego (${ev.pct ?? 55}%)`,
       texto: `El césped luce castigado y pesado; cuesta hacer circular la pelota por abajo y aumenta el riesgo físico.`,
     };
   }
 
-  if (ev?.tipo === 'NERVIOSISMO') {
+  if (tipo === 'NERVIOSISMO') {
     return {
       titulo: `🏟️ Presión ensordecedora en el estadio (${ev.ocupacion ?? 90}%)`,
       texto: `El aliento masivo de ${clubEv} intimida a los juveniles de ${rivalEv}, que sienten el rigor del escenario.`,
     };
   }
 
-  return {
-    titulo: `🚑 Alarma médica en ${clubEv}`,
-    texto: `${esc(ev?.jugador || 'Jugador')} siente una molestia (${esc(ev?.motivo || 'lesión')}) y debe dejar el campo.`,
-  };
+  if (tipo === 'LESION') {
+    const jugRaw = String(ev.jugador || '').trim();
+    if (minNum < 3 || !jugRaw || jugRaw.toLowerCase() === 'jugador') return null;
+    const jug = esc(jugRaw);
+    const motivo = esc(ev.motivo || ev.gravedad || 'lesión muscular');
+    const reemplazoRaw = String(ev.reemplazo || ev.entra || '').trim();
+    const textoReemplazo = reemplazoRaw ? ` Ingresa ${esc(reemplazoRaw)} en su lugar.` : '';
+    return {
+      titulo: `🚑 Lesión en ${clubEv}: ${jug}`,
+      texto: `${jug} debe dejar la cancha por ${motivo}.${textoReemplazo}`,
+    };
+  }
+
+  return null;
 }
 
 // ============================================================================
@@ -15066,7 +15117,7 @@ function abrirModalTransmisionEnVivo() {
       });
     const rivInfo = metaEst?.rivalidad || evaluarRivalidadPartido(clubMap.get(m.local_id), clubMap.get(m.visitante_id));
     const eventosRaw = cronicaAll.filter(
-      (ev) => ev && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO' && !(ev.tipo === 'LESION' && Number(ev.min || 0) < 3) && Number(ev.min || 0) <= minAct
+      (ev) => !esEventoCronicaFiltrable(ev) && Number(ev.min || 0) <= minAct
     );
     const eventos = [
       ...eventosRaw,
@@ -15421,6 +15472,7 @@ function abrirModalTransmisionEnVivo() {
                     : eventos
                         .map((ev) => {
                           const rel = expandirRelatoEventoCliente(ev, m, loc, vis, climaVivo);
+                          if (!rel) return '';
                           const borde =
                             ev.tipo === 'GOL'
                               ? 'bg-emerald-950/35 border-emerald-500/35'
@@ -24603,17 +24655,21 @@ function simularPartidoIndividual(partido) {
           gravedad: detLes.gravedad,
           tipo: motivo,
         });
-        cronica.push({
-          tipo: 'LESION',
-          min: minLesion,
-          lado: eq.lado,
-          jugador: les.nombre,
-          jugador_id: les.id,
-          fechas,
-          dias_virtuales: detLes.dias_virtuales,
-          gravedad: detLes.gravedad,
-          motivo,
-        });
+        let lesionEvRef = null;
+        if (String(les?.nombre || '').trim()) {
+          lesionEvRef = {
+            tipo: 'LESION',
+            min: minLesion,
+            lado: eq.lado,
+            jugador: les.nombre,
+            jugador_id: les.id,
+            fechas,
+            dias_virtuales: detLes.dias_virtuales,
+            gravedad: detLes.gravedad,
+            motivo,
+          };
+          cronica.push(lesionEvRef);
+        }
         const idxLes = eq.enCancha.findIndex((j) => j.id === les.id);
         if (idxLes !== -1) eq.enCancha.splice(idxLes, 1);
         eq.minutosJugados.set(les.id, Math.max(1, minLesion - (les._entroMin || 0)));
@@ -24628,6 +24684,7 @@ function simularPartidoIndividual(partido) {
           eq.enCancha.push(entraObj);
           eq.cambiosHechos += 1;
           if (entraObj.id) eq.minutosJugados.set(entraObj.id, Math.max(1, 90 - minLesion));
+          if (lesionEvRef && entraObj.nombre) lesionEvRef.reemplazo = entraObj.nombre;
           cronica.push({
             tipo: 'CAMBIO',
             min: minLesion,
@@ -25097,6 +25154,30 @@ function simularPartidoIndividual(partido) {
       lado: 'SYS',
       datos: valoraciones,
       ...(mvpPartido ? { mvp: mvpPartido } : {}),
+    });
+  }
+  if (loc.plantilla.length === 11 && vis.plantilla.length === 11) {
+    const notaPorKey = new Map();
+    for (const v of valoraciones) {
+      if (v.id) notaPorKey.set(v.id, v.nota);
+      if (v.nombre) notaPorKey.set(`${v.lado}|${v.nombre}`, v.nota);
+    }
+    const armarXi = (info, lado) => ({
+      dibujo: String(info.formKey || info.club?.formacion || '4-4-2'),
+      titulares: info.plantilla.slice(0, 11).map((j) => ({
+        pos: j.posicion || 'MED',
+        nombre: j.nombre || 'Jugador',
+        ...(notaPorKey.has(j.id) || notaPorKey.has(`${lado}|${j.nombre}`)
+          ? { nota: Number(notaPorKey.get(j.id) ?? notaPorKey.get(`${lado}|${j.nombre}`)) }
+          : {}),
+      })),
+    });
+    cronica.push({
+      tipo: 'META_FORMACIONES',
+      min: 0,
+      lado: 'SYS',
+      local: armarXi(loc, 'L'),
+      visitante: armarXi(vis, 'V'),
     });
   }
 
@@ -37762,140 +37843,504 @@ function abrirModalCronicaPartido(partidoId) {
   const vis = state.clubes.find((c) => c.id === m.visitante_id);
   const comp = state.competiciones.find((c) => c.id === m.competicion_id);
   const cronicaRaw = Array.isArray(m.cronica) ? m.cronica : [];
-  const metaEstadio =
-    cronicaRaw.find((ev) => ev?.tipo === 'META_ESTADIO') ||
-    (loc ? calcularDatosEstadioPartido(loc, vis, m) : null);
   const rivCronica = evaluarRivalidadPartido(loc, vis);
-  const valBlock = cronicaRaw.find((ev) => ev?.tipo === 'VALORACIONES' && Array.isArray(ev.datos));
-  const mvp = valBlock?.mvp || valBlock?.datos?.slice().sort((a, b) => Number(b.nota || 0) - Number(a.nota || 0))[0] || null;
   const climaCronica = obtenerClimaPartido(m);
-  const eventos = [
-    { tipo: 'OCASION', min: 1, lado: 'L', sub: 'CLIMA' },
-    ...cronicaRaw.filter((ev) => ev && ev.tipo !== 'VALORACIONES' && ev.tipo !== 'META_ESTADIO' && !(ev.tipo === 'LESION' && Number(ev.min || 0) < 3)),
-  ].sort((a, b) => Number(a.min || 0) - Number(b.min || 0));
+
+  // Pasada única O(n) sobre cronicaRaw (sin recorrer state.jugadores ni disparar consultas)
+  let metaEstadio = null;
+  let metaXg = null;
+  let metaFormaciones = null;
+  let valBlock = null;
+  const golesL = [];
+  const golesV = [];
+  const tarjetasL = [];
+  const tarjetasV = [];
+  const cambiosL = [];
+  const cambiosV = [];
+  const notasPorNombreL = new Map();
+  const notasPorNombreV = new Map();
+  const lesionesMap = new Map();
+  const eventos = [{ tipo: 'OCASION', min: 1, lado: 'L', sub: 'CLIMA' }];
+  let llegadasRawL = 0;
+  let llegadasRawV = 0;
+  let faltasL = 0;
+  let faltasV = 0;
+
+  for (let i = 0; i < cronicaRaw.length; i += 1) {
+    const ev = cronicaRaw[i];
+    if (!ev || typeof ev !== 'object') continue;
+    const tipo = String(ev.tipo || '').toUpperCase();
+    if (tipo === 'META_ESTADIO') {
+      metaEstadio = ev;
+      continue;
+    }
+    if (tipo === 'META_XG') {
+      metaXg = ev;
+      continue;
+    }
+    if (tipo === 'META_FORMACIONES') {
+      metaFormaciones = ev;
+      continue;
+    }
+    if (tipo === 'VALORACIONES' && Array.isArray(ev.datos)) {
+      valBlock = ev;
+      for (let j = 0; j < ev.datos.length; j += 1) {
+        const d = ev.datos[j];
+        if (!d?.nombre) continue;
+        if (d.lado === 'L' || d.club_id === m.local_id) notasPorNombreL.set(d.nombre, d.nota);
+        else notasPorNombreV.set(d.nombre, d.nota);
+      }
+      continue;
+    }
+    if (esEventoCronicaFiltrable(ev)) continue;
+
+    const esLoc = ev.lado === 'L';
+    const min = Number(ev.min || 0);
+    if (tipo === 'GOL') {
+      const target = esLoc ? golesL : golesV;
+      target.push(ev);
+      if (esLoc) llegadasRawL += 1;
+      else llegadasRawV += 1;
+      if (ev.sub === 'PENAL' || ev.sub === 'TIRO_LIBRE') {
+        if (esLoc) faltasV += 1;
+        else faltasL += 1;
+      }
+    } else if (tipo === 'TARJETA') {
+      const target = esLoc ? tarjetasL : tarjetasV;
+      target.push(ev);
+      if (esLoc) faltasL += 1;
+      else faltasV += 1;
+    } else if (tipo === 'CAMBIO') {
+      const target = esLoc ? cambiosL : cambiosV;
+      target.push(ev);
+    } else if (tipo === 'OCASION' && (ev.sub === 'PALO' || ev.sub === 'ATAJADA')) {
+      if (esLoc) llegadasRawL += 1;
+      else llegadasRawV += 1;
+    } else if (tipo === 'BALON_PARADO') {
+      if (esLoc) llegadasRawL += 1;
+      else llegadasRawV += 1;
+      if (ev.sub === 'TIRO_LIBRE' || ev.sub === 'PENAL') {
+        if (esLoc) faltasV += 1;
+        else faltasL += 1;
+      }
+    } else if (tipo === 'FALTA') {
+      if (esLoc) faltasL += 1;
+      else faltasV += 1;
+    } else if (tipo === 'LESION') {
+      lesionesMap.set(`${ev.lado}|${min}|${ev.jugador || ''}`, ev);
+    }
+    eventos.push(ev);
+  }
+
+  if (!metaEstadio && loc) {
+    metaEstadio = calcularDatosEstadioPartido(loc, vis, m);
+  }
+  const mvp =
+    valBlock?.mvp ||
+    (valBlock?.datos?.length
+      ? valBlock.datos.reduce((best, cur) => (Number(cur?.nota || 0) > Number(best?.nota || 0) ? cur : best), valBlock.datos[0])
+      : null);
+
+  // Asociar reemplazo a lesiones si ocurrió cambio obligado en el mismo minuto
+  for (let i = 0; i < cambiosL.length; i += 1) {
+    const c = cambiosL[i];
+    const les = lesionesMap.get(`L|${Number(c.min || 0)}|${c.sale || ''}`);
+    if (les && !les.reemplazo && c.entra) les.reemplazo = c.entra;
+  }
+  for (let i = 0; i < cambiosV.length; i += 1) {
+    const c = cambiosV[i];
+    const les = lesionesMap.get(`V|${Number(c.min || 0)}|${c.sale || ''}`);
+    if (les && !les.reemplazo && c.entra) les.reemplazo = c.entra;
+  }
+
+  const ordenarMin = (a, b) => Number(a.min || 0) - Number(b.min || 0);
+  golesL.sort(ordenarMin);
+  golesV.sort(ordenarMin);
+  tarjetasL.sort(ordenarMin);
+  tarjetasV.sort(ordenarMin);
+  cambiosL.sort(ordenarMin);
+  cambiosV.sort(ordenarMin);
+  eventos.sort(ordenarMin);
+
+  // Estadísticas comparativas ligeras (sin inventar datos ruidosos)
+  const tcL = Number(metaXg?.tiros_claros_local);
+  const tfL = Number(metaXg?.tiros_forzados_local);
+  const tcV = Number(metaXg?.tiros_claros_vis);
+  const tfV = Number(metaXg?.tiros_forzados_vis);
+  const tieneMetaTiros = Number.isFinite(tcL) && Number.isFinite(tfL) && Number.isFinite(tcV) && Number.isFinite(tfV);
+  const tirosTotL = tieneMetaTiros ? Math.max(0, tcL + tfL) : llegadasRawL;
+  const tirosTotV = tieneMetaTiros ? Math.max(0, tcV + tfV) : llegadasRawV;
+  const tirosClarosL = tieneMetaTiros ? Math.max(0, tcL) : null;
+  const tirosClarosV = tieneMetaTiros ? Math.max(0, tcV) : null;
+  const xgL = Number.isFinite(Number(metaXg?.xg_local)) ? Number(metaXg.xg_local) : Math.max(Number(m.goles_local || 0) * 0.65, tirosTotL * 0.09);
+  const xgV = Number.isFinite(Number(metaXg?.xg_visitante)) ? Number(metaXg.xg_visitante) : Math.max(Number(m.goles_visitante || 0) * 0.65, tirosTotV * 0.09);
+  const faltasFinalL = Number.isFinite(Number(metaXg?.faltas_local)) ? Number(metaXg.faltas_local) : faltasL;
+  const faltasFinalV = Number.isFinite(Number(metaXg?.faltas_visitante)) ? Number(metaXg.faltas_visitante) : faltasV;
+
+  let posesionL = 50;
+  if (Number.isFinite(Number(metaXg?.posesion_local))) {
+    posesionL = Math.max(25, Math.min(75, Math.round(Number(metaXg.posesion_local))));
+  } else {
+    const pesoL = xgL * 2.2 + tirosTotL * 0.65 + (cambiosL.length ? 0.2 : 0) + 1.25;
+    const pesoV = xgV * 2.2 + tirosTotV * 0.65 + (cambiosV.length ? 0.2 : 0) + 1.0;
+    const sum = pesoL + pesoV;
+    posesionL = sum > 0 ? Math.max(30, Math.min(70, Math.round((pesoL / sum) * 100))) : 50;
+  }
+  const posesionV = 100 - posesionL;
+
+  const pctBarra = (a, b) => {
+    const tot = Math.max(0, a) + Math.max(0, b);
+    if (tot <= 0) return { pL: 50, pV: 50 };
+    const pL = Math.round((Math.max(0, a) / tot) * 100);
+    return { pL, pV: 100 - pL };
+  };
+  const barTiros = pctBarra(tirosTotL, tirosTotV);
+  const barFaltas = pctBarra(faltasFinalL, faltasFinalV);
+  const barXg = pctBarra(xgL, xgV);
+
+  const formatearGolResumen = (ev) => {
+    const min = Number(ev.min || 0);
+    const jug = esc(ev.jugador || 'Jugador');
+    if (ev.sub === 'PENAL') return `${min}' Gol ${jug} (pen.)`;
+    if (ev.asistencia) return `${min}' Gol ${jug} (asist. ${esc(ev.asistencia)})`;
+    return `${min}' Gol ${jug}`;
+  };
+
+  const renderColumnaEventos = (goles, tarjetas, cambios, alineacion) => {
+    const al = alineacion === 'R' ? 'text-right items-end' : 'text-left items-start';
+    const rowDir = alineacion === 'R' ? 'justify-end' : 'justify-start';
+    const golesHtml = goles
+      .map((g) => `<p class="text-[11px] sm:text-xs text-slate-100 leading-snug tabular-nums">${formatearGolResumen(g)}</p>`)
+      .join('');
+    const tarjetasHtml = tarjetas
+      .map((t) => {
+        const esRoja = t.tarjeta === 'ROJA';
+        const icono = `<span class="inline-block w-2 h-2.5 rounded-[2px] shrink-0 ${esRoja ? 'bg-rose-500' : 'bg-amber-400'}"></span>`;
+        const texto = `<span class="text-[11px] text-slate-300 tabular-nums">${esc(t.jugador || 'Jugador')} ${Number(t.min || 0)}'</span>`;
+        return `<div class="flex items-center gap-1.5 ${rowDir}">${alineacion === 'R' ? `${texto}${icono}` : `${icono}${texto}`}</div>`;
+      })
+      .join('');
+    const cambiosHtml = cambios
+      .map(
+        (c) =>
+          `<p class="text-[10.5px] text-slate-400 leading-snug tabular-nums">${Number(c.min || 0)}' Sale ${esc(c.sale || '-')} → Entra ${esc(c.entra || '-')}</p>`
+      )
+      .join('');
+    if (!golesHtml && !tarjetasHtml && !cambiosHtml) {
+      return `<div class="flex flex-col ${al} text-[11px] text-slate-500 py-1">Sin incidencias</div>`;
+    }
+    return `
+      <div class="flex flex-col gap-1.5 ${al}">
+        ${golesHtml ? `<div class="space-y-0.5 w-full">${golesHtml}</div>` : ''}
+        ${tarjetasHtml ? `<div class="space-y-0.5 w-full pt-0.5">${tarjetasHtml}</div>` : ''}
+        ${cambiosHtml ? `<div class="space-y-0.5 w-full pt-0.5 border-t border-white/5">${cambiosHtml}</div>` : ''}
+      </div>
+    `;
+  };
+
+  const tieneFormacionesGuardadas =
+    Boolean(metaFormaciones) &&
+    Array.isArray(metaFormaciones.local?.titulares) &&
+    metaFormaciones.local.titulares.length === 11 &&
+    Array.isArray(metaFormaciones.visitante?.titulares) &&
+    metaFormaciones.visitante.titulares.length === 11;
+
+  const cespedPct = Number(metaEstadio?.cesped_estado_pct ?? 90);
+  const cespedTexto = cespedPct < 60 ? 'Césped pesado' : cespedPct < 78 ? 'Césped regular' : 'Buen estado';
 
   const html = `
-    <div class="space-y-4">
-      <div class="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
+    <div class="space-y-3.5">
+      <!-- Encabezado y Posesión -->
+      <div class="flex items-start justify-between gap-2 pb-2.5 border-b border-white/10">
         <div class="min-w-0 flex-1">
           <div class="flex flex-wrap items-center gap-1.5">
-            <p class="text-[11px] font-semibold text-emerald-400">${esc(comp ? obtenerNombreCompeticion(comp) : 'Partido')} · ${esc(m.fase)} · J${m.jornada} · ${climaCronica.icono} ${esc(climaCronica.nombre)}</p>
+            <p class="text-[11px] font-medium text-emerald-400">${esc(comp ? obtenerNombreCompeticion(comp) : 'Partido')} · ${esc(m.fase)} · J${m.jornada} · ${climaCronica.icono} ${esc(climaCronica.nombre)}</p>
             ${
               rivCronica.esRivalidad
-                ? `<span class="px-1.5 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-200 text-[9px] font-bold">🔥 ${esc(rivCronica.etiqueta)}</span>`
+                ? `<span class="px-1.5 py-0.5 rounded bg-rose-500/15 border border-rose-500/35 text-rose-200 text-[9px] font-semibold">🔥 ${esc(rivCronica.etiqueta)}</span>`
                 : ''
             }
           </div>
-          <h3 class="font-display text-xl sm:text-2xl font-bold text-white mt-1 tabular-nums flex flex-wrap items-center gap-2">
-            <span class="inline-flex items-center gap-1.5 min-w-0">
-              ${renderEscudoHTML(loc || { nombre: 'Local' }, 'w-7 h-7 sm:w-8 sm:h-8 shrink-0')}
-              <button type="button" data-visor-club="${esc(m.local_id)}" class="btn-visor-club hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left">${esc(loc?.nombre || 'Local')}</button>
-              ${renderBadgeClubUsuario(loc, { compacto: true })}
-            </span>
-            <span class="font-mono text-emerald-400 px-1.5">${m.goles_local} - ${m.goles_visitante}</span>
-            <span class="inline-flex items-center gap-1.5 min-w-0">
-              <button type="button" data-visor-club="${esc(m.visitante_id)}" class="btn-visor-club hover:text-emerald-300 underline decoration-white/20 underline-offset-2 text-left">${esc(vis?.nombre || 'Visitante')}</button>
-              ${renderBadgeClubUsuario(vis, { compacto: true })}
-              ${renderEscudoHTML(vis || { nombre: 'Visitante' }, 'w-7 h-7 sm:w-8 sm:h-8 shrink-0')}
-            </span>
-          </h3>
-          ${m.penales_local !== null ? `<p class="text-xs text-amber-300 font-mono">Penales: ${m.penales_local} - ${m.penales_visitante}</p>` : ''}
         </div>
-        <button id="cerrar-modal-cronica" class="min-h-[40px] min-w-[40px] rounded-xl bg-panel text-slate-300 shrink-0">✕</button>
+        <button id="cerrar-modal-cronica" class="min-h-[36px] min-w-[36px] rounded-xl bg-panel border border-white/10 text-slate-300 hover:text-white shrink-0">✕</button>
       </div>
 
-      ${
-        metaEstadio
-          ? `<div class="p-3 rounded-xl bg-panel/75 border border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-              <div>
-                <p class="text-[10px] uppercase tracking-wider text-slate-400">${metaEstadio.es_estadio_neutral ? '⚖️ Estadio neutral' : 'Estadio'}</p>
-                <p class="font-semibold text-white truncate">${esc(metaEstadio.estadio_nombre || loc?.estadio || 'Estadio')}</p>
-                <p class="text-[10px] text-slate-400 tabular-nums">Cap: ${Number(metaEstadio.capacidad || 0).toLocaleString('es-AR')}</p>
-              </div>
-              <div>
-                <p class="text-[10px] uppercase tracking-wider text-slate-400">Concurrencia</p>
-                <p class="font-semibold tabular-nums ${!metaEstadio.es_estadio_neutral && Number(metaEstadio.ocupacion_pct || 0) >= 85 ? 'text-emerald-300' : 'text-white'}">${Number(metaEstadio.concurrencia || 0).toLocaleString('es-AR')} (${metaEstadio.ocupacion_pct || 0}%)</p>
-                <p class="text-[10px] text-slate-400">${metaEstadio.es_estadio_neutral ? '⚖️ Sede neutral · Sin localía' : Number(metaEstadio.ocupacion_pct || 0) >= 85 ? '🔥 Caldera local' : 'Entrada normal'}</p>
-              </div>
-              <div>
-                <p class="text-[10px] uppercase tracking-wider text-slate-400">${metaEstadio.reparto_neutral_50_50 ? 'Recaudación (50%/50%)' : 'Recaudación'}</p>
-                <p class="font-semibold text-emerald-300 tabular-nums">${formatoDinero(metaEstadio.recaudacion_total ?? metaEstadio.recaudacion ?? 0)}</p>
-                <p class="text-[10px] text-slate-400 tabular-nums">Ticket $${metaEstadio.precio_entrada || 20}</p>
-              </div>
-              <div>
-                <p class="text-[10px] uppercase tracking-wider text-slate-400">Campo de Juego</p>
-                <p class="font-semibold tabular-nums ${Number(metaEstadio.cesped_estado_pct || 0) < 60 ? 'text-amber-300' : 'text-emerald-300'}">${metaEstadio.cesped_estado_pct ?? 90}%</p>
-                <p class="text-[10px] text-slate-400">${Number(metaEstadio.cesped_estado_pct || 0) < 60 ? '⚠️ Césped pesado' : 'Buen estado'}</p>
-              </div>
-            </div>`
-          : ''
-      }
+      <div class="rounded-2xl bg-[#111926] border border-white/10 p-3.5 sm:p-4 space-y-3">
+        <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-4">
+          <div class="flex items-center justify-end gap-2 min-w-0 text-right">
+            <div class="min-w-0">
+              <button type="button" data-visor-club="${esc(m.local_id)}" class="btn-visor-club text-xs sm:text-sm font-bold text-white hover:text-emerald-300 truncate block max-w-full ml-auto">${esc(loc?.nombre || 'Local')}</button>
+              <div class="flex justify-end">${renderBadgeClubUsuario(loc, { compacto: true })}</div>
+            </div>
+            ${renderEscudoHTML(loc || { nombre: 'Local' }, 'w-9 h-9 sm:w-10 sm:h-10 shrink-0')}
+          </div>
 
-      ${
-        mvp
-          ? `<div class="p-3 rounded-xl bg-amber-950/30 border border-amber-500/40 flex items-center justify-between gap-2 text-xs">
-              <div class="min-w-0">
-                <p class="text-[10px] font-bold uppercase tracking-wider text-amber-300">⭐ Figura del Partido (MVP)</p>
-                <p class="font-semibold text-white truncate">${esc(mvp.nombre)} <span class="text-slate-300 font-normal">(${esc(mvp.pos || 'MED')} · ${esc(mvp.club_id === m.local_id ? loc?.nombre : vis?.nombre)}${mvp.goles || mvp.asistencias ? ` · ${mvp.goles || 0}G ${mvp.asistencias || 0}A` : ''})</span></p>
-              </div>
-              <span class="font-mono text-base font-bold text-amber-300 tabular-nums shrink-0">${Number(mvp.nota || 7).toFixed(1)}</span>
-            </div>`
-          : ''
-      }
+          <div class="text-center shrink-0 px-2">
+            <p class="font-mono text-2xl sm:text-3xl font-extrabold text-white tracking-tight tabular-nums leading-none">${m.goles_local} - ${m.goles_visitante}</p>
+            ${
+              m.penales_local !== null && m.penales_local !== undefined
+                ? `<p class="text-[10px] text-amber-300 font-mono mt-1 tabular-nums">Pen. ${m.penales_local} - ${m.penales_visitante}</p>`
+                : `<p class="text-[10px] text-slate-500 uppercase tracking-wider mt-1">Final</p>`
+            }
+          </div>
 
+          <div class="flex items-center justify-start gap-2 min-w-0 text-left">
+            ${renderEscudoHTML(vis || { nombre: 'Visitante' }, 'w-9 h-9 sm:w-10 sm:h-10 shrink-0')}
+            <div class="min-w-0">
+              <button type="button" data-visor-club="${esc(m.visitante_id)}" class="btn-visor-club text-xs sm:text-sm font-bold text-white hover:text-emerald-300 truncate block max-w-full">${esc(vis?.nombre || 'Visitante')}</button>
+              <div>${renderBadgeClubUsuario(vis, { compacto: true })}</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Barra dividida de Posesión -->
+        <div class="space-y-1 pt-1">
+          <div class="flex items-center justify-between text-[11px] tabular-nums">
+            <span class="font-semibold text-emerald-300">${posesionL}%</span>
+            <span class="text-[10px] uppercase tracking-wider text-slate-400">Posesión</span>
+            <span class="font-semibold text-sky-300">${posesionV}%</span>
+          </div>
+          <div class="h-1.5 w-full rounded-full overflow-hidden bg-slate-800 flex">
+            <div class="h-full bg-emerald-500" style="width:${posesionL}%"></div>
+            <div class="h-full bg-sky-500" style="width:${posesionV}%"></div>
+          </div>
+        </div>
+
+        <!-- Dos columnas simétricas: Goles, Tarjetas y Cambios -->
+        <div class="grid grid-cols-2 gap-3 sm:gap-5 pt-2.5 border-t border-white/10">
+          ${renderColumnaEventos(golesL, tarjetasL, cambiosL, 'L')}
+          <div class="border-l border-white/10 pl-3 sm:pl-5">
+            ${renderColumnaEventos(golesV, tarjetasV, cambiosV, 'R')}
+          </div>
+        </div>
+
+        <!-- Tira comparativa de estadísticas -->
+        <div class="pt-3 border-t border-white/10 space-y-2.5 text-[11px]">
+          <div>
+            <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-2 tabular-nums mb-1">
+              <span class="font-semibold text-white">${tirosTotL}${tirosClarosL !== null ? ` <span class="text-slate-400 font-normal">(${tirosClarosL} al arco)</span>` : ''}</span>
+              <span class="text-[10px] uppercase tracking-wider text-slate-400 text-center">Tiros / Llegadas</span>
+              <span class="font-semibold text-white text-right">${tirosClarosV !== null ? `<span class="text-slate-400 font-normal">(${tirosClarosV} al arco)</span> ` : ''}${tirosTotV}</span>
+            </div>
+            <div class="h-1.5 rounded-full overflow-hidden bg-slate-800 flex gap-0.5">
+              <div class="h-full bg-emerald-500/85" style="width:${barTiros.pL}%"></div>
+              <div class="h-full bg-sky-500/85" style="width:${barTiros.pV}%"></div>
+            </div>
+          </div>
+
+          <div>
+            <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-2 tabular-nums mb-1">
+              <span class="font-semibold text-white">${faltasFinalL}</span>
+              <span class="text-[10px] uppercase tracking-wider text-slate-400 text-center">Faltas cometidas</span>
+              <span class="font-semibold text-white text-right">${faltasFinalV}</span>
+            </div>
+            <div class="h-1.5 rounded-full overflow-hidden bg-slate-800 flex gap-0.5">
+              <div class="h-full bg-amber-400/80" style="width:${barFaltas.pL}%"></div>
+              <div class="h-full bg-slate-400/75" style="width:${barFaltas.pV}%"></div>
+            </div>
+          </div>
+
+          <div>
+            <div class="grid grid-cols-[1fr_auto_1fr] items-center gap-2 tabular-nums mb-1">
+              <span class="font-semibold text-white">${xgL.toFixed(2)}</span>
+              <span class="text-[10px] uppercase tracking-wider text-slate-400 text-center">xG</span>
+              <span class="font-semibold text-white text-right">${xgV.toFixed(2)}</span>
+            </div>
+            <div class="h-1.5 rounded-full overflow-hidden bg-slate-800 flex gap-0.5">
+              <div class="h-full bg-emerald-400/85" style="width:${barXg.pL}%"></div>
+              <div class="h-full bg-sky-400/85" style="width:${barXg.pV}%"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tarjetas compactas de pie: Estadio, Asistencia, Recaudación, Campo y MVP -->
       ${
-        eventos.length === 0
-          ? `<p class="text-xs text-slate-400 py-4 text-center">Sin incidencias registradas en este encuentro.</p>`
-          : `<div class="space-y-2 max-h-[58vh] overflow-y-auto pr-1">
-              ${eventos
-                .map((ev) => {
-                  const rel = expandirRelatoEventoCliente(ev, m, loc, vis, climaCronica);
-                  const borde =
-                    ev.tipo === 'GOL'
-                      ? 'bg-emerald-950/30 border-emerald-500/30'
-                      : ev.tipo === 'CAMBIO'
-                      ? 'bg-panel/60 border-sky-500/25'
-                      : ev.tipo === 'TARJETA' && ev.tarjeta === 'ROJA'
-                      ? 'bg-rose-950/30 border-rose-500/35'
-                      : ev.tipo === 'TARJETA' || ev.sub === 'CAPITAN'
-                      ? 'bg-amber-950/20 border-amber-500/25'
-                      : ev.tipo === 'LESION'
-                      ? 'bg-rose-950/25 border-rose-500/30'
-                      : 'bg-panel/60 border-white/10';
-                  const minCol =
-                    ev.tipo === 'GOL'
-                      ? 'text-emerald-400'
-                      : ev.tipo === 'CAMBIO'
-                      ? 'text-sky-400'
-                      : ev.tipo === 'TARJETA' && ev.tarjeta === 'ROJA'
-                      ? 'text-rose-400'
-                      : ev.tipo === 'TARJETA' || ev.sub === 'CAPITAN'
-                      ? 'text-amber-300'
-                      : ev.tipo === 'LESION'
-                      ? 'text-rose-400'
-                      : 'text-slate-300';
-                  return `
-                    <div class="p-3 rounded-xl border ${borde} flex items-start gap-2.5 text-xs">
-                      <span class="font-mono font-bold ${minCol} w-8 shrink-0 pt-0.5 tabular-nums">${ev.min}'</span>
-                      <div class="min-w-0 flex-1">
-                        <p class="text-white font-semibold leading-snug">${rel.titulo}</p>
-                        <p class="text-[11px] text-slate-300 leading-relaxed mt-0.5">${rel.texto}</p>
+        metaEstadio || mvp
+          ? `<div class="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+              ${
+                metaEstadio
+                  ? `<div class="p-2.5 rounded-xl bg-panel/75 border border-white/10">
+                      <p class="text-[10px] uppercase tracking-wider text-slate-400">${metaEstadio.es_estadio_neutral ? 'Estadio neutral' : 'Estadio'}</p>
+                      <p class="font-semibold text-white truncate">${esc(metaEstadio.estadio_nombre || loc?.estadio || 'Estadio')}</p>
+                      <p class="text-[10px] text-slate-400 tabular-nums">Cap. ${Number(metaEstadio.capacidad || 0).toLocaleString('es-AR')}</p>
+                    </div>
+                    <div class="p-2.5 rounded-xl bg-panel/75 border border-white/10">
+                      <p class="text-[10px] uppercase tracking-wider text-slate-400">Asistencia</p>
+                      <p class="font-semibold tabular-nums ${!metaEstadio.es_estadio_neutral && Number(metaEstadio.ocupacion_pct || 0) >= 85 ? 'text-emerald-300' : 'text-white'}">${Number(metaEstadio.concurrencia || 0).toLocaleString('es-AR')} (${metaEstadio.ocupacion_pct || 0}%)</p>
+                      <p class="text-[10px] text-slate-400">${metaEstadio.es_estadio_neutral ? 'Sede neutral' : Number(metaEstadio.ocupacion_pct || 0) >= 85 ? 'Estadio lleno' : 'Entrada normal'}</p>
+                    </div>
+                    <div class="p-2.5 rounded-xl bg-panel/75 border border-white/10">
+                      <p class="text-[10px] uppercase tracking-wider text-slate-400">${metaEstadio.reparto_neutral_50_50 ? 'Recaudación (50/50)' : 'Recaudación'}</p>
+                      <p class="font-semibold text-emerald-300 tabular-nums">${formatoDinero(metaEstadio.recaudacion_total ?? metaEstadio.recaudacion ?? 0)}</p>
+                      <p class="text-[10px] text-slate-400 tabular-nums">Ticket $${metaEstadio.precio_entrada || 20}</p>
+                    </div>
+                    <div class="p-2.5 rounded-xl bg-panel/75 border border-white/10">
+                      <p class="text-[10px] uppercase tracking-wider text-slate-400">Campo de juego</p>
+                      <p class="font-semibold tabular-nums ${cespedPct < 60 ? 'text-amber-300' : 'text-emerald-300'}">${cespedPct}% · ${cespedTexto}</p>
+                    </div>`
+                  : ''
+              }
+              ${
+                mvp
+                  ? `<div class="p-2.5 rounded-xl bg-amber-950/25 border border-amber-500/35 ${metaEstadio ? 'col-span-2 sm:col-span-2' : 'col-span-2 sm:col-span-3'} flex items-center justify-between gap-2">
+                      <div class="min-w-0">
+                        <p class="text-[10px] uppercase tracking-wider text-amber-300 font-semibold">Jugador del partido (MVP)</p>
+                        <p class="font-semibold text-white truncate">${esc(mvp.nombre)} <span class="text-slate-400 font-normal">(${esc(mvp.pos || 'MED')} · ${esc(mvp.club_id === m.local_id ? loc?.nombre : vis?.nombre)})</span></p>
                       </div>
-                    </div>`;
-                })
-                .join('')}
+                      <span class="font-mono text-base font-bold text-amber-300 tabular-nums shrink-0">${Number(mvp.nota || 7).toFixed(1)}</span>
+                    </div>`
+                  : ''
+              }
             </div>`
+          : ''
       }
+
+      <!-- Acordeón opcional de Formaciones (cerrado por defecto; DOM diferido al abrir) -->
+      ${
+        tieneFormacionesGuardadas
+          ? `<details id="det-cronica-formaciones" class="rounded-xl bg-panel/60 border border-white/10 group">
+              <summary class="cursor-pointer list-none px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-slate-200 select-none">
+                <span>Formaciones (${esc(metaFormaciones.local.dibujo || '4-4-2')} vs ${esc(metaFormaciones.visitante.dibujo || '4-4-2')})</span>
+                <span class="text-slate-400 text-[11px] group-open:rotate-180 transition-transform">▾</span>
+              </summary>
+              <div id="body-cronica-formaciones" class="px-3.5 pb-3 pt-1 border-t border-white/10"></div>
+            </details>`
+          : ''
+      }
+
+      <!-- Acordeón Cronología minuto a minuto (cerrado por defecto; DOM diferido al abrir) -->
+      <details id="det-cronica-relato" class="rounded-xl bg-panel/60 border border-white/10 group">
+        <summary class="cursor-pointer list-none px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-slate-200 select-none">
+          <span>Cronología minuto a minuto (${eventos.length})</span>
+          <span class="text-slate-400 text-[11px] group-open:rotate-180 transition-transform">▾</span>
+        </summary>
+        <div id="body-cronica-relato" class="px-3 pb-3 pt-2 border-t border-white/10"></div>
+      </details>
     </div>
   `;
   abrirModal(html);
-  document.getElementById('cerrar-modal-cronica').onclick = cerrarModal;
+
+  const cerrarBtn = document.getElementById('cerrar-modal-cronica');
+  if (cerrarBtn) cerrarBtn.onclick = cerrarModal;
   document.querySelectorAll('.btn-visor-club').forEach((btn) => {
     btn.onclick = (e) => {
       e.stopPropagation();
       if (btn.dataset.visorClub) abrirModalVisorClub(btn.dataset.visorClub, 'info');
     };
   });
+
+  // Render diferido de Formaciones (solo si el usuario abre el acordeón)
+  const detForm = document.getElementById('det-cronica-formaciones');
+  const bodyForm = document.getElementById('body-cronica-formaciones');
+  if (detForm && bodyForm && tieneFormacionesGuardadas) {
+    let formMontado = false;
+    detForm.addEventListener('toggle', () => {
+      if (!detForm.open || formMontado) return;
+      formMontado = true;
+      const renderListaXi = (xi, cambios, notasMap) => {
+        const titHtml = xi.titulares
+          .map((j) => {
+            const notaVal = j.nota ?? notasMap.get(j.nombre);
+            const notaTxt = Number.isFinite(Number(notaVal)) ? Number(notaVal).toFixed(1) : '';
+            return `<div class="flex items-center justify-between gap-2 text-[11px] py-0.5 tabular-nums">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="text-[9px] font-mono text-slate-400 w-7 shrink-0">${esc(j.pos || 'MED')}</span>
+                <span class="text-slate-100 truncate">${esc(j.nombre)}</span>
+              </div>
+              ${notaTxt ? `<span class="font-mono text-[10px] text-amber-300 shrink-0">${notaTxt}</span>` : ''}
+            </div>`;
+          })
+          .join('');
+        const ingHtml = cambios
+          .map(
+            (c) =>
+              `<div class="flex items-center justify-between gap-2 text-[10.5px] text-slate-400 py-0.5 tabular-nums">
+                <span class="truncate">↑ ${esc(c.entra || '-')}</span>
+                <span class="font-mono shrink-0">${Number(c.min || 0)}'</span>
+              </div>`
+          )
+          .join('');
+        return `
+          <div class="space-y-1">
+            <p class="text-[11px] font-semibold text-emerald-300 pb-1 border-b border-white/10">Esquema ${esc(xi.dibujo || '4-4-2')}</p>
+            <div class="space-y-0.5">${titHtml}</div>
+            ${
+              ingHtml
+                ? `<div class="pt-1.5 mt-1.5 border-t border-white/5 space-y-0.5">
+                    <p class="text-[9.5px] uppercase tracking-wider text-slate-500">Ingresaron</p>
+                    ${ingHtml}
+                  </div>`
+                : ''
+            }
+          </div>
+        `;
+      };
+      bodyForm.innerHTML = `
+        <div class="grid grid-cols-2 gap-3 sm:gap-5 pt-1.5">
+          <div>${renderListaXi(metaFormaciones.local, cambiosL, notasPorNombreL)}</div>
+          <div class="border-l border-white/10 pl-3 sm:pl-5">${renderListaXi(metaFormaciones.visitante, cambiosV, notasPorNombreV)}</div>
+        </div>
+      `;
+    });
+  }
+
+  // Render diferido de Cronología minuto a minuto (solo si el usuario abre el acordeón)
+  const detRel = document.getElementById('det-cronica-relato');
+  const bodyRel = document.getElementById('body-cronica-relato');
+  if (detRel && bodyRel) {
+    let relMontado = false;
+    detRel.addEventListener('toggle', () => {
+      if (!detRel.open || relMontado) return;
+      relMontado = true;
+      if (eventos.length === 0) {
+        bodyRel.innerHTML = `<p class="text-xs text-slate-400 py-3 text-center">Sin incidencias registradas en este encuentro.</p>`;
+        return;
+      }
+      const itemsHtml = eventos
+        .map((ev) => {
+          const rel = expandirRelatoEventoCliente(ev, m, loc, vis, climaCronica);
+          if (!rel) return '';
+          const borde =
+            ev.tipo === 'GOL'
+              ? 'bg-emerald-950/30 border-emerald-500/30'
+              : ev.tipo === 'CAMBIO'
+              ? 'bg-panel/60 border-sky-500/25'
+              : ev.tipo === 'TARJETA' && ev.tarjeta === 'ROJA'
+              ? 'bg-rose-950/30 border-rose-500/35'
+              : ev.tipo === 'TARJETA' || ev.sub === 'CAPITAN'
+              ? 'bg-amber-950/20 border-amber-500/25'
+              : ev.tipo === 'LESION'
+              ? 'bg-rose-950/25 border-rose-500/30'
+              : 'bg-panel/60 border-white/10';
+          const minCol =
+            ev.tipo === 'GOL'
+              ? 'text-emerald-400'
+              : ev.tipo === 'CAMBIO'
+              ? 'text-sky-400'
+              : ev.tipo === 'TARJETA' && ev.tarjeta === 'ROJA'
+              ? 'text-rose-400'
+              : ev.tipo === 'TARJETA' || ev.sub === 'CAPITAN'
+              ? 'text-amber-300'
+              : ev.tipo === 'LESION'
+              ? 'text-rose-400'
+              : 'text-slate-300';
+          return `
+            <div class="p-2.5 rounded-xl border ${borde} flex items-start gap-2.5 text-xs">
+              <span class="font-mono font-bold ${minCol} w-8 shrink-0 pt-0.5 tabular-nums">${Number(ev.min || 0)}'</span>
+              <div class="min-w-0 flex-1">
+                <p class="text-white font-semibold leading-snug">${rel.titulo}</p>
+                <p class="text-[11px] text-slate-300 leading-relaxed mt-0.5">${rel.texto}</p>
+              </div>
+            </div>`;
+        })
+        .filter(Boolean)
+        .join('');
+      bodyRel.innerHTML = itemsHtml
+        ? `<div class="space-y-2 max-h-[46vh] overflow-y-auto pr-1">${itemsHtml}</div>`
+        : `<p class="text-xs text-slate-400 py-3 text-center">Sin incidencias registradas en este encuentro.</p>`;
+    });
+  }
 }
 
 function abrirModalSeleccionClub() {
