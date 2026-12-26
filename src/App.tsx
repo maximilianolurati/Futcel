@@ -2322,6 +2322,685 @@ export function PanelVivoSeguro({
   );
 }
 
+export interface EventoCronicaPartido {
+  tipo?: string;
+  sub?: string;
+  min?: number;
+  lado?: 'L' | 'V' | 'SYS' | string;
+  jugador?: string;
+  asistencia?: string | null;
+  tarjeta?: 'AMARILLA' | 'ROJA' | string;
+  sale?: string;
+  entra?: string;
+  reemplazo?: string;
+  motivo?: string;
+  gravedad?: string;
+  titulo?: string;
+  texto?: string;
+  estadio_nombre?: string;
+  capacidad?: number;
+  concurrencia?: number;
+  ocupacion_pct?: number;
+  recaudacion_total?: number;
+  recaudacion?: number;
+  precio_entrada?: number;
+  cesped_estado_pct?: number;
+  es_estadio_neutral?: boolean;
+  reparto_neutral_50_50?: boolean;
+  xg_local?: number;
+  xg_visitante?: number;
+  tiros_claros_local?: number;
+  tiros_claros_vis?: number;
+  tiros_forzados_local?: number;
+  tiros_forzados_vis?: number;
+  faltas_local?: number;
+  faltas_visitante?: number;
+  posesion_local?: number;
+  posesion_visitante?: number;
+  datos?: Array<{
+    id?: string | null;
+    club_id?: string | null;
+    lado?: string;
+    nombre?: string;
+    pos?: string;
+    min?: number;
+    nota?: number;
+  }>;
+  mvp?: {
+    nombre?: string;
+    pos?: string;
+    club_id?: string | null;
+    nota?: number;
+  } | null;
+  local?: {
+    dibujo?: string;
+    titulares?: Array<{ pos?: string; nombre?: string; nota?: number }>;
+  };
+  visitante?: {
+    dibujo?: string;
+    titulares?: Array<{ pos?: string; nombre?: string; nota?: number }>;
+  };
+}
+
+export interface PartidoFichaClasicaInput {
+  id?: string;
+  local_id?: string;
+  visitante_id?: string;
+  goles_local?: number;
+  goles_visitante?: number;
+  penales_local?: number | null;
+  penales_visitante?: number | null;
+  fase?: string;
+  jornada?: number;
+  cronica?: EventoCronicaPartido[] | null;
+}
+
+const REGEX_FALSA_LESION_INICIO = /alarma\s+m[eé]dica|siente\s+una\s+molestia/i;
+
+export function filtrarEventosCronicaSeguros(cronica?: EventoCronicaPartido[] | null): EventoCronicaPartido[] {
+  if (!Array.isArray(cronica)) return [];
+  const salida: EventoCronicaPartido[] = [];
+  for (let i = 0; i < cronica.length; i += 1) {
+    const ev = cronica[i];
+    if (!ev || typeof ev !== 'object') continue;
+    const tipo = String(ev.tipo || '').toUpperCase();
+    if (
+      ev.lado === 'SYS' ||
+      !tipo ||
+      tipo === 'VALORACIONES' ||
+      tipo === 'META_ESTADIO' ||
+      tipo === 'META_XG' ||
+      tipo === 'META_FORMACIONES'
+    ) {
+      continue;
+    }
+    const minNum = Number(ev.min || 0);
+    if (minNum === 0 && REGEX_FALSA_LESION_INICIO.test(`${ev.titulo || ''} ${ev.texto || ''} ${ev.motivo || ''}`)) {
+      continue;
+    }
+    if (tipo === 'LESION') {
+      const jug = String(ev.jugador || '').trim();
+      if (minNum < 3 || !jug || jug.toLowerCase() === 'jugador') continue;
+    }
+    salida.push(ev);
+  }
+  return salida;
+}
+
+function formatearGolFicha(ev: EventoCronicaPartido): string {
+  const min = Number(ev.min || 0);
+  const jug = String(ev.jugador || 'Jugador').trim();
+  if (ev.sub === 'PENAL') return `${min}' Gol ${jug} (pen.)`;
+  if (ev.asistencia) return `${min}' Gol ${jug} (asist. ${String(ev.asistencia).trim()})`;
+  return `${min}' Gol ${jug}`;
+}
+
+function describirEventoCronologia(ev: EventoCronicaPartido, clubLocal: string, clubVisitante: string): { titulo: string; texto: string } | null {
+  const tipo = String(ev.tipo || '').toUpperCase();
+  const min = Number(ev.min || 0);
+  const club = ev.lado === 'L' ? clubLocal : clubVisitante;
+  if (tipo === 'GOL') {
+    return {
+      titulo: `Gol de ${club}`,
+      texto: formatearGolFicha(ev),
+    };
+  }
+  if (tipo === 'TARJETA') {
+    const esRoja = ev.tarjeta === 'ROJA';
+    return {
+      titulo: esRoja ? `Expulsión en ${club}` : `Amonestación en ${club}`,
+      texto: `${ev.jugador || 'Jugador'}${ev.motivo ? ` (${ev.motivo})` : ''}`,
+    };
+  }
+  if (tipo === 'CAMBIO') {
+    return {
+      titulo: `Cambio en ${club}`,
+      texto: `Sale ${ev.sale || '-'} → Entra ${ev.entra || '-'}${ev.motivo ? ` · ${ev.motivo}` : ''}`,
+    };
+  }
+  if (tipo === 'LESION') {
+    const jug = String(ev.jugador || '').trim();
+    if (min < 3 || !jug || jug.toLowerCase() === 'jugador') return null;
+    const reemplazo = String(ev.reemplazo || ev.entra || '').trim();
+    return {
+      titulo: `Lesión en ${club}: ${jug}`,
+      texto: `${jug} deja el campo por ${ev.motivo || ev.gravedad || 'molestia física'}.${reemplazo ? ` Ingresa ${reemplazo}.` : ''}`,
+    };
+  }
+  if (tipo === 'BALON_PARADO' || tipo === 'OCASION' || tipo === 'DT_LECTURA' || tipo === 'LLAMADO_DT' || tipo === 'CLIMA_CESPED' || tipo === 'NERVIOSISMO') {
+    return {
+      titulo: ev.titulo || (ev.sub === 'CAPITAN' ? `Voz de mando (${club})` : `Incidencia en ${club}`),
+      texto: ev.texto || ev.motivo || `${club} protagoniza una acción destacada al minuto ${min}'.`,
+    };
+  }
+  return null;
+}
+
+export function FichaClasicaPartido({
+  partido,
+  nombreLocal,
+  nombreVisitante,
+  escudoLocal,
+  escudoVisitante,
+  competicionLabel,
+}: {
+  partido: PartidoFichaClasicaInput;
+  nombreLocal: string;
+  nombreVisitante: string;
+  escudoLocal?: string | null;
+  escudoVisitante?: string | null;
+  competicionLabel?: string;
+}) {
+  const [formacionesAbiertas, setFormacionesAbiertas] = useState(false);
+  const [cronologiaAbierta, setCronologiaAbierta] = useState(false);
+
+  const resumen = useMemo(() => {
+    const raw = Array.isArray(partido.cronica) ? partido.cronica : [];
+    let metaEstadio: EventoCronicaPartido | null = null;
+    let metaXg: EventoCronicaPartido | null = null;
+    let metaFormaciones: EventoCronicaPartido | null = null;
+    let valBlock: EventoCronicaPartido | null = null;
+    const golesL: EventoCronicaPartido[] = [];
+    const golesV: EventoCronicaPartido[] = [];
+    const tarjetasL: EventoCronicaPartido[] = [];
+    const tarjetasV: EventoCronicaPartido[] = [];
+    const cambiosL: EventoCronicaPartido[] = [];
+    const cambiosV: EventoCronicaPartido[] = [];
+    const notasL = new Map<string, number>();
+    const notasV = new Map<string, number>();
+    const lesionesMap = new Map<string, EventoCronicaPartido>();
+    const eventosFiltrados: EventoCronicaPartido[] = [];
+    let llegadasRawL = 0;
+    let llegadasRawV = 0;
+    let faltasL = 0;
+    let faltasV = 0;
+
+    for (let i = 0; i < raw.length; i += 1) {
+      const ev = raw[i];
+      if (!ev || typeof ev !== 'object') continue;
+      const tipo = String(ev.tipo || '').toUpperCase();
+      if (tipo === 'META_ESTADIO') {
+        metaEstadio = ev;
+        continue;
+      }
+      if (tipo === 'META_XG') {
+        metaXg = ev;
+        continue;
+      }
+      if (tipo === 'META_FORMACIONES') {
+        metaFormaciones = ev;
+        continue;
+      }
+      if (tipo === 'VALORACIONES' && Array.isArray(ev.datos)) {
+        valBlock = ev;
+        for (let j = 0; j < ev.datos.length; j += 1) {
+          const d = ev.datos[j];
+          if (!d?.nombre || !Number.isFinite(Number(d.nota))) continue;
+          if (d.lado === 'L' || (partido.local_id && d.club_id === partido.local_id)) notasL.set(d.nombre, Number(d.nota));
+          else notasV.set(d.nombre, Number(d.nota));
+        }
+        continue;
+      }
+      if (ev.lado === 'SYS' || !tipo) continue;
+      const minNum = Number(ev.min || 0);
+      if (minNum === 0 && REGEX_FALSA_LESION_INICIO.test(`${ev.titulo || ''} ${ev.texto || ''} ${ev.motivo || ''}`)) {
+        continue;
+      }
+      if (tipo === 'LESION') {
+        const jug = String(ev.jugador || '').trim();
+        if (minNum < 3 || !jug || jug.toLowerCase() === 'jugador') continue;
+        lesionesMap.set(`${ev.lado}|${minNum}|${jug}`, { ...ev });
+        eventosFiltrados.push(lesionesMap.get(`${ev.lado}|${minNum}|${jug}`) as EventoCronicaPartido);
+        continue;
+      }
+
+      const esLoc = ev.lado === 'L';
+      if (tipo === 'GOL') {
+        (esLoc ? golesL : golesV).push(ev);
+        if (esLoc) llegadasRawL += 1;
+        else llegadasRawV += 1;
+        if (ev.sub === 'PENAL' || ev.sub === 'TIRO_LIBRE') {
+          if (esLoc) faltasV += 1;
+          else faltasL += 1;
+        }
+      } else if (tipo === 'TARJETA') {
+        (esLoc ? tarjetasL : tarjetasV).push(ev);
+        if (esLoc) faltasL += 1;
+        else faltasV += 1;
+      } else if (tipo === 'CAMBIO') {
+        (esLoc ? cambiosL : cambiosV).push(ev);
+      } else if (tipo === 'OCASION' && (ev.sub === 'PALO' || ev.sub === 'ATAJADA')) {
+        if (esLoc) llegadasRawL += 1;
+        else llegadasRawV += 1;
+      } else if (tipo === 'BALON_PARADO') {
+        if (esLoc) llegadasRawL += 1;
+        else llegadasRawV += 1;
+        if (ev.sub === 'TIRO_LIBRE' || ev.sub === 'PENAL') {
+          if (esLoc) faltasV += 1;
+          else faltasL += 1;
+        }
+      } else if (tipo === 'FALTA') {
+        if (esLoc) faltasL += 1;
+        else faltasV += 1;
+      }
+      eventosFiltrados.push(ev);
+    }
+
+    for (const c of cambiosL) {
+      const les = lesionesMap.get(`L|${Number(c.min || 0)}|${c.sale || ''}`);
+      if (les && !les.reemplazo && c.entra) les.reemplazo = c.entra;
+    }
+    for (const c of cambiosV) {
+      const les = lesionesMap.get(`V|${Number(c.min || 0)}|${c.sale || ''}`);
+      if (les && !les.reemplazo && c.entra) les.reemplazo = c.entra;
+    }
+
+    const ordenar = (a: EventoCronicaPartido, b: EventoCronicaPartido) => Number(a.min || 0) - Number(b.min || 0);
+    golesL.sort(ordenar);
+    golesV.sort(ordenar);
+    tarjetasL.sort(ordenar);
+    tarjetasV.sort(ordenar);
+    cambiosL.sort(ordenar);
+    cambiosV.sort(ordenar);
+    eventosFiltrados.sort(ordenar);
+
+    const tcL = Number(metaXg?.tiros_claros_local);
+    const tfL = Number(metaXg?.tiros_forzados_local);
+    const tcV = Number(metaXg?.tiros_claros_vis);
+    const tfV = Number(metaXg?.tiros_forzados_vis);
+    const tieneTirosMeta = Number.isFinite(tcL) && Number.isFinite(tfL) && Number.isFinite(tcV) && Number.isFinite(tfV);
+    const tirosL = tieneTirosMeta ? Math.max(0, tcL + tfL) : llegadasRawL;
+    const tirosV = tieneTirosMeta ? Math.max(0, tcV + tfV) : llegadasRawV;
+    const tirosClarosL = tieneTirosMeta ? Math.max(0, tcL) : null;
+    const tirosClarosV = tieneTirosMeta ? Math.max(0, tcV) : null;
+    const xgL = Number.isFinite(Number(metaXg?.xg_local))
+      ? Number(metaXg?.xg_local)
+      : Math.max(Number(partido.goles_local || 0) * 0.65, tirosL * 0.09);
+    const xgV = Number.isFinite(Number(metaXg?.xg_visitante))
+      ? Number(metaXg?.xg_visitante)
+      : Math.max(Number(partido.goles_visitante || 0) * 0.65, tirosV * 0.09);
+    const faltasFinalL = Number.isFinite(Number(metaXg?.faltas_local)) ? Number(metaXg?.faltas_local) : faltasL;
+    const faltasFinalV = Number.isFinite(Number(metaXg?.faltas_visitante)) ? Number(metaXg?.faltas_visitante) : faltasV;
+
+    let posesionL = 50;
+    if (Number.isFinite(Number(metaXg?.posesion_local))) {
+      posesionL = Math.max(25, Math.min(75, Math.round(Number(metaXg?.posesion_local))));
+    } else {
+      const pL = xgL * 2.2 + tirosL * 0.65 + (cambiosL.length ? 0.2 : 0) + 1.25;
+      const pV = xgV * 2.2 + tirosV * 0.65 + (cambiosV.length ? 0.2 : 0) + 1.0;
+      const sum = pL + pV;
+      posesionL = sum > 0 ? Math.max(30, Math.min(70, Math.round((pL / sum) * 100))) : 50;
+    }
+    const posesionV = 100 - posesionL;
+
+    const pct = (a: number, b: number) => {
+      const tot = Math.max(0, a) + Math.max(0, b);
+      if (tot <= 0) return { pL: 50, pV: 50 };
+      const pL = Math.round((Math.max(0, a) / tot) * 100);
+      return { pL, pV: 100 - pL };
+    };
+
+    const mvp =
+      valBlock?.mvp ||
+      (valBlock?.datos?.length
+        ? valBlock.datos.reduce((best, cur) => (Number(cur?.nota || 0) > Number(best?.nota || 0) ? cur : best), valBlock.datos[0])
+        : null);
+
+    const tieneFormaciones =
+      Boolean(metaFormaciones) &&
+      Array.isArray(metaFormaciones?.local?.titulares) &&
+      metaFormaciones!.local!.titulares!.length === 11 &&
+      Array.isArray(metaFormaciones?.visitante?.titulares) &&
+      metaFormaciones!.visitante!.titulares!.length === 11;
+
+    const cespedPct = Number(metaEstadio?.cesped_estado_pct ?? 90);
+    const cespedEstado = cespedPct < 60 ? 'Césped pesado' : cespedPct < 78 ? 'Césped regular' : 'Buen estado';
+
+    return {
+      metaEstadio,
+      metaFormaciones,
+      tieneFormaciones,
+      mvp,
+      golesL,
+      golesV,
+      tarjetasL,
+      tarjetasV,
+      cambiosL,
+      cambiosV,
+      notasL,
+      notasV,
+      eventosFiltrados,
+      posesionL,
+      posesionV,
+      tirosL,
+      tirosV,
+      tirosClarosL,
+      tirosClarosV,
+      xgL,
+      xgV,
+      faltasFinalL,
+      faltasFinalV,
+      barTiros: pct(tirosL, tirosV),
+      barFaltas: pct(faltasFinalL, faltasFinalV),
+      barXg: pct(xgL, xgV),
+      cespedPct,
+      cespedEstado,
+    };
+  }, [partido]);
+
+  const gl = Number(partido.goles_local ?? 0);
+  const gv = Number(partido.goles_visitante ?? 0);
+  const tienePenales = partido.penales_local !== null && partido.penales_local !== undefined;
+
+  return (
+    <div className="space-y-3 text-slate-100">
+      {competicionLabel ? (
+        <p className="text-[11px] font-medium text-emerald-400">
+          {competicionLabel}
+          {partido.fase ? ` · ${partido.fase}` : ''}
+          {partido.jornada ? ` · J${partido.jornada}` : ''}
+        </p>
+      ) : null}
+
+      <div className="rounded-2xl bg-[#111926] border border-white/10 p-3.5 sm:p-4 space-y-3">
+        <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 sm:gap-4">
+          <div className="flex items-center justify-end gap-2 min-w-0 text-right">
+            <span className="text-xs sm:text-sm font-bold text-white truncate">{nombreLocal}</span>
+            {escudoLocal ? <img src={escudoLocal} alt={nombreLocal} className="w-9 h-9 object-contain shrink-0" /> : null}
+          </div>
+          <div className="text-center shrink-0 px-2">
+            <p className="font-mono text-2xl sm:text-3xl font-extrabold text-white tabular-nums leading-none">
+              {gl} - {gv}
+            </p>
+            {tienePenales ? (
+              <p className="text-[10px] text-amber-300 font-mono mt-1 tabular-nums">
+                Pen. {partido.penales_local} - {partido.penales_visitante}
+              </p>
+            ) : (
+              <p className="text-[10px] text-slate-500 uppercase tracking-wider mt-1">Final</p>
+            )}
+          </div>
+          <div className="flex items-center justify-start gap-2 min-w-0 text-left">
+            {escudoVisitante ? <img src={escudoVisitante} alt={nombreVisitante} className="w-9 h-9 object-contain shrink-0" /> : null}
+            <span className="text-xs sm:text-sm font-bold text-white truncate">{nombreVisitante}</span>
+          </div>
+        </div>
+
+        <div className="space-y-1 pt-1">
+          <div className="flex items-center justify-between text-[11px] tabular-nums">
+            <span className="font-semibold text-emerald-300">{resumen.posesionL}%</span>
+            <span className="text-[10px] uppercase tracking-wider text-slate-400">Posesión</span>
+            <span className="font-semibold text-sky-300">{resumen.posesionV}%</span>
+          </div>
+          <div className="h-1.5 w-full rounded-full overflow-hidden bg-slate-800 flex">
+            <div className="h-full bg-emerald-500" style={{ width: `${resumen.posesionL}%` }} />
+            <div className="h-full bg-sky-500" style={{ width: `${resumen.posesionV}%` }} />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 sm:gap-5 pt-2.5 border-t border-white/10">
+          <div className="space-y-1.5 text-left">
+            {resumen.golesL.map((g, i) => (
+              <p key={`gl-${i}`} className="text-[11px] sm:text-xs text-slate-100 leading-snug tabular-nums">
+                {formatearGolFicha(g)}
+              </p>
+            ))}
+            {resumen.tarjetasL.map((t, i) => (
+              <div key={`tl-${i}`} className="flex items-center gap-1.5 text-[11px] text-slate-300 tabular-nums">
+                <span className={`inline-block w-2 h-2.5 rounded-[2px] shrink-0 ${t.tarjeta === 'ROJA' ? 'bg-rose-500' : 'bg-amber-400'}`} />
+                <span>
+                  {t.jugador || 'Jugador'} {Number(t.min || 0)}&apos;
+                </span>
+              </div>
+            ))}
+            {resumen.cambiosL.length > 0 ? (
+              <div className="pt-0.5 border-t border-white/5 space-y-0.5">
+                {resumen.cambiosL.map((c, i) => (
+                  <p key={`cl-${i}`} className="text-[10.5px] text-slate-400 leading-snug tabular-nums">
+                    {Number(c.min || 0)}&apos; Sale {c.sale || '-'} → Entra {c.entra || '-'}
+                  </p>
+                ))}
+              </div>
+            ) : null}
+            {resumen.golesL.length === 0 && resumen.tarjetasL.length === 0 && resumen.cambiosL.length === 0 ? (
+              <p className="text-[11px] text-slate-500">Sin incidencias</p>
+            ) : null}
+          </div>
+
+          <div className="space-y-1.5 text-right border-l border-white/10 pl-3 sm:pl-5">
+            {resumen.golesV.map((g, i) => (
+              <p key={`gv-${i}`} className="text-[11px] sm:text-xs text-slate-100 leading-snug tabular-nums">
+                {formatearGolFicha(g)}
+              </p>
+            ))}
+            {resumen.tarjetasV.map((t, i) => (
+              <div key={`tv-${i}`} className="flex items-center justify-end gap-1.5 text-[11px] text-slate-300 tabular-nums">
+                <span>
+                  {t.jugador || 'Jugador'} {Number(t.min || 0)}&apos;
+                </span>
+                <span className={`inline-block w-2 h-2.5 rounded-[2px] shrink-0 ${t.tarjeta === 'ROJA' ? 'bg-rose-500' : 'bg-amber-400'}`} />
+              </div>
+            ))}
+            {resumen.cambiosV.length > 0 ? (
+              <div className="pt-0.5 border-t border-white/5 space-y-0.5">
+                {resumen.cambiosV.map((c, i) => (
+                  <p key={`cv-${i}`} className="text-[10.5px] text-slate-400 leading-snug tabular-nums">
+                    {Number(c.min || 0)}&apos; Sale {c.sale || '-'} → Entra {c.entra || '-'}
+                  </p>
+                ))}
+              </div>
+            ) : null}
+            {resumen.golesV.length === 0 && resumen.tarjetasV.length === 0 && resumen.cambiosV.length === 0 ? (
+              <p className="text-[11px] text-slate-500">Sin incidencias</p>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="pt-3 border-t border-white/10 space-y-2.5 text-[11px]">
+          <div>
+            <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 tabular-nums mb-1">
+              <span className="font-semibold text-white">
+                {resumen.tirosL}
+                {resumen.tirosClarosL !== null ? <span className="text-slate-400 font-normal"> ({resumen.tirosClarosL} al arco)</span> : null}
+              </span>
+              <span className="text-[10px] uppercase tracking-wider text-slate-400 text-center">Tiros / Llegadas</span>
+              <span className="font-semibold text-white text-right">
+                {resumen.tirosClarosV !== null ? <span className="text-slate-400 font-normal">({resumen.tirosClarosV} al arco) </span> : null}
+                {resumen.tirosV}
+              </span>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden bg-slate-800 flex gap-0.5">
+              <div className="h-full bg-emerald-500/85" style={{ width: `${resumen.barTiros.pL}%` }} />
+              <div className="h-full bg-sky-500/85" style={{ width: `${resumen.barTiros.pV}%` }} />
+            </div>
+          </div>
+
+          <div>
+            <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 tabular-nums mb-1">
+              <span className="font-semibold text-white">{resumen.faltasFinalL}</span>
+              <span className="text-[10px] uppercase tracking-wider text-slate-400 text-center">Faltas cometidas</span>
+              <span className="font-semibold text-white text-right">{resumen.faltasFinalV}</span>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden bg-slate-800 flex gap-0.5">
+              <div className="h-full bg-amber-400/80" style={{ width: `${resumen.barFaltas.pL}%` }} />
+              <div className="h-full bg-slate-400/75" style={{ width: `${resumen.barFaltas.pV}%` }} />
+            </div>
+          </div>
+
+          <div>
+            <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 tabular-nums mb-1">
+              <span className="font-semibold text-white">{resumen.xgL.toFixed(2)}</span>
+              <span className="text-[10px] uppercase tracking-wider text-slate-400 text-center">xG</span>
+              <span className="font-semibold text-white text-right">{resumen.xgV.toFixed(2)}</span>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden bg-slate-800 flex gap-0.5">
+              <div className="h-full bg-emerald-400/85" style={{ width: `${resumen.barXg.pL}%` }} />
+              <div className="h-full bg-sky-400/85" style={{ width: `${resumen.barXg.pV}%` }} />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {resumen.metaEstadio || resumen.mvp ? (
+        <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
+          {resumen.metaEstadio ? (
+            <>
+              <div className="p-2.5 rounded-xl bg-[#141d2b] border border-white/10">
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                  {resumen.metaEstadio.es_estadio_neutral ? 'Estadio neutral' : 'Estadio'}
+                </p>
+                <p className="font-semibold text-white truncate">{resumen.metaEstadio.estadio_nombre || 'Estadio'}</p>
+                <p className="text-[10px] text-slate-400 tabular-nums">
+                  Cap. {Number(resumen.metaEstadio.capacidad || 0).toLocaleString('es-AR')}
+                </p>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[#141d2b] border border-white/10">
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">Asistencia</p>
+                <p className="font-semibold text-white tabular-nums">
+                  {Number(resumen.metaEstadio.concurrencia || 0).toLocaleString('es-AR')} ({resumen.metaEstadio.ocupacion_pct || 0}%)
+                </p>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[#141d2b] border border-white/10">
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">
+                  {resumen.metaEstadio.reparto_neutral_50_50 ? 'Recaudación (50/50)' : 'Recaudación'}
+                </p>
+                <p className="font-semibold text-emerald-300 tabular-nums">
+                  ${Number(resumen.metaEstadio.recaudacion_total ?? resumen.metaEstadio.recaudacion ?? 0).toLocaleString('es-AR')}
+                </p>
+              </div>
+              <div className="p-2.5 rounded-xl bg-[#141d2b] border border-white/10">
+                <p className="text-[10px] uppercase tracking-wider text-slate-400">Campo de juego</p>
+                <p className={`font-semibold tabular-nums ${resumen.cespedPct < 60 ? 'text-amber-300' : 'text-emerald-300'}`}>
+                  {resumen.cespedPct}% · {resumen.cespedEstado}
+                </p>
+              </div>
+            </>
+          ) : null}
+          {resumen.mvp ? (
+            <div className={`p-2.5 rounded-xl bg-amber-950/25 border border-amber-500/35 flex items-center justify-between gap-2 ${resumen.metaEstadio ? 'col-span-2 sm:col-span-2' : 'col-span-2 sm:col-span-3'}`}>
+              <div className="min-w-0">
+                <p className="text-[10px] uppercase tracking-wider text-amber-300 font-semibold">Jugador del partido (MVP)</p>
+                <p className="font-semibold text-white truncate">
+                  {resumen.mvp.nombre} <span className="text-slate-400 font-normal">({resumen.mvp.pos || 'MED'})</span>
+                </p>
+              </div>
+              <span className="font-mono text-base font-bold text-amber-300 tabular-nums shrink-0">
+                {Number(resumen.mvp.nota || 7).toFixed(1)}
+              </span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      {resumen.tieneFormaciones ? (
+        <div className="rounded-xl bg-[#141d2b] border border-white/10">
+          <button
+            type="button"
+            onClick={() => setFormacionesAbiertas((prev) => !prev)}
+            className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-slate-200"
+          >
+            <span>
+              Formaciones ({resumen.metaFormaciones?.local?.dibujo || '4-4-2'} vs {resumen.metaFormaciones?.visitante?.dibujo || '4-4-2'})
+            </span>
+            <span className="text-slate-400 text-[11px]">{formacionesAbiertas ? '▴' : '▾'}</span>
+          </button>
+          {formacionesAbiertas ? (
+            <div className="px-3.5 pb-3 pt-2 border-t border-white/10 grid grid-cols-2 gap-3 sm:gap-5">
+              <div className="space-y-1">
+                <p className="text-[11px] font-semibold text-emerald-300 pb-1 border-b border-white/10">
+                  Esquema {resumen.metaFormaciones?.local?.dibujo || '4-4-2'}
+                </p>
+                {(resumen.metaFormaciones?.local?.titulares || []).map((j, i) => {
+                  const nota = j.nota ?? resumen.notasL.get(j.nombre || '');
+                  return (
+                    <div key={`fl-${i}`} className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                      <span className="truncate text-slate-100">
+                        <span className="text-[9px] font-mono text-slate-400 mr-1.5">{j.pos || 'MED'}</span>
+                        {j.nombre}
+                      </span>
+                      {Number.isFinite(Number(nota)) ? <span className="font-mono text-[10px] text-amber-300 shrink-0">{Number(nota).toFixed(1)}</span> : null}
+                    </div>
+                  );
+                })}
+                {resumen.cambiosL.length > 0 ? (
+                  <div className="pt-1 mt-1 border-t border-white/5 space-y-0.5">
+                    {resumen.cambiosL.map((c, i) => (
+                      <div key={`fcl-${i}`} className="flex items-center justify-between gap-2 text-[10.5px] text-slate-400 tabular-nums">
+                        <span className="truncate">↑ {c.entra || '-'}</span>
+                        <span className="font-mono shrink-0">{Number(c.min || 0)}&apos;</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="space-y-1 border-l border-white/10 pl-3 sm:pl-5">
+                <p className="text-[11px] font-semibold text-sky-300 pb-1 border-b border-white/10">
+                  Esquema {resumen.metaFormaciones?.visitante?.dibujo || '4-4-2'}
+                </p>
+                {(resumen.metaFormaciones?.visitante?.titulares || []).map((j, i) => {
+                  const nota = j.nota ?? resumen.notasV.get(j.nombre || '');
+                  return (
+                    <div key={`fv-${i}`} className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
+                      <span className="truncate text-slate-100">
+                        <span className="text-[9px] font-mono text-slate-400 mr-1.5">{j.pos || 'MED'}</span>
+                        {j.nombre}
+                      </span>
+                      {Number.isFinite(Number(nota)) ? <span className="font-mono text-[10px] text-amber-300 shrink-0">{Number(nota).toFixed(1)}</span> : null}
+                    </div>
+                  );
+                })}
+                {resumen.cambiosV.length > 0 ? (
+                  <div className="pt-1 mt-1 border-t border-white/5 space-y-0.5">
+                    {resumen.cambiosV.map((c, i) => (
+                      <div key={`fcv-${i}`} className="flex items-center justify-between gap-2 text-[10.5px] text-slate-400 tabular-nums">
+                        <span className="truncate">↑ {c.entra || '-'}</span>
+                        <span className="font-mono shrink-0">{Number(c.min || 0)}&apos;</span>
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
+      <div className="rounded-xl bg-[#141d2b] border border-white/10">
+        <button
+          type="button"
+          onClick={() => setCronologiaAbierta((prev) => !prev)}
+          className="w-full px-3.5 py-2.5 flex items-center justify-between text-xs font-semibold text-slate-200"
+        >
+          <span>Cronología minuto a minuto ({resumen.eventosFiltrados.length})</span>
+          <span className="text-slate-400 text-[11px]">{cronologiaAbierta ? '▴' : '▾'}</span>
+        </button>
+        {cronologiaAbierta ? (
+          <div className="px-3 pb-3 pt-2 border-t border-white/10 space-y-2 max-h-[46vh] overflow-y-auto">
+            {resumen.eventosFiltrados.length === 0 ? (
+              <p className="text-xs text-slate-400 py-3 text-center">Sin incidencias registradas en este encuentro.</p>
+            ) : (
+              resumen.eventosFiltrados.map((ev, i) => {
+                const desc = describirEventoCronologia(ev, nombreLocal, nombreVisitante);
+                if (!desc) return null;
+                return (
+                  <div key={`ev-${i}`} className="p-2.5 rounded-xl bg-black/25 border border-white/10 flex items-start gap-2.5 text-xs">
+                    <span className="font-mono font-bold text-emerald-400 w-8 shrink-0 pt-0.5 tabular-nums">{Number(ev.min || 0)}&apos;</span>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-white font-semibold leading-snug">{desc.titulo}</p>
+                      <p className="text-[11px] text-slate-300 leading-relaxed mt-0.5">{desc.texto}</p>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
 function formatearRestanteSegundos(iso?: string | null): string {
   if (!iso) return '--:--:--';
   const ts = Date.parse(iso);
