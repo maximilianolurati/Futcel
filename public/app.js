@@ -19434,6 +19434,7 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
         };
         if (terminoPretemporada) {
           cfg.pn_j18_en_espera = false;
+          cfg.mini_pretemporada_hecha_temporada = tempAct;
         }
       } else {
         const prevT = cfg.pretemporada_torneos && typeof cfg.pretemporada_torneos === 'object' ? { ...cfg.pretemporada_torneos } : {};
@@ -19488,6 +19489,19 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
       cfg.avanzando_lock_hasta = null;
       return cfg;
     });
+
+    if (esMiniMundo && terminoPretemporada) {
+      try {
+        await ejecutarTraspasosVentana(salaId, `Cierre Mini Pretemporada T${tempAct}`, [], {
+          soloVencidos: true,
+          esRecesoOMini: true,
+          mitadTemporadaSuperada: true,
+          temporadaActual: tempAct,
+        });
+      } catch (errTrMini) {
+        console.warn('No se pudieron ejecutar traspasos pendientes al cerrar Mini Pretemporada:', errTrMini);
+      }
+    }
 
     activarVivoEnPantallaMemoria({
       partidos: partidosEnVivoPre,
@@ -19666,14 +19680,232 @@ async function programarTraspasoVentana(salaId, item) {
   return registro;
 }
 
-async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs = []) {
+function construirClaveIdempotenciaFichaje(tr) {
+  if (!tr || typeof tr !== 'object') return '';
+  if (tr.id) return `ID:${String(tr.id)}`;
+  const tipo = String(tr.tipo || (tr.cat_jugador ? 'CATALOGO' : 'JUGADOR'));
+  const jugKey = String(tr.jugador_id || tr.cat_jugador?.id || tr.nombre_deseado || tr.jugador_nombre || '');
+  const buyerKey = String(tr.club_destino_id || tr.club_comprador_id || '');
+  const tempKey = String(tr.temporada_llegada || '');
+  const jorKey = String(tr.jornada_llegada || '');
+  const fechaKey = tr.fecha_llegada ? String(tr.fecha_llegada).slice(0, 10) : '';
+  return `${tipo}:${jugKey}:${buyerKey}:${tempKey}:${jorKey}:${fechaKey}`;
+}
+
+function esFichajeMitadTemporada(tr) {
+  if (!tr || typeof tr !== 'object') return false;
+  if (tr.es_mitad_temporada === true) return true;
+  const vent = String(tr.ventana_llegada || tr.momento_llegada || '').toUpperCase();
+  if (vent === 'MITAD_TEMPORADA' || vent === 'MINI_PRETEMPORADA' || vent === 'RECESO_APERTURA') return true;
+  return /mitad|apertura|mini\s*pretemporada/i.test(String(tr.etiqueta_ventana || ''));
+}
+
+function obtenerFechaVirtualActualSala(sala, cfg = null) {
+  const c = cfg && typeof cfg === 'object' ? cfg : (sala?.config_competiciones && typeof sala.config_competiciones === 'object' ? sala.config_competiciones : {});
+  const raw = c?.calendario?.fecha_virtual_iso || sala?.fecha_virtual_iso || null;
+  if (!raw) return null;
+  const s = String(raw).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
+function esMitadTemporadaSuperadaSala(sala, cfg = null, competiciones = [], partidos = []) {
+  const tempAct = Number(sala?.temporada_actual || 1);
+  const jAct = Number(sala?.jornada_actual || 1);
+  const c = cfg && typeof cfg === 'object' ? cfg : (sala?.config_competiciones && typeof sala.config_competiciones === 'object' ? sala.config_competiciones : {});
+  if (Number(c.receso_apertura_temp_sellado || 0) >= tempAct) return true;
+  if (Number(c.mini_pretemporada_hecha_temporada || 0) >= tempAct) return true;
+  if (Number(c.mini_pretemporada_estado?.temporada || 0) === tempAct && (c.mini_pretemporada_estado.activa || c.mini_pretemporada_estado.completada)) return true;
+  if (jAct >= 18) return true;
+  const ap = (competiciones || []).find((comp) => obtenerCodigoCompeticion(comp) === 'TORNEO_APERTURA');
+  if (ap) {
+    if (ap.fase_actual === 'FINALIZADA') return true;
+    const finalApJugada = (partidos || []).some(
+      (p) => p.competicion_id === ap.id && Number(p.temporada || 1) === tempAct && String(p.fase || '').toUpperCase() === 'FINAL' && Boolean(p.jugado)
+    );
+    if (finalApJugada) return true;
+  }
+  return false;
+}
+
+function evaluarVencimientoFichajeFuturo(tr, ctx = {}) {
+  if (!tr || typeof tr !== 'object') return false;
+  const temporadaActual = Math.max(1, Number(ctx.temporadaActual || 1));
+  const jornadaActual = Math.max(1, Number(ctx.jornadaActual || 1));
+  const fechaActualIso = ctx.fechaActualIso ? String(ctx.fechaActualIso).slice(0, 10) : '';
+  const mitadSuperada = Boolean(ctx.mitadTemporadaSuperada);
+  const esRecesoOMini = Boolean(ctx.esRecesoOMini);
+  const forzarTodosVentana = Boolean(ctx.forzarTodosVentana);
+
+  const tempLleg = Number(tr.temporada_llegada || 0);
+  const jorLleg = Number(tr.jornada_llegada || 0);
+  const fechaLleg = tr.fecha_llegada ? String(tr.fecha_llegada).slice(0, 10) : '';
+  const marcadoMitad = esFichajeMitadTemporada(tr);
+
+  // Fecha de llegada explícita alcanzada o superada
+  if (fechaLleg && /^\d{4}-\d{2}-\d{2}$/.test(fechaLleg) && fechaActualIso && /^\d{4}-\d{2}-\d{2}$/.test(fechaActualIso)) {
+    if (fechaActualIso >= fechaLleg) return true;
+  }
+
+  // Temporada de llegada ya superada por completo
+  if (tempLleg > 0 && temporadaActual > tempLleg) return true;
+
+  // Jornada de llegada alcanzada o superada (si no corresponde a una temporada futura)
+  if (jorLleg > 0 && (tempLleg === 0 || temporadaActual >= tempLleg) && jornadaActual >= jorLleg) {
+    return true;
+  }
+
+  // Fichaje pactado para mitad de temporada / receso Apertura / Mini Pretemporada
+  if (marcadoMitad && (tempLleg === 0 || temporadaActual >= tempLleg) && (esRecesoOMini || mitadSuperada)) {
+    return true;
+  }
+
+  // Precontrato / fichaje pactado para el inicio de la temporada actual (sin fecha futura ni jornada futura pendiente)
+  if (tempLleg > 0 && temporadaActual === tempLleg && !marcadoMitad && jorLleg === 0) {
+    if (!fechaLleg || forzarTodosVentana || (fechaActualIso && fechaActualIso >= fechaLleg)) {
+      return true;
+    }
+    return false;
+  }
+
+  // Si aún está explícitamente en una temporada futura, no ejecutar todavía
+  if (tempLleg > temporadaActual) return false;
+
+  // Sin fecha/jornada/temporada explícita: se ejecuta en receso, Mini Pretemporada o ventana forzada
+  if (!fechaLleg && jorLleg === 0 && tempLleg === 0 && !marcadoMitad) {
+    return Boolean(esRecesoOMini || forzarTodosVentana || !ctx.soloVencidos);
+  }
+
+  return Boolean(forzarTodosVentana && !marcadoMitad && (!fechaLleg || (fechaActualIso && fechaActualIso >= fechaLleg)));
+}
+
+function debeAbrirMiniPretemporadaSala(cfg, sala, competiciones = [], partidos = [], nuevasCompeticiones = []) {
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  const tempInt = Math.max(1, Number(sala?.temporada_actual || 1));
+  const jornadaInt = Math.max(1, Number(sala?.jornada_actual || 1));
+
+  const yaHechaEstaTemp =
+    Number(c.mini_pretemporada_hecha_temporada || 0) >= tempInt ||
+    Number(c.receso_apertura_temp_sellado || 0) === tempInt ||
+    (Number(c.mini_pretemporada_estado?.temporada || 0) === tempInt &&
+      Boolean(c.mini_pretemporada_estado?.activa || c.mini_pretemporada_estado?.completada));
+
+  if (yaHechaEstaTemp) {
+    return { abrir: false, marcarHechaSinAbrir: false, motivo: 'YA_REALIZADA_ESTA_TEMP' };
+  }
+
+  const updPorId = new Map((nuevasCompeticiones || []).map((nc) => [nc.id, nc]));
+  const compAp = (competiciones || []).find((comp) => obtenerCodigoCompeticion(comp) === 'TORNEO_APERTURA');
+  const compCl = (competiciones || []).find((comp) => obtenerCodigoCompeticion(comp) === 'TORNEO_CLAUSURA');
+  const compPn = (competiciones || []).find((comp) => obtenerCodigoCompeticion(comp) === 'PRIMERA_NACIONAL');
+
+  const updAp = compAp ? updPorId.get(compAp.id) : null;
+  const apRecienTermino = Boolean(
+    compAp && updAp && compAp.fase_actual !== 'FINALIZADA' && updAp.fase_actual === 'FINALIZADA'
+  );
+  const finalApJugada = Boolean(
+    compAp &&
+      (partidos || []).some(
+        (p) =>
+          p.competicion_id === compAp.id &&
+          Number(p.temporada || 1) === tempInt &&
+          String(p.fase || '').toUpperCase() === 'FINAL' &&
+          Boolean(p.jugado)
+      )
+  );
+  const apYaFinalizada = Boolean(
+    apRecienTermino || (compAp && (compAp.fase_actual === 'FINALIZADA' || updAp?.fase_actual === 'FINALIZADA' || finalApJugada))
+  );
+
+  const pnPartidosHasta17 = compPn
+    ? (partidos || []).filter(
+        (p) => p.competicion_id === compPn.id && Number(p.temporada || 1) === tempInt && Number(p.jornada || 0) <= 17
+      )
+    : [];
+  const pnJ17Completado = !compPn || pnPartidosHasta17.length === 0 || pnPartidosHasta17.every((p) => Boolean(p.jugado));
+
+  const clYaEmpezo = Boolean(
+    compCl &&
+      (partidos || []).some((p) => p.competicion_id === compCl.id && Number(p.temporada || 1) === tempInt && Boolean(p.jugado))
+  );
+  const pnJ18YaEmpezo = Boolean(
+    compPn &&
+      (partidos || []).some(
+        (p) => p.competicion_id === compPn.id && Number(p.temporada || 1) === tempInt && Number(p.jornada || 0) >= 18 && Boolean(p.jugado)
+      )
+  );
+
+  // Salvaguarda para no disparar retroactivamente en una temporada ya avanzada (ej. J19+ o Clausura/PN J18 iniciados)
+  if (!apRecienTermino && (clYaEmpezo || pnJ18YaEmpezo || jornadaInt >= 19)) {
+    return { abrir: false, marcarHechaSinAbrir: true, motivo: 'TEMPORADA_EN_CURSO_POST_MITAD' };
+  }
+
+  if (apRecienTermino) {
+    return { abrir: true, marcarHechaSinAbrir: false, motivo: 'FINAL_APERTURA_RECIEN_CERRADA' };
+  }
+
+  if (apYaFinalizada && pnJ17Completado) {
+    return { abrir: true, marcarHechaSinAbrir: false, motivo: 'APERTURA_CERRADO_Y_PN_J17_COMPLETADO' };
+  }
+
+  return { abrir: false, marcarHechaSinAbrir: false, motivo: 'PENDIENTE' };
+}
+
+async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs = [], opciones = {}) {
+  // Evitar consultas innecesarias a Supabase cuando la cola local ya está vacía
+  if (
+    state.sala?.id === salaId &&
+    obtenerTraspasosPendientesSala(state.sala).length === 0 &&
+    obtenerPrecontratosSala(state.sala).length === 0
+  ) {
+    return 0;
+  }
+
   const mundo = await db.cargarMundoCompleto(salaId);
   if (!mundo || !mundo.sala) return 0;
   const cfg = mundo.sala.config_competiciones && typeof mundo.sala.config_competiciones === 'object'
     ? { ...mundo.sala.config_competiciones }
     : {};
-  const pendientes = Array.isArray(cfg.traspasos_pendientes) ? cfg.traspasos_pendientes : [];
-  if (pendientes.length === 0) return 0;
+  const pendientesRaw = Array.isArray(cfg.traspasos_pendientes) ? cfg.traspasos_pendientes : [];
+  const precontratosRaw = Array.isArray(cfg.precontratos) ? cfg.precontratos : [];
+  if (pendientesRaw.length === 0 && precontratosRaw.length === 0) return 0;
+
+  // Fusionar precontratos que no figuren en traspasos_pendientes (sin duplicar)
+  const clavesCola = new Set(
+    pendientesRaw
+      .filter((t) => t && t.jugador_id && (t.club_destino_id || t.club_comprador_id))
+      .map((t) => `${String(t.jugador_id)}::${String(t.club_destino_id || t.club_comprador_id)}`)
+  );
+  const candidatos = pendientesRaw.slice();
+  for (const pc of precontratosRaw) {
+    if (!pc || !pc.jugador_id || !pc.club_destino_id) continue;
+    const par = `${String(pc.jugador_id)}::${String(pc.club_destino_id)}`;
+    if (!clavesCola.has(par)) {
+      clavesCola.add(par);
+      candidatos.push({
+        ...pc,
+        es_precontrato: true,
+        club_comprador_id: pc.club_destino_id,
+        club_destino_id: pc.club_destino_id,
+      });
+    }
+  }
+
+  const temporadaActual = Math.max(1, Number(opciones.temporadaActual ?? mundo.sala.temporada_actual ?? 1));
+  const jornadaActual = Math.max(1, Number(opciones.jornadaActual ?? mundo.sala.jornada_actual ?? 1));
+  const fechaActualIso = opciones.fechaActualIso || obtenerFechaVirtualActualSala(mundo.sala, cfg);
+  const mitadTemporadaSuperada =
+    typeof opciones.mitadTemporadaSuperada === 'boolean'
+      ? opciones.mitadTemporadaSuperada
+      : esMitadTemporadaSuperadaSala(mundo.sala, cfg, mundo.competiciones, mundo.partidos);
+  const ctx = {
+    temporadaActual,
+    jornadaActual,
+    fechaActualIso,
+    mitadTemporadaSuperada,
+    esRecesoOMini: Boolean(opciones.esRecesoOMini),
+    forzarTodosVentana: Boolean(opciones.forzarTodosVentana),
+    soloVencidos: opciones.soloVencidos !== false,
+  };
 
   const clubMap = new Map(mundo.clubes.map((c) => [c.id, c]));
   const jugMap = new Map(mundo.jugadores.map((j) => [j.id, j]));
@@ -19696,14 +19928,47 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
   const updatesJug = [];
   const nuevosJug = [];
   const fichadosSet = new Set(Array.isArray(cfg.fichados_catalogo) ? cfg.fichados_catalogo : []);
+  const ejecutadosSet = new Set(Array.isArray(cfg.fichajes_futuros_ejecutados) ? cfg.fichajes_futuros_ejecutados : []);
+  const pendientesRestantes = [];
+  const paresConsumidos = new Set();
   let ejecutados = 0;
+  let cambioCola = false;
 
-  for (const tr of pendientes) {
-    const buyer = clubMap.get(tr.club_destino_id);
-    if (!buyer) continue;
+  for (const tr of candidatos) {
+    if (!tr || typeof tr !== 'object') {
+      cambioCola = true;
+      continue;
+    }
+    const buyerId = tr.club_destino_id || tr.club_comprador_id;
+    const claveIdemp = construirClaveIdempotenciaFichaje(tr);
+
+    if (claveIdemp && ejecutadosSet.has(claveIdemp)) {
+      if (tr.jugador_id && buyerId) paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyerId)}`);
+      cambioCola = true;
+      continue;
+    }
+
+    if (!evaluarVencimientoFichajeFuturo(tr, ctx)) {
+      // Aún no venció la fecha/jornada/temporada pactada: conservar intacto en pendientes
+      if (pendientesRaw.includes(tr)) pendientesRestantes.push(tr);
+      continue;
+    }
+
+    const buyer = clubMap.get(buyerId);
+    if (!buyer) {
+      if (pendientesRaw.includes(tr)) pendientesRestantes.push(tr);
+      continue;
+    }
+
     const persTr = PERSONALIDADES[tr.personalidad_deseada] ? tr.personalidad_deseada : null;
     if (tr.tipo === 'CATALOGO' && tr.cat_jugador) {
       const catJ = tr.cat_jugador;
+      if (catJ.id && fichadosSet.has(catJ.id)) {
+        // Idempotencia: no duplicar jugador de catálogo ya incorporado
+        if (claveIdemp) ejecutadosSet.add(claveIdemp);
+        cambioCola = true;
+        continue;
+      }
       const nombreFinal = String(tr.nombre_deseado || catJ.nombre).trim() || catJ.nombre;
       const dorsal = buscarDorsal(buyer.id, catJ.dorsal || 19);
       const sec = generarAtributosSecundarios({ nombre: nombreFinal, posicion: catJ.posicion, media: catJ.media, dorsal });
@@ -19740,12 +20005,26 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         virtudes: Array.isArray(catJ.virtudes) ? catJ.virtudes : [],
         clausula_rescision: Math.max(100000, Number(tr.clausula_rescision || calcularClausulaDefecto(val, catJ.media))),
       });
-      fichadosSet.add(catJ.id);
+      if (catJ.id) fichadosSet.add(catJ.id);
+      if (claveIdemp) ejecutadosSet.add(claveIdemp);
+      cambioCola = true;
       ejecutados++;
-      if (buyer.id === state.miClubId) recargarNotifs.push(`Ventana abierta: se incorporó ${nombreFinal}.`);
+      if (buyer.id === state.miClubId) recargarNotifs.push(`Fichaje incorporado: llegó ${nombreFinal}.`);
     } else if (tr.jugador_id) {
       const jug = jugMap.get(tr.jugador_id);
-      if (!jug || jug.retirado) continue;
+      if (!jug || jug.retirado) {
+        if (claveIdemp) ejecutadosSet.add(claveIdemp);
+        paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
+        cambioCola = true;
+        continue;
+      }
+      if (String(jug.club_id || '') === String(buyer.id)) {
+        // Idempotencia: el jugador ya pertenece al club comprador; solo limpiar marca de pendiente
+        if (claveIdemp) ejecutadosSet.add(claveIdemp);
+        paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
+        cambioCola = true;
+        continue;
+      }
       const origenClub = tr.club_origen_id ? clubMap.get(tr.club_origen_id) : jug.club_id ? clubMap.get(jug.club_id) : null;
       const esClasicoRival = Boolean(origenClub && esPartidoClasico(buyer, origenClub));
       const exDt = evaluarExigenciaDtClub(buyer);
@@ -19779,28 +20058,44 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         await db.actualizarPorId('clubes', buyer.id, { directiva_presidente: buyer.directiva_presidente });
       }
       updatesJug.push(updJug);
+      jug.club_id = buyer.id;
+      if (claveIdemp) ejecutadosSet.add(claveIdemp);
+      paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
+      cambioCola = true;
       ejecutados++;
       if (buyer.id === state.miClubId) {
         recargarNotifs.push(
           esClasicoRival
-            ? `Ventana abierta: llegó ${nombreFinal}, pero la hinchada lo resiste por su pasado en ${origenClub.nombre}.`
-            : `Ventana abierta: llegó ${nombreFinal} a tu plantel.`
+            ? `Fichaje incorporado: llegó ${nombreFinal}, pero la hinchada lo resiste por su pasado en ${origenClub.nombre}.`
+            : `Fichaje incorporado: llegó ${nombreFinal} a tu plantel.`
         );
       }
     }
   }
 
+  const precontratosRestantes = precontratosRaw.filter((pc) => {
+    if (!pc || !pc.jugador_id || !pc.club_destino_id) return false;
+    const par = `${String(pc.jugador_id)}::${String(pc.club_destino_id)}`;
+    return !paresConsumidos.has(par);
+  });
+  if (precontratosRestantes.length !== precontratosRaw.length) cambioCola = true;
+
   if (updatesJug.length > 0) await db.actualizarLote('jugadores', updatesJug);
   if (nuevosJug.length > 0) await db.insertar('jugadores', nuevosJug);
-  cfg.traspasos_pendientes = [];
-  cfg.fichados_catalogo = Array.from(fichadosSet);
-  await db.actualizarPorId('salas', salaId, { config_competiciones: cfg });
+  if (cambioCola || updatesJug.length > 0 || nuevosJug.length > 0) {
+    cfg.traspasos_pendientes = pendientesRestantes;
+    cfg.precontratos = precontratosRestantes;
+    cfg.fichados_catalogo = Array.from(fichadosSet);
+    cfg.fichajes_futuros_ejecutados = Array.from(ejecutadosSet).slice(-500);
+    if (state.sala?.id === salaId) state.sala.config_competiciones = cfg;
+    await db.actualizarPorId('salas', salaId, { config_competiciones: cfg });
+  }
   if (ejecutados > 0) {
     await publicarNoticiaChat(
       salaId,
       null,
       'Mercado Oficial',
-      `🪟 ${etiquetaVentana}: se hicieron efectivos ${ejecutados} fichaje(s) acordados durante el cierre.`,
+      `🪟 ${etiquetaVentana}: se hicieron efectivos ${ejecutados} fichaje(s) acordados.`,
       'NEGOCIACION'
     );
   }
@@ -27369,12 +27664,18 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
   cfgSalaAct.premios_int_clasif_pagados = premiosIntPagados;
 
-  // Sellar receso de mitad de temporada cuando finaliza Torneo Apertura
-  const apRecienTermino = (nuevasCompeticiones || []).some((nc) => {
-    const orig = mundo.competiciones.find((c) => c.id === nc.id);
-    return orig && obtenerCodigoCompeticion(orig) === 'TORNEO_APERTURA' && orig.fase_actual !== 'FINALIZADA' && nc.fase_actual === 'FINALIZADA';
-  });
-  if (apRecienTermino && Number(cfgSalaAct.receso_apertura_temp_sellado || 0) !== tempInt) {
+  // Sellar receso de mitad de temporada y abrir Mini Pretemporada (1 vez por temporada, sin efecto retroactivo en J19+)
+  const decisionMini = debeAbrirMiniPretemporadaSala(
+    cfgSalaAct,
+    mundo.sala,
+    mundo.competiciones,
+    mundo.partidos,
+    nuevasCompeticiones
+  );
+  let miniPretemporadaRecienAbierta = false;
+  if (decisionMini.marcarHechaSinAbrir) {
+    cfgSalaAct.mini_pretemporada_hecha_temporada = tempInt;
+  } else if (decisionMini.abrir) {
     const selloAp = sellarRecesoCompeticiones(cfgSalaAct, {
       recesoNombre: `Cierre de Apertura / Mini Pretemporada T${tempInt}`,
       temporada: tempInt,
@@ -27386,6 +27687,8 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     });
     Object.assign(cfgSalaAct, selloAp.cfg);
     cfgSalaAct.receso_apertura_temp_sellado = tempInt;
+    cfgSalaAct.mini_pretemporada_hecha_temporada = tempInt;
+    miniPretemporadaRecienAbierta = true;
 
     // Abrir automáticamente Mini Pretemporada de 1 semana virtual con cuadrangulares paralelos y sponsors oficiales
     const miniBuild = construirMiniPretemporadaCuadrangulares(mundo.sala, mundo.clubes, mundo.jugadores, cfgSalaAct);
@@ -27409,7 +27712,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       iniciada_en_iso: new Date().toISOString(),
     };
     cfgSalaAct.pn_j18_en_espera = true;
-    // Reiniciar día virtual al Lun de la semana de Mini Pretemporada manteniendo reloj 08:00–00:00 GMT-3
+    // Reiniciar día virtual al Lun de la semana de Mini Pretemporada manteniendo reloj 08:00–22:00 GMT-3
     if (cfgSalaAct.calendario && typeof cfgSalaAct.calendario === 'object') {
       const sigMini = calcularSiguienteTickEnFranja(Date.now(), CALENDARIO_INTERVALO_BASE_MIN);
       cfgSalaAct.calendario = {
@@ -27987,8 +28290,28 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       mundoPost.partidos,
       mundoPost.competiciones
     );
-    if (vPost.abierta && obtenerTraspasosPendientesSala(mundoPost.sala).length > 0) {
-      await ejecutarTraspasosVentana(state.sala.id, vPost.nombreVentana, mercadoNotifsMiClub);
+    if (
+      obtenerTraspasosPendientesSala(mundoPost.sala).length > 0 ||
+      obtenerPrecontratosSala(mundoPost.sala).length > 0
+    ) {
+      const etiquetaTr = miniPretemporadaRecienAbierta
+        ? `Apertura Mini Pretemporada T${Number(mundoPost.sala.temporada_actual || 1)}`
+        : vPost.abierta
+          ? vPost.nombreVentana
+          : `Jornada ${siguienteJornada}`;
+      await ejecutarTraspasosVentana(state.sala.id, etiquetaTr, mercadoNotifsMiClub, {
+        soloVencidos: true,
+        esRecesoOMini: Boolean(miniPretemporadaRecienAbierta || vPost.es_mini_pretemporada),
+        mitadTemporadaSuperada: esMitadTemporadaSuperadaSala(
+          { ...mundoPost.sala, jornada_actual: siguienteJornada },
+          mundoPost.sala?.config_competiciones,
+          mundoPost.competiciones,
+          mundoPost.partidos
+        ),
+        jornadaActual: siguienteJornada,
+        temporadaActual: Number(mundoPost.sala.temporada_actual || 1),
+        fechaActualIso: obtenerFechaVirtualActualSala(mundoPost.sala, mundoPost.sala?.config_competiciones),
+      });
     }
   }
 
@@ -29774,7 +30097,35 @@ async function avanzarTemporada(confirmadoContratos = false) {
     created_at: new Date().toISOString(),
   });
   await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-    cfg.precontratos = [];
+    const prevPre = Array.isArray(cfg.precontratos) ? cfg.precontratos : [];
+    const ejecSet = new Set(Array.isArray(cfg.fichajes_futuros_ejecutados) ? cfg.fichajes_futuros_ejecutados : []);
+    const preFuturos = [];
+    const paresAplicadosRollover = new Set();
+    for (const pc of prevPre) {
+      if (!pc || !pc.jugador_id || !pc.club_destino_id) continue;
+      const tempLlegPc = Number(pc.temporada_llegada || nuevaTemporada);
+      if (tempLlegPc > nuevaTemporada) {
+        preFuturos.push(pc);
+      } else {
+        const clavePc = construirClaveIdempotenciaFichaje(pc);
+        if (clavePc) ejecSet.add(clavePc);
+        paresAplicadosRollover.add(`${String(pc.jugador_id)}::${String(pc.club_destino_id)}`);
+      }
+    }
+    cfg.precontratos = preFuturos;
+    if (Array.isArray(cfg.traspasos_pendientes) && paresAplicadosRollover.size > 0) {
+      cfg.traspasos_pendientes = cfg.traspasos_pendientes.filter((t) => {
+        if (!t || !t.jugador_id || !(t.club_destino_id || t.club_comprador_id)) return true;
+        const parT = `${String(t.jugador_id)}::${String(t.club_destino_id || t.club_comprador_id)}`;
+        if (paresAplicadosRollover.has(parT)) {
+          const claveT = construirClaveIdempotenciaFichaje(t);
+          if (claveT) ejecSet.add(claveT);
+          return false;
+        }
+        return true;
+      });
+    }
+    cfg.fichajes_futuros_ejecutados = Array.from(ejecSet).slice(-500);
     cfg.progreso_jugadores = progresoTempMap;
     cfg.lesiones_activas = {};
     cfg.fechas_fifa_procesadas = [];
@@ -30001,8 +30352,14 @@ async function avanzarTemporada(confirmadoContratos = false) {
     fase_estado: 'EN_CURSO',
   });
 
-  // Ejecutar fichajes programados para la Ventana de Inicio de Temporada
-  await ejecutarTraspasosVentana(state.sala.id, `Ventana Inicio Temp. ${nuevaTemporada}`, []);
+  // Ejecutar fichajes programados para la Ventana de Inicio de Temporada (sin duplicar precontratos ya aplicados)
+  await ejecutarTraspasosVentana(state.sala.id, `Ventana Inicio Temp. ${nuevaTemporada}`, [], {
+    soloVencidos: true,
+    esRecesoOMini: true,
+    forzarTodosVentana: false,
+    temporadaActual: nuevaTemporada,
+    jornadaActual: 1,
+  });
 
   await abrirSala(state.sala.id);
   mostrarModalResumenTemporada(temporadaCerrada, resumenTemporada);
