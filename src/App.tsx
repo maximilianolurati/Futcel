@@ -2140,6 +2140,52 @@ export function filtrarPayloadClubColumnasReales(
   return { payload, extras, hayExtras };
 }
 
+export const COLUMNAS_BASE_MOVIMIENTOS_FINANCIEROS = new Set([
+  'id',
+  'sala_id',
+  'club_id',
+  'temporada',
+  'tipo',
+  'concepto',
+  'monto',
+  'created_at',
+]);
+
+export function filtrarPayloadMovimientoFinancieroColumnasReales(
+  columnasReales: Iterable<string> | null | undefined,
+  rawPayload: Record<string, unknown>
+): Record<string, unknown> {
+  const allowedSet = columnasReales ? new Set(columnasReales) : COLUMNAS_BASE_MOVIMIENTOS_FINANCIEROS;
+  const copia: Record<string, unknown> = { ...(rawPayload || {}) };
+  const jornadaVal = copia.jornada;
+  delete copia.jornada;
+
+  if (jornadaVal !== undefined && jornadaVal !== null && String(jornadaVal).trim() !== '') {
+    const tagJ = `[J${String(jornadaVal).trim()}]`;
+    const colTexto =
+      Object.prototype.hasOwnProperty.call(copia, 'concepto') || allowedSet.has('concepto')
+        ? 'concepto'
+        : Object.prototype.hasOwnProperty.call(copia, 'descripcion') || allowedSet.has('descripcion')
+        ? 'descripcion'
+        : null;
+    if (colTexto) {
+      const txtAct = String(copia[colTexto] || '').trim();
+      if (!txtAct.toLowerCase().includes(tagJ.toLowerCase())) {
+        copia[colTexto] = txtAct ? `${tagJ} ${txtAct}` : tagJ;
+      }
+    }
+  }
+
+  const payload: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(copia)) {
+    if (k === '_salaScope' || k === 'jornada' || v === undefined) continue;
+    if (allowedSet.has(k)) {
+      payload[k] = v;
+    }
+  }
+  return payload;
+}
+
 export const CAMPOS_DETALLE_OFERTA_MERCADO = new Set([
   'clave_idempotencia',
   'rol_prometido',
