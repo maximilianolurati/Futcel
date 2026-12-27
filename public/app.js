@@ -15,6 +15,7 @@ const SUPABASE_URL = 'https://supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_CXu_7E4W5hDfqiMtD9bhEA_UocWQ8Yw';
 
 
+
 const USAR_SUPABASE =
   SUPABASE_URL !== 'TU_SUPABASE_URL' &&
   SUPABASE_ANON_KEY !== 'TU_SUPABASE_ANON_KEY' &&
