@@ -3597,6 +3597,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     RESERVA: true,
   });
   const [plantelAvisoCupo, setPlantelAvisoCupo] = useState<string | null>(null);
+  const [tacticaSeleccionadoId, setTacticaSeleccionadoId] = useState<string | null>(null);
   const [fichaActiva, setFichaActiva] = useState<(JugadorPlantelResumen & { es_respaldo?: boolean; fecha_llegada?: string; monto_acordado?: number; porcentaje_adquirido?: number }) | null>(null);
   const [plantelFiltroPos, setPlantelFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
   const [plantelFiltroEdad, setPlantelFiltroEdad] = useState<PlantelListaFiltroEdad>('TODAS');
@@ -3734,7 +3735,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
         gruposPlantelLocal[j.id] ||
         j.grupo_plantel ||
         (j.titular ? 'TITULAR' : convDef.has(j.id) ? 'CONVOCADO' : 'RESERVA');
-      return { ...j, grupo_plantel: g };
+      return { ...j, grupo_plantel: g, titular: g === 'TITULAR' };
     });
   }, [inicioDatos?.plantel_lista, gruposPlantelLocal]);
 
@@ -3748,11 +3749,39 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       return;
     }
     if (destino === 'CONVOCADO' && convCount >= CUPO_CONVOCADOS_BANCO) {
-      setPlantelAvisoCupo(`Cupo completo (${CUPO_CONVOCADOS_BANCO} Convocados).`);
+      setPlantelAvisoCupo(`Cupo completo (${CUPO_CONVOCADOS_BANCO} Suplentes).`);
       return;
     }
     setPlantelAvisoCupo(null);
+    if (tacticaSeleccionadoId === jugadorId) setTacticaSeleccionadoId(null);
     setGruposPlantelLocal((prev) => ({ ...prev, [jugadorId]: destino }));
+  };
+
+  const intercambiarJugadoresTactica = (jugadorId: string) => {
+    if (!tacticaSeleccionadoId) {
+      setTacticaSeleccionadoId(jugadorId);
+      setPlantelAvisoCupo(null);
+      return;
+    }
+    if (tacticaSeleccionadoId === jugadorId) {
+      setTacticaSeleccionadoId(null);
+      return;
+    }
+    const jugA = plantelConGrupoMemo.find((j) => j.id === tacticaSeleccionadoId);
+    const jugB = plantelConGrupoMemo.find((j) => j.id === jugadorId);
+    if (!jugA || !jugB) {
+      setTacticaSeleccionadoId(null);
+      return;
+    }
+    const grupoA = jugA.grupo_plantel || 'RESERVA';
+    const grupoB = jugB.grupo_plantel || 'RESERVA';
+    if (grupoA === grupoB) {
+      setTacticaSeleccionadoId(jugadorId);
+      return;
+    }
+    setPlantelAvisoCupo(null);
+    setGruposPlantelLocal((prev) => ({ ...prev, [jugA.id]: grupoB, [jugB.id]: grupoA }));
+    setTacticaSeleccionadoId(null);
   };
 
   const plantelListaMemo = useMemo(() => {
@@ -3882,13 +3911,22 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       jornada?: number;
       duracionMs?: number;
     }
-  ): VivoEnPantallaEstado => {
+  ): VivoEnPantallaEstado | null => {
     const lista = Array.isArray(partidosSimulados) ? partidosSimulados.filter(Boolean) : [];
     const nowMs = Date.now();
     const temporada = Number(opts?.temporada ?? inicioDatos?.temporada_actual ?? 1);
     const jornada = Number(opts?.jornada ?? inicioDatos?.jornada_actual ?? 1);
     const esPre = Boolean(opts?.esPretemporada);
-    const indiceActivo = seleccionarIndicePartidoVivo(lista, inicioDatos?.club_id, inicioDatos?.club_nombre);
+    const listaHumanos = filtrarPartidosConHumanosParaVivo(lista, {
+      miClubId: inicioDatos?.club_id,
+      miClubNombre: inicioDatos?.club_nombre,
+    });
+    if (listaHumanos.length === 0) {
+      vivoEnPantallaRef.current = null;
+      setVivoEnPantalla(null);
+      return null;
+    }
+    const indiceActivo = seleccionarIndicePartidoVivo(listaHumanos, inicioDatos?.club_id, inicioDatos?.club_nombre);
     const nextVivo: VivoEnPantallaEstado = {
       id: opts?.id || `${esPre ? 'pre' : 'ofi'}_T${temporada}_J${jornada}_${nowMs}`,
       activa: true,
@@ -3899,8 +3937,8 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       inicio_ms: nowMs,
       iniciada_en_ms: nowMs,
       duracion_ms: Math.max(1000, Number(opts?.duracionMs || 90000)),
-      partido_ids: lista.map((p) => String(p?.id ?? '')).filter(Boolean),
-      partidos: lista,
+      partido_ids: listaHumanos.map((p) => String(p?.id ?? '')).filter(Boolean),
+      partidos: listaHumanos,
       indiceActivo,
       cerradoPorUsuario: false,
     };
@@ -4469,14 +4507,165 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                     </div>
                   );
                 })()
+              ) : plantelSubtab === 'tactica' ? (
+                (() => {
+                  const etiquetaGrupo = (g: GrupoPlantel) =>
+                    g === 'TITULAR' ? 'Titulares' : g === 'CONVOCADO' ? 'Suplentes' : 'Reserva';
+                  const destinosPorGrupo: Record<GrupoPlantel, Array<{ destino: GrupoPlantel; label: string; cls: string }>> = {
+                    TITULAR: [
+                      { destino: 'CONVOCADO', label: '→ Suplentes', cls: 'border-sky-500/40 bg-sky-600/20 text-sky-200 hover:bg-sky-600/35' },
+                      { destino: 'RESERVA', label: '→ Reserva', cls: 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/10' },
+                    ],
+                    CONVOCADO: [
+                      { destino: 'TITULAR', label: '→ Titulares', cls: 'border-emerald-500/40 bg-emerald-600/20 text-emerald-200 hover:bg-emerald-600/35' },
+                      { destino: 'RESERVA', label: '→ Reserva', cls: 'border-white/15 bg-white/5 text-slate-200 hover:bg-white/10' },
+                    ],
+                    RESERVA: [
+                      { destino: 'TITULAR', label: '→ Titulares', cls: 'border-emerald-500/40 bg-emerald-600/20 text-emerald-200 hover:bg-emerald-600/35' },
+                      { destino: 'CONVOCADO', label: '→ Suplentes', cls: 'border-sky-500/40 bg-sky-600/20 text-sky-200 hover:bg-sky-600/35' },
+                    ],
+                  };
+                  const ordenPosTac: Record<string, number> = { POR: 1, DEF: 2, MED: 3, DEL: 4 };
+                  const ordenarTac = (lista: typeof plantelConGrupoMemo) =>
+                    lista.slice().sort((a, b) => (ordenPosTac[a.posicion] || 9) - (ordenPosTac[b.posicion] || 9) || Number(b.media || 0) - Number(a.media || 0));
+                  const bloquesTac: Array<{ key: GrupoPlantel; titulo: string; cupoTxt: string; borde: string; colorTit: string; items: typeof plantelConGrupoMemo }> = [
+                    {
+                      key: 'TITULAR',
+                      titulo: 'Titulares',
+                      cupoTxt: `${plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'TITULAR').length}/${CUPO_TITULARES_MAX}`,
+                      borde: 'border-emerald-500/30',
+                      colorTit: 'text-emerald-400',
+                      items: ordenarTac(plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'TITULAR')),
+                    },
+                    {
+                      key: 'CONVOCADO',
+                      titulo: 'Suplentes',
+                      cupoTxt: `${plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO').length}/${CUPO_CONVOCADOS_BANCO}`,
+                      borde: 'border-sky-500/30',
+                      colorTit: 'text-sky-300',
+                      items: ordenarTac(plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO')),
+                    },
+                    {
+                      key: 'RESERVA',
+                      titulo: 'Reserva',
+                      cupoTxt: `${plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'RESERVA').length}`,
+                      borde: 'border-white/10',
+                      colorTit: 'text-slate-200',
+                      items: ordenarTac(plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'RESERVA')),
+                    },
+                  ];
+                  const jugSelTac = tacticaSeleccionadoId
+                    ? plantelConGrupoMemo.find((j) => j.id === tacticaSeleccionadoId) || null
+                    : null;
+
+                  return (
+                    <div className="space-y-3">
+                      {jugSelTac ? (
+                        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/40 bg-emerald-950/50 px-3 py-2.5 text-xs">
+                          <span className="text-emerald-200">
+                            Seleccionado: <strong>{jugSelTac.nombre}</strong> ({etiquetaGrupo(jugSelTac.grupo_plantel || 'RESERVA')}). Tocá otro jugador de otro grupo para intercambiarlos.
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setTacticaSeleccionadoId(null)}
+                            className="shrink-0 rounded-lg bg-white/10 px-2.5 py-1 font-semibold text-white"
+                          >
+                            Cancelar
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-slate-400">
+                          Mové en un toque con los botones directos o tocá dos jugadores de distintos grupos para intercambiarlos.
+                        </p>
+                      )}
+
+                      {plantelAvisoCupo ? <p className="text-xs font-semibold text-rose-300">{plantelAvisoCupo}</p> : null}
+
+                      {bloquesTac.map((bloque) => (
+                        <section key={bloque.key} className={`rounded-2xl border ${bloque.borde} bg-[#141d2b] p-3 space-y-2`}>
+                          <div className="flex items-center justify-between">
+                            <h3 className={`text-sm font-bold ${bloque.colorTit}`}>{bloque.titulo}</h3>
+                            <span className="font-mono text-xs font-semibold text-slate-300 tabular-nums">{bloque.cupoTxt}</span>
+                          </div>
+                          {bloque.items.length === 0 ? (
+                            <p className="text-xs text-slate-400 py-1">Sin jugadores asignados a {bloque.titulo}.</p>
+                          ) : (
+                            <div className="space-y-2">
+                              {bloque.items.map((j) => {
+                                const attrs = (j.atributos && typeof j.atributos === 'object' ? j.atributos : {}) as Record<string, unknown>;
+                                const rawRec = j as unknown as Record<string, unknown>;
+                                const lesionFechas = Number(rawRec.lesion_fechas ?? attrs.lesion_fechas ?? 0);
+                                const suspFechas = Number(rawRec.suspension_fechas ?? attrs.suspension_fechas ?? rawRec.sancion_fechas ?? attrs.sancion_fechas ?? 0);
+                                const formaNum = Number(rawRec.forma ?? attrs.forma ?? 3);
+                                const formaTxt = formaNum >= 4 ? 'F↑' : formaNum <= 2 ? 'F↓' : 'F→';
+                                const formaCls = formaNum >= 4 ? 'text-emerald-400' : formaNum <= 2 ? 'text-rose-400' : 'text-slate-300';
+                                const estaSel = tacticaSeleccionadoId === j.id;
+                                const destinos = destinosPorGrupo[bloque.key];
+                                return (
+                                  <div
+                                    key={j.id}
+                                    className={`rounded-xl border p-2 space-y-1.5 transition-colors ${
+                                      estaSel ? 'border-emerald-400 bg-emerald-500/15' : 'border-white/10 bg-black/25'
+                                    }`}
+                                  >
+                                    <button
+                                      type="button"
+                                      onClick={() => intercambiarJugadoresTactica(j.id)}
+                                      className="w-full min-h-[42px] flex items-center justify-between gap-2 text-left rounded-lg px-1 py-0.5 hover:bg-white/5"
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                          <span className={`font-mono text-xs font-bold w-8 shrink-0 ${bloque.key === 'TITULAR' ? 'text-emerald-400' : bloque.key === 'CONVOCADO' ? 'text-sky-300' : 'text-slate-400'}`}>
+                                            {j.posicion}
+                                          </span>
+                                          <span className="text-sm font-semibold text-white truncate">{j.nombre}</span>
+                                          <span className="font-mono text-[11px] text-slate-400 shrink-0 tabular-nums">{j.edad}a</span>
+                                        </div>
+                                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-9 mt-0.5 text-[10px] tabular-nums">
+                                          <span className={`font-mono font-bold ${formaCls}`}>{formaTxt}</span>
+                                          {lesionFechas > 0 ? <span className="font-semibold text-rose-400">Lesión {lesionFechas}f</span> : null}
+                                          {suspFechas > 0 ? <span className="font-semibold text-amber-300">Susp. {suspFechas}f</span> : null}
+                                          {lesionFechas <= 0 && suspFechas <= 0 ? <span className="text-emerald-400/90">Apto</span> : null}
+                                        </div>
+                                      </div>
+                                      <div className="flex flex-col items-end shrink-0 tabular-nums">
+                                        <span className="text-[9px] uppercase tracking-wide text-slate-500 leading-none">MED</span>
+                                        <span className="font-mono text-sm font-bold text-white">{j.media}</span>
+                                      </div>
+                                    </button>
+                                    <div className="grid grid-cols-2 gap-1.5">
+                                      {destinos.map((d) => (
+                                        <button
+                                          key={d.destino}
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            moverJugadorDeGrupo(j.id, d.destino);
+                                          }}
+                                          className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${d.cls}`}
+                                        >
+                                          {d.label}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </section>
+                      ))}
+                    </div>
+                  );
+                })()
               ) : (
                 <>
                   <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
                     {([
                       { k: 'TODOS', l: `Todos (${plantelConGrupoMemo.length})` },
-                      { k: 'TITULAR', l: `Titulares (11)` },
-                      { k: 'CONVOCADO', l: 'Convocados' },
-                      { k: 'RESERVA', l: 'No convocados / Reserva' },
+                      { k: 'TITULAR', l: 'Titulares' },
+                      { k: 'CONVOCADO', l: 'Suplentes' },
+                      { k: 'RESERVA', l: 'Reserva' },
                     ] as Array<{ k: PlantelFiltroGrupo; l: string }>).map((fg) => (
                       <button
                         key={fg.k}
@@ -4521,9 +4710,9 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                   <p className="text-xs text-slate-400">Plantel filtrado: {plantelListaMemo.length}</p>
                   <div className="space-y-2.5">
                     {([
-                      { key: 'TITULAR' as GrupoPlantel, titulo: 'Titulares (11)' },
-                      { key: 'CONVOCADO' as GrupoPlantel, titulo: 'Convocados (Banco)' },
-                      { key: 'RESERVA' as GrupoPlantel, titulo: 'No convocados / Reserva' },
+                      { key: 'TITULAR' as GrupoPlantel, titulo: 'Titulares' },
+                      { key: 'CONVOCADO' as GrupoPlantel, titulo: 'Suplentes' },
+                      { key: 'RESERVA' as GrupoPlantel, titulo: 'Reserva' },
                     ])
                       .filter((b) => plantelFiltroGrupo === 'TODOS' || plantelFiltroGrupo === b.key)
                       .map((b) => {
@@ -4546,22 +4735,23 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                             <div className="divide-y divide-white/5">
                               {items.map((j) => {
                                 const ins = obtenerInsigniasCesionCoprop(j);
+                                const otrosGrupos = (['TITULAR', 'CONVOCADO', 'RESERVA'] as GrupoPlantel[]).filter((g) => g !== b.key);
                                 return (
                                   <div key={j.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                                     <div className="min-w-0">
-                                      <p className="font-semibold text-white truncate">{j.nombre} · {j.posicion} · {j.media}</p>
+                                      <p className="font-semibold text-white truncate">{j.posicion} · {j.nombre} · {j.edad}a · MED {j.media}</p>
                                       {ins.cesionTexto ? <span className="mr-1.5 inline-block text-[10px] text-sky-300">{ins.cesionTexto}</span> : null}
                                       {ins.copropiedadTexto ? <span className="inline-block text-[10px] text-amber-300">{ins.copropiedadTexto}</span> : null}
                                     </div>
-                                    <div className="flex gap-1">
-                                      {(['TITULAR', 'CONVOCADO', 'RESERVA'] as GrupoPlantel[]).map((g) => (
+                                    <div className="flex gap-1.5">
+                                      {otrosGrupos.map((g) => (
                                         <button
                                           key={g}
                                           type="button"
                                           onClick={() => moverJugadorDeGrupo(j.id, g)}
-                                          className={`px-2 py-0.5 rounded text-[10px] font-semibold ${j.grupo_plantel === g ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                                          className="min-h-[32px] px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[10px] font-semibold text-slate-200"
                                         >
-                                          {g === 'TITULAR' ? 'Tit' : g === 'CONVOCADO' ? 'Conv' : 'Res'}
+                                          {g === 'TITULAR' ? '→ Titulares' : g === 'CONVOCADO' ? '→ Suplentes' : '→ Reserva'}
                                         </button>
                                       ))}
                                     </div>
@@ -5520,6 +5710,214 @@ export function ModalOfertaEmergente({
       </div>
     </div>
   );
+}
+
+// ============================================================================
+// VIVO SOLO CON CLUBES HUMANOS & INCORPORACIÓN POR ID / NOMBRE NORMALIZADO
+// ============================================================================
+
+export function normalizarNombreJugadorClave(nombre?: string | null): string {
+  return String(nombre || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+export interface PartidoHumanoCheck {
+  local_id?: string | number | null;
+  visitante_id?: string | number | null;
+  local?: string | null;
+  visitante?: string | null;
+  local_nombre?: string | null;
+  visitante_nombre?: string | null;
+  local_es_humano?: boolean;
+  visitante_es_humano?: boolean;
+  es_humano_local?: boolean;
+  es_humano_visitante?: boolean;
+}
+
+export function partidoInvolucraClubHumano(
+  partido: PartidoHumanoCheck | null | undefined,
+  ctx: {
+    clubes?: Array<{ id?: string | null; nombre?: string | null; es_humano?: boolean }>;
+    miClubId?: string | null;
+    miClubNombre?: string | null;
+  } = {}
+): boolean {
+  if (!partido) return false;
+  if (
+    partido.local_es_humano === true ||
+    partido.visitante_es_humano === true ||
+    partido.es_humano_local === true ||
+    partido.es_humano_visitante === true
+  ) {
+    return true;
+  }
+  const idsHumanos = new Set<string>();
+  const nombresHumanos = new Set<string>();
+  if (ctx.miClubId) idsHumanos.add(String(ctx.miClubId));
+  if (ctx.miClubNombre) nombresHumanos.add(normalizarNombreJugadorClave(ctx.miClubNombre));
+  for (const c of ctx.clubes || []) {
+    if (!c?.es_humano) continue;
+    if (c.id) idsHumanos.add(String(c.id));
+    if (c.nombre) nombresHumanos.add(normalizarNombreJugadorClave(c.nombre));
+  }
+  if (idsHumanos.size === 0 && nombresHumanos.size === 0) return false;
+  if (
+    idsHumanos.has(String(partido.local_id ?? '')) ||
+    idsHumanos.has(String(partido.visitante_id ?? ''))
+  ) {
+    return true;
+  }
+  const locNorm = normalizarNombreJugadorClave(partido.local_nombre || partido.local);
+  const visNorm = normalizarNombreJugadorClave(partido.visitante_nombre || partido.visitante);
+  return Boolean((locNorm && nombresHumanos.has(locNorm)) || (visNorm && nombresHumanos.has(visNorm)));
+}
+
+export function filtrarPartidosConHumanosParaVivo<T extends PartidoHumanoCheck>(
+  partidos: T[],
+  ctx: Parameters<typeof partidoInvolucraClubHumano>[1] = {}
+): T[] {
+  if (!Array.isArray(partidos)) return [];
+  return partidos.filter((p) => partidoInvolucraClubHumano(p, ctx));
+}
+
+export interface ResultadoIncorporacionFichaje {
+  accion: 'OMITIR_YA_INCORPORADO' | 'ACTUALIZAR_EXISTENTE' | 'CREAR_DESDE_CATALOGO' | 'SIN_COINCIDENCIA';
+  jugadorId?: string;
+  clubDestinoId: string;
+  debeDebitar: boolean;
+  incorporado: boolean;
+  atributosFusionados?: Record<string, unknown>;
+}
+
+export function resolverIncorporacionFichajeIdempotente(params: {
+  tr: {
+    jugador_id?: string | null;
+    nombre_deseado?: string | null;
+    jugador_nombre?: string | null;
+    nombre?: string | null;
+    club_destino_id?: string | null;
+    club_comprador_id?: string | null;
+    pago_procesado?: boolean;
+    incorporado?: boolean;
+    cat_jugador?: Record<string, unknown> | null;
+    condiciones_publicacion?: Record<string, unknown> | null;
+    afecto_clubes?: Record<string, unknown> | null;
+  };
+  jugadoresSala: Array<{
+    id: string;
+    nombre: string;
+    club_id?: string | null;
+    retirado?: boolean;
+    atributos?: Record<string, unknown> | null;
+  }>;
+  catalogoJugadores?: Array<{
+    id?: string | null;
+    nombre: string;
+    posicion?: string;
+    edad?: number;
+    media?: number;
+  }>;
+}): ResultadoIncorporacionFichaje {
+  const { tr, jugadoresSala, catalogoJugadores = [] } = params;
+  const buyerId = String(tr.club_destino_id || tr.club_comprador_id || '').trim();
+  if (!buyerId || tr.incorporado === true) {
+    return { accion: 'OMITIR_YA_INCORPORADO', clubDestinoId: buyerId, debeDebitar: false, incorporado: true };
+  }
+  const nomCand = String(
+    tr.nombre_deseado ||
+      tr.jugador_nombre ||
+      tr.nombre ||
+      (tr.cat_jugador?.nombre as string | undefined) ||
+      ''
+  ).trim();
+  const normNom = normalizarNombreJugadorClave(nomCand);
+
+  let existente = tr.jugador_id ? jugadoresSala.find((j) => j.id === tr.jugador_id && !j.retirado) : undefined;
+  if (!existente && normNom) {
+    existente = jugadoresSala.find(
+      (j) => !j.retirado && normalizarNombreJugadorClave(j.nombre) === normNom
+    );
+  }
+  if (existente) {
+    if (String(existente.club_id || '') === buyerId) {
+      return {
+        accion: 'OMITIR_YA_INCORPORADO',
+        jugadorId: existente.id,
+        clubDestinoId: buyerId,
+        debeDebitar: false,
+        incorporado: true,
+      };
+    }
+    const atrBase = existente.atributos && typeof existente.atributos === 'object' ? existente.atributos : {};
+    return {
+      accion: 'ACTUALIZAR_EXISTENTE',
+      jugadorId: existente.id,
+      clubDestinoId: buyerId,
+      debeDebitar: tr.pago_procesado !== true,
+      incorporado: true,
+      atributosFusionados: {
+        ...atrBase,
+        ...(tr.condiciones_publicacion
+          ? {
+              condiciones_publicacion: fusionarJsonObjetoSeguro(
+                atrBase.condiciones_publicacion as Record<string, unknown> | null,
+                tr.condiciones_publicacion
+              ),
+            }
+          : {}),
+        ...(tr.afecto_clubes
+          ? {
+              afecto_clubes: fusionarJsonObjetoSeguro(
+                atrBase.afecto_clubes as Record<string, unknown> | null,
+                tr.afecto_clubes
+              ),
+            }
+          : {}),
+        incorporado: true,
+      },
+    };
+  }
+
+  const catMatch =
+    (tr.cat_jugador && typeof tr.cat_jugador === 'object' ? tr.cat_jugador : null) ||
+    catalogoJugadores.find(
+      (c) =>
+        (tr.jugador_id && c.id && String(c.id) === String(tr.jugador_id)) ||
+        (normNom && normalizarNombreJugadorClave(c.nombre) === normNom)
+    ) ||
+    null;
+
+  if (catMatch) {
+    const nomCat = normalizarNombreJugadorClave((catMatch.nombre as string | undefined) || nomCand);
+    const yaEnClub = jugadoresSala.some(
+      (j) => !j.retirado && String(j.club_id || '') === buyerId && normalizarNombreJugadorClave(j.nombre) === nomCat
+    );
+    if (yaEnClub) {
+      return {
+        accion: 'OMITIR_YA_INCORPORADO',
+        clubDestinoId: buyerId,
+        debeDebitar: false,
+        incorporado: true,
+      };
+    }
+    return {
+      accion: 'CREAR_DESDE_CATALOGO',
+      clubDestinoId: buyerId,
+      debeDebitar: tr.pago_procesado !== true,
+      incorporado: true,
+      atributosFusionados: {
+        ...(tr.condiciones_publicacion ? { condiciones_publicacion: { ...tr.condiciones_publicacion } } : {}),
+        ...(tr.afecto_clubes ? { afecto_clubes: { ...tr.afecto_clubes } } : {}),
+        incorporado: true,
+      },
+    };
+  }
+
+  return { accion: 'SIN_COINCIDENCIA', clubDestinoId: buyerId, debeDebitar: false, incorporado: false };
 }
 
 
