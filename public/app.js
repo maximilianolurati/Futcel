@@ -6040,7 +6040,8 @@ const state = {
   compStatsFiltro: 'goleadores',
   compFiltroSoloMio: false,
   compJornadaFiltro: 'ACTUAL',
-  compHallSubtab: 'club',
+  compHallSubtab: 'podios',
+  hallHistTempSel: 'ACUMULADO',
   compSeleccionesTab: 'resumen',
   compMundoLigaCodigo: 'TODOS',
   compSelectorValor: null,
@@ -9077,6 +9078,13 @@ const db = {
         : esMovFin
         ? filtrarPayloadMovimientoFinancieroPorColumnasReales(cambiosProtegidos)
         : cambiosProtegidos;
+      if (tablaReal === 'salas' && cambiosIni && typeof cambiosIni === 'object' && cambiosIni.config_competiciones) {
+        const tempActSala = Number(cambiosIni.temporada_actual ?? state.sala?.temporada_actual ?? 1);
+        cambiosIni = {
+          ...cambiosIni,
+          config_competiciones: compactarConfigCompeticiones(cambiosIni.config_competiciones, tempActSala, state.clubes),
+        };
+      }
       if (tablaReal === 'jugadores') {
         cambiosIni = filtrarPayloadJugadorPorColumnasReales(prevJugMem, cambiosIni);
         if (Object.keys(cambiosIni).length === 0) return prevJugMem;
@@ -9130,7 +9138,12 @@ const db = {
         data = retry.data;
         error = retry.error;
       }
-      if (error) throw error;
+      if (error) {
+        if (tablaReal === 'salas' && esErrorTimeoutO500Salas(error)) {
+          registrarCooldownRetrySalas();
+        }
+        throw error;
+      }
       if (data && (tablaReal === 'clubes' || tablaReal === 'ofertas_mercado' || tablaReal === 'ofertas_fichajes' || tablaReal === 'movimientos_financieros')) {
         registrarColumnasRealesTabla(tablaReal, data);
       }
@@ -13577,22 +13590,10 @@ function activarVivoEnPantallaMemoria({ partidos = [], tvCfg = null, esPretempor
     const cfg = state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object'
       ? { ...state.sala.config_competiciones }
       : {};
-    const cfgPersist = {
-      id: vivoObj.id,
-      activa: true,
-      es_pretemporada: vivoObj.es_pretemporada,
-      temporada: vivoObj.temporada,
-      jornada: vivoObj.jornada,
-      minuto_inicial: 0,
-      inicio_ms: vivoObj.inicio_ms,
-      iniciada_en_ms: vivoObj.iniciada_en_ms,
-      duracion_ms: vivoObj.duracion_ms,
-      partido_ids: vivoObj.partido_ids,
-      ...(esPretemporada ? { pretemporada_partidos: listaPartidos } : {}),
-    };
+    const cfgPersist = construirTransmisionVivoLiviana(vivoObj, state.clubes);
     cfg.vivo_actual = cfgPersist;
     cfg.transmision_vivo = cfgPersist;
-    state.sala.config_competiciones = cfg;
+    state.sala.config_competiciones = compactarConfigCompeticiones(cfg, vivoObj.temporada, state.clubes);
   }
   state.vivoPartidoIdx = seleccionarIndicePartidoVivo(listaPartidos, state.miClubId, state.clubes);
   state.tab = 'resumen';
@@ -13641,10 +13642,565 @@ function esVivoActualColgado(tv, sala = state.sala, jornadaActual = null) {
   return Date.now() - inicioMs >= dur;
 }
 
-function esLockAvanceExpirado(lockIso) {
+const SALAS_LOCK_TTL_MS = 20000;
+const SALAS_RETRY_COOLDOWN_MS = 10000;
+const MAX_ULTIMOS_EVENTOS_CFG = 25;
+const MAX_IDEMPOTENCIA_OFERTAS_CFG = 40;
+const MAX_LESIONES_POR_JUGADOR_CFG = 3;
+
+function esErrorTimeoutO500Salas(err) {
+  if (!err) return false;
+  const status = Number(err.status || err.statusCode || 0);
+  const code = String(err.code || '').toUpperCase();
+  const msg = String(err.message || err.details || err || '').toLowerCase();
+  return (
+    status >= 500 ||
+    code === '57014' ||
+    code === '500' ||
+    msg.includes('timeout') ||
+    msg.includes('57014') ||
+    msg.includes('internal server error') ||
+    msg.includes('statement timeout') ||
+    msg.includes('failed to fetch')
+  );
+}
+
+function registrarCooldownRetrySalas() {
+  state.salasRetryCooldownHasta = Math.max(Number(state.salasRetryCooldownHasta || 0), Date.now() + SALAS_RETRY_COOLDOWN_MS);
+}
+
+function restantesCooldownRetrySalasMs() {
+  const hasta = Number(state.salasRetryCooldownHasta || 0);
+  if (!hasta) return 0;
+  return Math.max(0, hasta - Date.now());
+}
+
+function esLockAvanceExpirado(lockIso, ahoraMs = Date.now()) {
   if (!lockIso) return false;
   const ts = Date.parse(lockIso);
-  return !Number.isFinite(ts) || Date.now() > ts;
+  if (!Number.isFinite(ts)) return true;
+  if (ahoraMs >= ts) return true;
+  // Cualquier candado con vencimiento superior a 20.000 ms se considera vencido/trabado
+  if (ts - ahoraMs > SALAS_LOCK_TTL_MS) return true;
+  return false;
+}
+
+function construirTransmisionVivoLiviana(tvRaw, clubesLista = state.clubes) {
+  if (!tvRaw || typeof tvRaw !== 'object') return null;
+  const humanosSet = new Set(
+    (Array.isArray(clubesLista) ? clubesLista : [])
+      .filter((c) => c && c.es_humano)
+      .map((c) => String(c.id))
+  );
+  const esPartidoHumano = (p) => {
+    if (!p || typeof p !== 'object') return false;
+    if (p.es_humano === true || p.es_humano_local === true || p.es_humano_visitante === true) return true;
+    const loc = String(p.local_id ?? p.club_local_id ?? '');
+    const vis = String(p.visitante_id ?? p.club_visitante_id ?? '');
+    if (humanosSet.size === 0) return true;
+    return (loc && humanosSet.has(loc)) || (vis && humanosSet.has(vis));
+  };
+  const resumirPartidoLiviano = (p) => ({
+    id: String(p?.id ?? ''),
+    local_id: p?.local_id ?? p?.club_local_id ?? null,
+    visitante_id: p?.visitante_id ?? p?.club_visitante_id ?? null,
+    local_nombre: p?.local_nombre ?? p?.local?.nombre ?? null,
+    visitante_nombre: p?.visitante_nombre ?? p?.visitante?.nombre ?? null,
+    goles_local: Number(p?.goles_local ?? 0),
+    goles_visitante: Number(p?.goles_visitante ?? 0),
+    jornada: p?.jornada != null ? Number(p.jornada) : undefined,
+    fase: p?.fase ?? undefined,
+    jugado: Boolean(p?.jugado),
+    es_humano: true,
+  });
+
+  const baseLista = Array.isArray(tvRaw.pretemporada_partidos)
+    ? tvRaw.pretemporada_partidos
+    : Array.isArray(tvRaw.partidos)
+    ? tvRaw.partidos
+    : Array.isArray(tvRaw.marcadores)
+    ? tvRaw.marcadores
+    : [];
+  const humanosResumen = baseLista.filter(esPartidoHumano).map(resumirPartidoLiviano).slice(0, 12);
+  const idsHumanos = humanosResumen.length > 0
+    ? humanosResumen.map((p) => p.id).filter(Boolean)
+    : (Array.isArray(tvRaw.partido_ids) ? tvRaw.partido_ids.map(String).filter(Boolean).slice(0, 12) : []);
+
+  const out = {
+    id: String(tvRaw.id || ''),
+    activa: tvRaw.activa !== false,
+    es_pretemporada: Boolean(tvRaw.es_pretemporada),
+    ...(tvRaw.es_mini_pretemporada ? { es_mini_pretemporada: true } : {}),
+    temporada: Number(tvRaw.temporada || 1),
+    jornada: Number(tvRaw.jornada || 1),
+    ...(tvRaw.sponsor_nombre ? { sponsor_nombre: String(tvRaw.sponsor_nombre).slice(0, 60) } : {}),
+    minuto: Number(tvRaw.minuto ?? tvRaw.minuto_inicial ?? 0),
+    minuto_inicial: Number(tvRaw.minuto_inicial ?? 0),
+    inicio_ms: Number(tvRaw.inicio_ms || tvRaw.iniciada_en_ms || 0),
+    iniciada_en_ms: Number(tvRaw.iniciada_en_ms || tvRaw.inicio_ms || 0),
+    duracion_ms: Math.max(0, Number(tvRaw.duracion_ms ?? 90000)),
+    partido_ids: idsHumanos,
+    marcadores: humanosResumen,
+  };
+  if (tvRaw.es_pretemporada && humanosResumen.length > 0) {
+    out.pretemporada_partidos = humanosResumen;
+  }
+  return out;
+}
+
+const MAX_RECORDS_HISTORICOS_TOP = 10;
+const MAX_PODIOS_ARGENTINOS_SF = 120;
+
+function compactarTop10TuplasRecord(lista) {
+  const mapa = new Map();
+  if (Array.isArray(lista)) {
+    for (const item of lista) {
+      let nombre = '';
+      let valor = 0;
+      if (Array.isArray(item)) {
+        nombre = String(item[0] || '').trim();
+        valor = Math.max(0, Number(item[1] || 0));
+      } else if (item && typeof item === 'object') {
+        nombre = String(item.nombre || item.jugador || '').trim();
+        valor = Math.max(0, Number(item.valor ?? item.goles ?? item.asistencias ?? item.presencias ?? item.partidos ?? 0));
+      }
+      if (!nombre || !Number.isFinite(valor) || valor <= 0) continue;
+      const k = nombre.toLowerCase();
+      const prev = mapa.get(k);
+      if (!prev || valor > prev[1]) {
+        mapa.set(k, [nombre.slice(0, 60), Math.round(valor)]);
+      }
+    }
+  }
+  return Array.from(mapa.values())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, MAX_RECORDS_HISTORICOS_TOP);
+}
+
+function normalizarPodioArgentino(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const temporada = Number(raw.temporada || 0);
+  const competicion = String(raw.competicion || raw.comp || '').trim().slice(0, 64);
+  if (!temporada || !competicion) return null;
+  let goleador = String(raw.goleador || '').trim().slice(0, 72);
+  if (raw.goleador && typeof raw.goleador === 'object') {
+    const gNom = String(raw.goleador.nombre || '').trim();
+    const gCnt = Number(raw.goleador.goles || raw.goleador.valor || 0);
+    goleador = gNom ? (gCnt > 0 ? `${gNom} (${gCnt})` : gNom) : '';
+  }
+  let mvp = String(raw.mvp || '').trim().slice(0, 64);
+  if (raw.mvp && typeof raw.mvp === 'object') {
+    mvp = String(raw.mvp.nombre || '').trim().slice(0, 64);
+  }
+  return {
+    temporada,
+    competicion,
+    campeon: String(raw.campeon || raw.club || '').trim().slice(0, 64),
+    subcampeon: String(raw.subcampeon || '').trim().slice(0, 64),
+    tercero: String(raw.tercero || '').trim().slice(0, 64),
+    goleador,
+    mvp,
+  };
+}
+
+function deduplicarPodiosArgentinos(lista) {
+  const porClave = new Map();
+  for (const raw of Array.isArray(lista) ? lista : []) {
+    const p = normalizarPodioArgentino(raw);
+    if (!p) continue;
+    const clave = `${p.temporada}::${p.competicion.toLowerCase()}`;
+    const prev = porClave.get(clave);
+    if (!prev) {
+      porClave.set(clave, p);
+    } else {
+      porClave.set(clave, {
+        temporada: p.temporada,
+        competicion: p.competicion,
+        campeon: p.campeon || prev.campeon,
+        subcampeon: p.subcampeon || prev.subcampeon,
+        tercero: p.tercero || prev.tercero,
+        goleador: p.goleador || prev.goleador,
+        mvp: p.mvp || prev.mvp,
+      });
+    }
+  }
+  return Array.from(porClave.values())
+    .sort((a, b) => b.temporada - a.temporada || a.competicion.localeCompare(b.competicion))
+    .slice(0, MAX_PODIOS_ARGENTINOS_SF);
+}
+
+function normalizarTuplasHistorialPrimera(rawMap) {
+  const out = {};
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
+  for (const [tempKey, arr] of Object.entries(rawMap)) {
+    const tempNum = Number(tempKey);
+    if (!Number.isFinite(tempNum) || tempNum <= 0 || !Array.isArray(arr)) continue;
+    const porClub = new Map();
+    for (const row of arr) {
+      let nom = '';
+      let pts = 0;
+      let pj = 0;
+      let dg = 0;
+      if (Array.isArray(row)) {
+        nom = String(row[0] || '').trim();
+        pts = Number(row[1] || 0);
+        pj = Number(row[2] || 0);
+        dg = Number(row[3] || 0);
+      } else if (row && typeof row === 'object') {
+        nom = String(row.nombre || row.club_nombre || row.club || '').trim();
+        pts = Number(row.pts ?? row.puntos ?? 0);
+        pj = Number(row.pj ?? 0);
+        dg = Number(row.dg ?? (Number(row.gf || 0) - Number(row.gc || 0)));
+      }
+      if (!nom) continue;
+      porClub.set(nom.toLowerCase(), [
+        nom.slice(0, 56),
+        Math.round(Number.isFinite(pts) ? pts : 0),
+        Math.max(0, Math.round(Number.isFinite(pj) ? pj : 0)),
+        Math.round(Number.isFinite(dg) ? dg : 0),
+      ]);
+    }
+    if (porClub.size > 0) {
+      out[String(Math.round(tempNum))] = Array.from(porClub.values()).sort(
+        (a, b) => b[1] - a[1] || b[3] - a[3] || a[0].localeCompare(b[0])
+      );
+    }
+  }
+  return out;
+}
+
+function calcularAcumuladoHistorialPrimera(histMap) {
+  const norm = normalizarTuplasHistorialPrimera(histMap);
+  const acum = new Map();
+  for (const filas of Object.values(norm)) {
+    for (const [nom, pts, pj, dg] of filas) {
+      const k = nom.toLowerCase();
+      const prev = acum.get(k) || { nombre: nom, pts: 0, pj: 0, dg: 0, temporadas: 0 };
+      prev.pts += Number(pts || 0);
+      prev.pj += Number(pj || 0);
+      prev.dg += Number(dg || 0);
+      prev.temporadas += 1;
+      acum.set(k, prev);
+    }
+  }
+  return Array.from(acum.values()).sort((a, b) => b.pts - a.pts || b.dg - a.dg || a.nombre.localeCompare(b.nombre));
+}
+
+function normalizarYMigrarSalonFamaCompacto(rawSf) {
+  const raw = rawSf && typeof rawSf === 'object' ? rawSf : {};
+  const podiosSeed = [];
+  if (Array.isArray(raw.podios_argentinos)) {
+    podiosSeed.push(...raw.podios_argentinos);
+  }
+  const rawRec = raw.records_competicion && typeof raw.records_competicion === 'object' ? raw.records_competicion : {};
+  if (Array.isArray(rawRec.campeones_historicos)) {
+    for (const ch of rawRec.campeones_historicos) {
+      if (!ch || typeof ch !== 'object') continue;
+      podiosSeed.push({
+        temporada: ch.temporada,
+        competicion: ch.competicion,
+        campeon: ch.campeon || ch.club || '',
+        subcampeon: ch.subcampeon || '',
+        tercero: ch.tercero || '',
+        goleador: ch.goleador || '',
+        mvp: ch.mvp || '',
+      });
+    }
+  }
+  if (Array.isArray(rawRec.mvps_historicos)) {
+    for (const mv of rawRec.mvps_historicos) {
+      if (!mv || typeof mv !== 'object') continue;
+      podiosSeed.push({
+        temporada: mv.temporada,
+        competicion: mv.competicion,
+        campeon: '',
+        subcampeon: '',
+        tercero: '',
+        goleador: '',
+        mvp: mv.nombre || mv.mvp || '',
+      });
+    }
+  }
+
+  // Migrar leyendas_club heredado (~297 KB) -> top 10 tuplas [nombre, valor]
+  const golesSeed = Array.isArray(raw.records_historicos?.goles) ? raw.records_historicos.goles.slice() : [];
+  const asistSeed = Array.isArray(raw.records_historicos?.asistencias) ? raw.records_historicos.asistencias.slice() : [];
+  const presSeed = Array.isArray(raw.records_historicos?.presencias) ? raw.records_historicos.presencias.slice() : [];
+  if (raw.leyendas_club && typeof raw.leyendas_club === 'object') {
+    const jugAcum = new Map();
+    for (const clubData of Object.values(raw.leyendas_club)) {
+      const js = clubData?.jugadores;
+      if (!js || typeof js !== 'object') continue;
+      for (const [k, jObj] of Object.entries(js)) {
+        if (!jObj || typeof jObj !== 'object') continue;
+        const nombre = String(jObj.nombre || '').trim();
+        if (!nombre) continue;
+        const key = String(jObj.id || nombre.toLowerCase() || k);
+        const prev = jugAcum.get(key) || { nombre, g: 0, a: 0, p: 0 };
+        prev.g += Math.max(0, Number(jObj.goles || 0));
+        prev.a += Math.max(0, Number(jObj.asistencias || 0));
+        prev.p += Math.max(0, Number(jObj.partidos || 0));
+        jugAcum.set(key, prev);
+      }
+    }
+    for (const acc of jugAcum.values()) {
+      if (acc.g > 0) golesSeed.push([acc.nombre, acc.g]);
+      if (acc.a > 0) asistSeed.push([acc.nombre, acc.a]);
+      if (acc.p > 0) presSeed.push([acc.nombre, acc.p]);
+    }
+  }
+
+  const limpiarRecordCorto = (rec) => {
+    if (!rec || typeof rec !== 'object') return null;
+    const val = Number(rec.valor ?? rec.goles ?? rec.puntos ?? rec.dif ?? 0);
+    const det = String(rec.detalle || rec.partido || rec.club || rec.jugador || '').trim().slice(0, 120);
+    if (!det && !val) return null;
+    return { valor: Number.isFinite(val) ? val : 0, detalle: det };
+  };
+
+  return {
+    version: 2,
+    podios_argentinos: deduplicarPodiosArgentinos(podiosSeed),
+    historial_puntos_primera: normalizarTuplasHistorialPrimera(raw.historial_puntos_primera),
+    records_historicos: {
+      goles: compactarTop10TuplasRecord(golesSeed),
+      asistencias: compactarTop10TuplasRecord(asistSeed),
+      presencias: compactarTop10TuplasRecord(presSeed),
+    },
+    records_competicion: {
+      max_goles_partido: limpiarRecordCorto(rawRec.max_goles_partido),
+      max_goleada: limpiarRecordCorto(rawRec.max_goleada),
+      max_puntos_temp: limpiarRecordCorto(rawRec.max_puntos_temp),
+      max_goleador_temp: limpiarRecordCorto(rawRec.max_goleador_temp),
+    },
+  };
+}
+
+function compactarPartidoCorto(p) {
+  if (!p || typeof p !== 'object') return null;
+  const out = {
+    id: String(p.id || ''),
+    ...(p.jornada != null ? { jornada: Number(p.jornada) } : {}),
+    ...(p.fase ? { fase: String(p.fase).slice(0, 24) } : {}),
+    ...(p.grupo ? { grupo: String(p.grupo).slice(0, 8) } : {}),
+    local_id: p.local_id ?? p.club_local_id ?? null,
+    visitante_id: p.visitante_id ?? p.club_visitante_id ?? null,
+    local_nombre: String(p.local_nombre ?? p.local ?? '').slice(0, 48),
+    visitante_nombre: String(p.visitante_nombre ?? p.visitante ?? '').slice(0, 48),
+    goles_local: Number(p.goles_local ?? 0),
+    goles_visitante: Number(p.goles_visitante ?? 0),
+    jugado: Boolean(p.jugado),
+  };
+  if (p.penales_local != null) out.penales_local = Number(p.penales_local);
+  if (p.penales_visitante != null) out.penales_visitante = Number(p.penales_visitante);
+  if (p.marcador != null) out.marcador = String(p.marcador).slice(0, 20);
+  return out;
+}
+
+function compactarPretemporadaTorneos(rawMap) {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const limpiarTorneo = (t) => {
+    if (!t || typeof t !== 'object') return null;
+    const out = {};
+    for (const [k, v] of Object.entries(t)) {
+      if (k === 'cronica' || k === 'relatos' || k === 'eventos' || k === 'estadisticas_detalle' || k === 'mapa_calor' || k === 'planteles' || k === 'jugadores') {
+        continue;
+      }
+      if (k === 'partidos' && Array.isArray(v)) {
+        out.partidos = v.map(compactarPartidoCorto).filter(Boolean);
+      } else if (k === 'equipos' && Array.isArray(v)) {
+        out.equipos = v.map((eq) => {
+          if (!eq || typeof eq !== 'object') return eq;
+          return {
+            id: eq.id ?? null,
+            nombre: String(eq.nombre || '').slice(0, 48),
+            ...(eq.pais ? { pais: String(eq.pais).slice(0, 24) } : {}),
+            ...(eq.es_humano != null ? { es_humano: Boolean(eq.es_humano) } : {}),
+            ...(eq.grupo ? { grupo: String(eq.grupo).slice(0, 8) } : {}),
+            ...(eq.pj != null ? { pj: Number(eq.pj) } : {}),
+            ...(eq.pg != null ? { pg: Number(eq.pg) } : {}),
+            ...(eq.pe != null ? { pe: Number(eq.pe) } : {}),
+            ...(eq.pp != null ? { pp: Number(eq.pp) } : {}),
+            ...(eq.gf != null ? { gf: Number(eq.gf) } : {}),
+            ...(eq.gc != null ? { gc: Number(eq.gc) } : {}),
+            ...(eq.pts != null ? { pts: Number(eq.pts) } : {}),
+          };
+        });
+      } else if (k === 'llave' && v && typeof v === 'object') {
+        const llaveLimpia = {};
+        for (const [lk, lv] of Object.entries(v)) {
+          if (lk === 'cronica' || lk === 'relatos') continue;
+          llaveLimpia[lk] = Array.isArray(lv) ? lv.map((item) => (item && typeof item === 'object' ? compactarPartidoCorto(item) || item : item)) : lv;
+        }
+        out.llave = llaveLimpia;
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+  const outMap = {};
+  for (const [tempKey, mapaTemp] of Object.entries(rawMap)) {
+    if (!mapaTemp || typeof mapaTemp !== 'object') continue;
+    const tClean = {};
+    for (const [tid, tObj] of Object.entries(mapaTemp)) {
+      const c = limpiarTorneo(tObj);
+      if (c) tClean[tid] = c;
+    }
+    outMap[tempKey] = tClean;
+  }
+  return outMap;
+}
+
+function compactarUltimaFechaFifa(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const out = {
+    temporada: Number(raw.temporada || 1),
+    jornada: Number(raw.jornada || 1),
+    ...(raw.fecha ? { fecha: String(raw.fecha).slice(0, 32) } : {}),
+    totalConvocados: Number(raw.totalConvocados || 0),
+  };
+  if (raw.porClub && typeof raw.porClub === 'object' && !Array.isArray(raw.porClub)) {
+    const porClubLimpio = {};
+    for (const [cid, val] of Object.entries(raw.porClub)) {
+      if (typeof val === 'number') {
+        porClubLimpio[cid] = Math.max(0, Math.round(val));
+      } else if (Array.isArray(val)) {
+        porClubLimpio[cid] = val.length;
+      } else if (val && typeof val === 'object') {
+        const cant = Number(val.cantidad ?? val.total ?? (Array.isArray(val.jugadores) ? val.jugadores.length : 0));
+        if (cant > 0) porClubLimpio[cid] = Math.round(cant);
+      }
+    }
+    out.porClub = porClubLimpio;
+  }
+  if (Array.isArray(raw.marcadores)) {
+    out.marcadores = raw.marcadores.map(compactarPartidoCorto).filter(Boolean).slice(0, 24);
+  } else if (Array.isArray(raw.partidos)) {
+    out.marcadores = raw.partidos.map(compactarPartidoCorto).filter(Boolean).slice(0, 24);
+  }
+  return out;
+}
+
+function normalizarHistorialCarreraJugador(j) {
+  const raw = Array.isArray(j?.historial_carrera)
+    ? j.historial_carrera
+    : Array.isArray(j?.atributos?.historial_carrera)
+    ? j.atributos.historial_carrera
+    : [];
+  const porTemp = new Map();
+  for (const row of raw) {
+    if (Array.isArray(row)) {
+      const temp = Number(row[0] || 0);
+      if (!temp) continue;
+      porTemp.set(temp, [
+        temp,
+        String(row[1] || 'Libre').trim().slice(0, 48),
+        Math.max(0, Math.round(Number(row[2] || 0))),
+        Math.max(0, Math.round(Number(row[3] || 0))),
+        Math.max(0, Math.round(Number(row[4] ?? 0))),
+      ]);
+    } else if (row && typeof row === 'object') {
+      const temp = Number(row.temporada ?? row.temp ?? 0);
+      if (!temp) continue;
+      porTemp.set(temp, [
+        temp,
+        String(row.club || row.club_nombre || 'Libre').trim().slice(0, 48),
+        Math.max(0, Math.round(Number(row.pj ?? row.partidos ?? 0))),
+        Math.max(0, Math.round(Number(row.goles ?? row.g ?? 0))),
+        Math.max(0, Math.round(Number(row.asistencias ?? row.asist ?? row.a ?? 0))),
+      ]);
+    }
+  }
+  return Array.from(porTemp.values()).sort((a, b) => a[0] - b[0]);
+}
+
+function calcularTotalCarreraJugador(filas) {
+  return (Array.isArray(filas) ? filas : []).reduce(
+    (acc, r) => ({
+      pj: acc.pj + Number(r[2] || 0),
+      goles: acc.goles + Number(r[3] || 0),
+      asistencias: acc.asistencias + Number(r[4] || 0),
+    }),
+    { pj: 0, goles: 0, asistencias: 0 }
+  );
+}
+
+function compactarConfigCompeticiones(cfgRaw, temporadaActual = null, clubesLista = state.clubes) {
+  if (!cfgRaw || typeof cfgRaw !== 'object') return {};
+  const cfg = { ...cfgRaw };
+  const tempAct = Number(temporadaActual ?? state.sala?.temporada_actual ?? 1);
+
+  // 1. ultimos_eventos: tope fijo últimos 25 ítems (se insertan los más recientes al inicio)
+  if (Array.isArray(cfg.ultimos_eventos)) {
+    cfg.ultimos_eventos = cfg.ultimos_eventos.slice(0, MAX_ULTIMOS_EVENTOS_CFG);
+  }
+
+  // 2. idempotencia_ofertas: tope fijo últimas 40 claves
+  if (cfg.idempotencia_ofertas && typeof cfg.idempotencia_ofertas === 'object' && !Array.isArray(cfg.idempotencia_ofertas)) {
+    const entries = Object.entries(cfg.idempotencia_ofertas);
+    if (entries.length > MAX_IDEMPOTENCIA_OFERTAS_CFG) {
+      cfg.idempotencia_ofertas = Object.fromEntries(entries.slice(-MAX_IDEMPOTENCIA_OFERTAS_CFG));
+    }
+  }
+
+  // 3. historial_lesiones_jugadores: tope fijo últimas 3 lesiones por jugador
+  if (
+    cfg.historial_lesiones_jugadores &&
+    typeof cfg.historial_lesiones_jugadores === 'object' &&
+    !Array.isArray(cfg.historial_lesiones_jugadores)
+  ) {
+    const histLimpio = {};
+    for (const [jid, lista] of Object.entries(cfg.historial_lesiones_jugadores)) {
+      if (Array.isArray(lista) && lista.length > 0) {
+        histLimpio[jid] = lista.slice(-MAX_LESIONES_POR_JUGADOR_CFG);
+      }
+    }
+    cfg.historial_lesiones_jugadores = histLimpio;
+  }
+
+  // 4. cierres_duelos: únicamente temporada actual
+  if (Array.isArray(cfg.cierres_duelos)) {
+    cfg.cierres_duelos = cfg.cierres_duelos
+      .filter((d) => d && (d.temporada == null || Number(d.temporada) === tempAct))
+      .slice(-40);
+  }
+
+  // 5. transmision_vivo / vivo_actual livianos (solo minuto y marcador de partidos humanos)
+  if (cfg.vivo_actual && typeof cfg.vivo_actual === 'object') {
+    cfg.vivo_actual = construirTransmisionVivoLiviana(cfg.vivo_actual, clubesLista);
+  }
+  if (cfg.transmision_vivo && typeof cfg.transmision_vivo === 'object') {
+    cfg.transmision_vivo = construirTransmisionVivoLiviana(cfg.transmision_vivo, clubesLista);
+  }
+
+  // 6. salon_fama compacto (podios_argentinos, historial_puntos_primera, records_historicos top 10)
+  if (cfg.salon_fama && typeof cfg.salon_fama === 'object') {
+    cfg.salon_fama = normalizarYMigrarSalonFamaCompacto(cfg.salon_fama);
+  }
+
+  // 7. pretemporada_torneos y ultima_fecha_fifa sin crónicas ni relatos
+  if (cfg.pretemporada_torneos && typeof cfg.pretemporada_torneos === 'object') {
+    cfg.pretemporada_torneos = compactarPretemporadaTorneos(cfg.pretemporada_torneos);
+  }
+  if (cfg.mini_pretemporada_torneos && typeof cfg.mini_pretemporada_torneos === 'object') {
+    cfg.mini_pretemporada_torneos = compactarPretemporadaTorneos(cfg.mini_pretemporada_torneos);
+  }
+  if (cfg.ultima_fecha_fifa && typeof cfg.ultima_fecha_fifa === 'object') {
+    cfg.ultima_fecha_fifa = compactarUltimaFechaFifa(cfg.ultima_fecha_fifa);
+  }
+
+  return cfg;
+}
+
+function restaurarBotonJugarJornada(txtFallback = 'Jugar próxima jornada') {
+  const btnAct = document.getElementById('btn-jugar-jornada');
+  if (btnAct) {
+    btnAct.disabled = false;
+    if (btnAct.textContent === 'Iniciando jornada en vivo...') {
+      btnAct.textContent = btnAct.dataset.labelOriginal || txtFallback;
+    }
+  }
 }
 
 function avisarBloqueoJornada(mensaje, tipo = 'error') {
@@ -13691,37 +14247,45 @@ async function limpiarCandadoYVivoColgados(salaRef = state.sala, { jornadaActual
   }
 
   const limpio = lockLimpio || vivoLimpio;
+  const cfgCompacto = compactarConfigCompeticiones(prevCfg, salaRef.temporada_actual, state.clubes);
   if (limpio) {
-    salaRef.config_competiciones = prevCfg;
-    if (persistir && salaRef.id) {
+    salaRef.config_competiciones = cfgCompacto;
+    if (persistir && salaRef.id && restantesCooldownRetrySalasMs() === 0) {
       try {
         await db.actualizarPorId(
           'salas',
           salaRef.id,
-          { config_competiciones: prevCfg },
+          { config_competiciones: cfgCompacto },
           null,
           { jornada_actual: jAct }
         );
-      } catch {
-        // continuar con limpieza local; la escritura del candado también guardará el estado limpio
+      } catch (err) {
+        if (esErrorTimeoutO500Salas(err)) registrarCooldownRetrySalas();
       }
     }
   }
-  return { limpio, lockLimpio, vivoLimpio, cfg: prevCfg };
+  return { limpio, lockLimpio, vivoLimpio, cfg: cfgCompacto };
 }
 
 function estaAvanceBloqueadoRemoto(sala = state.sala) {
   const lockIso = sala?.config_competiciones?.avanzando_lock_hasta;
   if (!lockIso) return false;
-  const ts = Date.parse(lockIso);
-  return Number.isFinite(ts) && ts > Date.now();
+  return !esLockAvanceExpirado(lockIso, Date.now());
 }
 
 async function adquirirCandadoAvanceSala(salaId, { jornadaActual = null } = {}) {
+  const esperaMs = restantesCooldownRetrySalasMs();
+  if (esperaMs > 0) {
+    return {
+      ok: false,
+      enCooldown: true,
+      motivo: `El servidor respondió con error o demora. Esperá ${Math.ceil(esperaMs / 1000)} s antes de reintentar.`,
+    };
+  }
   const salaRef = state.sala?.id === salaId ? state.sala : await db.cargarMundoCompleto(salaId).then((m) => m?.sala);
   if (!salaRef) return { ok: false, motivo: 'Sala no disponible.' };
   const jAct = jornadaActual !== null ? Number(jornadaActual) : Number(salaRef.jornada_actual || 1);
-  // Liberar automáticamente candados expirados o vivo_actual colgados de jornadas anteriores
+  // Liberar automáticamente candados expirados (>20s) o vivo_actual colgados de jornadas anteriores
   await limpiarCandadoYVivoColgados(salaRef, { jornadaActual: jAct, persistir: false });
   if (estaAvanceBloqueadoRemoto(salaRef)) {
     return { ok: false, motivo: 'Ya hay una simulación de jornada corriendo en este mismo segundo por otro usuario. Esperá unos segundos y volvé a intentar.' };
@@ -13729,26 +14293,43 @@ async function adquirirCandadoAvanceSala(salaId, { jornadaActual = null } = {}) 
   const ahoraMs = Date.now();
   const calAct = normalizarCalendarioSala(salaRef, state.competiciones, state.partidos);
   const intervaloMin = clampNum(Number(calAct.intervalo_min || CALENDARIO_INTERVALO_BASE_MIN), CALENDARIO_INTERVALO_MIN, CALENDARIO_INTERVALO_BASE_MIN);
-  // Siempre mover proximo_tick_en hacia el futuro sumando el intervalo vigente a Date.now()
   const futuroIso = new Date(ahoraMs + intervaloMin * 60000).toISOString();
-  const lockHastaIso = new Date(ahoraMs + 60000).toISOString();
+  const lockHastaIso = new Date(ahoraMs + SALAS_LOCK_TTL_MS).toISOString();
   const prevCfg = salaRef.config_competiciones && typeof salaRef.config_competiciones === 'object' ? { ...salaRef.config_competiciones } : {};
-  const nextCfg = {
-    ...prevCfg,
-    avanzando_lock_hasta: lockHastaIso,
-    calendario: {
-      ...(prevCfg.calendario && typeof prevCfg.calendario === 'object' ? prevCfg.calendario : calAct),
-      proximo_tick_en: futuroIso,
-      intervalo_min: intervaloMin,
+  const nextCfg = compactarConfigCompeticiones(
+    {
+      ...prevCfg,
+      avanzando_lock_hasta: lockHastaIso,
+      calendario: {
+        ...(prevCfg.calendario && typeof prevCfg.calendario === 'object' ? prevCfg.calendario : calAct),
+        proximo_tick_en: futuroIso,
+        intervalo_min: intervaloMin,
+      },
     },
-  };
-  const updated = await db.actualizarPorId(
-    'salas',
-    salaId,
-    { config_competiciones: nextCfg },
-    null,
-    { jornada_actual: jAct }
+    salaRef.temporada_actual,
+    state.clubes
   );
+  let updated = null;
+  try {
+    updated = await db.actualizarPorId(
+      'salas',
+      salaId,
+      { config_competiciones: nextCfg },
+      null,
+      { jornada_actual: jAct }
+    );
+  } catch (err) {
+    if (esErrorTimeoutO500Salas(err)) {
+      registrarCooldownRetrySalas();
+    }
+    state.jornadaEnCursoLock = false;
+    state.avanceEnCursoLock = false;
+    restaurarBotonJugarJornada();
+    return {
+      ok: false,
+      motivo: `Error al actualizar la sala (${err?.status || err?.code || '500/timeout'}). Reintentá en 10 segundos.`,
+    };
+  }
   if (!updated) {
     return { ok: false, motivo: 'La jornada ya fue actualizada por otro usuario. Recargá e intentá nuevamente.' };
   }
@@ -13758,18 +14339,28 @@ async function adquirirCandadoAvanceSala(salaId, { jornadaActual = null } = {}) 
   return { ok: true, jornadaActual: jAct, proximoTickIso: futuroIso, lockHastaIso, sala: updated };
 }
 
-async function liberarCandadoAvanceSala(salaId) {
+async function liberarCandadoAvanceSala(salaId, { limpiarVivo = false } = {}) {
+  state.jornadaEnCursoLock = false;
+  state.avanceEnCursoLock = false;
+  state.autoSimEnCurso = false;
+  restaurarBotonJugarJornada();
   if (!salaId) return;
   try {
     const salaRef = state.sala?.id === salaId ? state.sala : null;
     if (!salaRef) return;
     const prevCfg = salaRef.config_competiciones && typeof salaRef.config_competiciones === 'object' ? { ...salaRef.config_competiciones } : {};
-    if (!prevCfg.avanzando_lock_hasta) return;
+    if (!prevCfg.avanzando_lock_hasta && (!limpiarVivo || (!prevCfg.transmision_vivo && !prevCfg.vivo_actual))) return;
     prevCfg.avanzando_lock_hasta = null;
-    salaRef.config_competiciones = prevCfg;
-    await db.actualizarPorId('salas', salaId, { config_competiciones: prevCfg });
-  } catch {
-    // ignorar error al liberar candado (expira solo a los 60s)
+    if (limpiarVivo) {
+      prevCfg.transmision_vivo = null;
+      prevCfg.vivo_actual = null;
+    }
+    const cfgCompacto = compactarConfigCompeticiones(prevCfg, salaRef.temporada_actual, state.clubes);
+    salaRef.config_competiciones = cfgCompacto;
+    if (restantesCooldownRetrySalasMs() > 0) return;
+    await db.actualizarPorId('salas', salaId, { config_competiciones: cfgCompacto });
+  } catch (err) {
+    if (esErrorTimeoutO500Salas(err)) registrarCooldownRetrySalas();
   }
 }
 
@@ -14664,7 +15255,10 @@ async function asegurarCierresDuelosHumanosSala(partidosLista = null, { ignorarV
         totalGuardados++;
       }
     }
-    cfg.cierres_duelos = prevDuelos.slice(-60);
+    const tempActDuelo = Number(state.sala?.temporada_actual || 1);
+    cfg.cierres_duelos = prevDuelos
+      .filter((d) => d && (d.temporada == null || Number(d.temporada) === tempActDuelo))
+      .slice(-40);
     return cfg;
   });
   return totalGuardados;
@@ -14713,7 +15307,10 @@ async function generarYGuardarCierresDesdeTransmision(tvSnapshot = null) {
         idsDuelos.add(String(d.id_cierre));
       }
     }
-    cfg.cierres_duelos = prevDuelos.slice(-60);
+    const tempActDuelo2 = Number(state.sala?.temporada_actual || 1);
+    cfg.cierres_duelos = prevDuelos
+      .filter((d) => d && (d.temporada == null || Number(d.temporada) === tempActDuelo2))
+      .slice(-40);
     return cfg;
   });
 }
@@ -14953,12 +15550,8 @@ async function finalizarTransmisionEnVivo() {
     state.vivoEnPantalla = null;
     await generarYGuardarCierresDesdeTransmision(tvSnap);
     await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-      if (cfg.transmision_vivo) {
-        cfg.transmision_vivo = { ...cfg.transmision_vivo, activa: false, duracion_ms: 0 };
-      }
-      if (cfg.vivo_actual) {
-        cfg.vivo_actual = { ...cfg.vivo_actual, activa: false, duracion_ms: 0 };
-      }
+      cfg.transmision_vivo = null;
+      cfg.vivo_actual = null;
       cfg.avanzando_lock_hasta = null;
       return cfg;
     });
@@ -14976,7 +15569,15 @@ async function finalizarTransmisionEnVivo() {
       verificarYMostrarOfertaEmergente();
     }
   } finally {
+    if (state.sala?.config_competiciones && typeof state.sala.config_competiciones === 'object') {
+      state.sala.config_competiciones.transmision_vivo = null;
+      state.sala.config_competiciones.vivo_actual = null;
+      state.sala.config_competiciones.avanzando_lock_hasta = null;
+    }
     state.finalizandoVivoLock = false;
+    state.jornadaEnCursoLock = false;
+    state.avanceEnCursoLock = false;
+    restaurarBotonJugarJornada();
   }
 }
 
@@ -17133,19 +17734,7 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         cfg.calendario = calNuevo;
         if (estaVivoEnPantallaActivo()) {
           const vp = state.vivoEnPantalla;
-          const cfgVivoPersist = {
-            id: vp.id,
-            activa: true,
-            es_pretemporada: Boolean(vp.es_pretemporada),
-            temporada: Number(vp.temporada || 1),
-            jornada: Number(vp.jornada || 1),
-            minuto_inicial: 0,
-            inicio_ms: vp.inicio_ms,
-            iniciada_en_ms: vp.iniciada_en_ms,
-            duracion_ms: vp.duracion_ms,
-            partido_ids: vp.partido_ids,
-            ...(vp.es_pretemporada && Array.isArray(vp.partidos) ? { pretemporada_partidos: vp.partidos } : {}),
-          };
+          const cfgVivoPersist = construirTransmisionVivoLiviana(vp, state.clubes);
           cfg.vivo_actual = cfgVivoPersist;
           cfg.transmision_vivo = cfgVivoPersist;
         }
@@ -17172,11 +17761,18 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
       }
       return true;
+    } catch (errAv) {
+      if (esErrorTimeoutO500Salas(errAv)) registrarCooldownRetrySalas();
+      if (esManual) avisarBloqueoJornada(`Error al iniciar la jornada: ${errAv?.message || 'reintentá en unos segundos.'}`, 'error');
+      return false;
     } finally {
       state.jornadaEnCursoLock = false;
       state.avanceEnCursoLock = false;
       state.dtVirtualClubIds = null;
       state.calendarioAvanceRedistribuir = false;
+      if (!estaVivoEnPantallaActivo()) {
+        restaurarBotonJugarJornada();
+      }
     }
   }
 
@@ -20178,23 +20774,27 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
       }
       if (partidosEnVivoPre.length > 0) {
         const nowMsPre = Date.now();
-        const vivoPreObj = {
-          id: uuid(),
-          activa: true,
-          es_pretemporada: true,
-          es_mini_pretemporada: esMiniMundo,
-          temporada: tempAct,
-          jornada: jPre,
-          sponsor_nombre: primerT?.sponsor_nombre || primerT?.titulo || null,
-          minuto_inicial: 0,
-          inicio_ms: nowMsPre,
-          iniciada_en_ms: nowMsPre,
-          duracion_ms: 90000,
-          pretemporada_partidos: partidosEnVivoPre,
-        };
-        vivoPreRef = vivoPreObj;
-        cfg.vivo_actual = vivoPreObj;
-        cfg.transmision_vivo = vivoPreObj;
+        const vivoPreLiviano = construirTransmisionVivoLiviana(
+          {
+            id: uuid(),
+            activa: true,
+            es_pretemporada: true,
+            es_mini_pretemporada: esMiniMundo,
+            temporada: tempAct,
+            jornada: jPre,
+            sponsor_nombre: primerT?.sponsor_nombre || primerT?.titulo || null,
+            minuto: 0,
+            minuto_inicial: 0,
+            inicio_ms: nowMsPre,
+            iniciada_en_ms: nowMsPre,
+            duracion_ms: 90000,
+            pretemporada_partidos: partidosEnVivoPre,
+          },
+          allClubes
+        );
+        vivoPreRef = vivoPreLiviano;
+        cfg.vivo_actual = vivoPreLiviano;
+        cfg.transmision_vivo = vivoPreLiviano;
       } else {
         // Sin clubes humanos en esta fecha de pretemporada: no abrir modo en vivo
         vivoPreRef = null;
@@ -20244,10 +20844,12 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
     }
   } finally {
     if (!estaVivoEnPantallaActivo()) {
-      await liberarCandadoAvanceSala(salaId);
+      await liberarCandadoAvanceSala(salaId, { limpiarVivo: true });
     }
     state.autoSimEnCurso = false;
+    state.jornadaEnCursoLock = false;
     if (!lockYaAdquirido) state.avanceEnCursoLock = false;
+    if (!estaVivoEnPantallaActivo()) restaurarBotonJugarJornada();
   }
 }
 
@@ -20362,9 +20964,15 @@ async function guardarConfigCompeticionesSala(salaId, mutator) {
   const cfg = salaActual?.config_competiciones && typeof salaActual.config_competiciones === 'object'
     ? { ...salaActual.config_competiciones }
     : {};
-  const nextCfg = mutator(cfg) || cfg;
+  const nextRaw = mutator(cfg) || cfg;
+  const nextCfg = compactarConfigCompeticiones(nextRaw, salaActual?.temporada_actual, state.clubes);
   if (state.sala?.id === salaId) state.sala.config_competiciones = nextCfg;
-  await db.actualizarPorId('salas', salaId, { config_competiciones: nextCfg });
+  try {
+    await db.actualizarPorId('salas', salaId, { config_competiciones: nextCfg });
+  } catch (err) {
+    if (esErrorTimeoutO500Salas(err)) registrarCooldownRetrySalas();
+    throw err;
+  }
   return nextCfg;
 }
 
@@ -23374,13 +23982,13 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
   }
   const salaSiguiente = mundo.sala;
   if (vivoProtegido && salaSiguiente && typeof salaSiguiente === 'object') {
-    const vp = state.vivoEnPantalla;
+    const vp = construirTransmisionVivoLiviana(state.vivoEnPantalla, reparados.clubes);
     const cfgNext = salaSiguiente.config_competiciones && typeof salaSiguiente.config_competiciones === 'object'
       ? { ...salaSiguiente.config_competiciones }
       : {};
     cfgNext.vivo_actual = vp;
     cfgNext.transmision_vivo = vp;
-    salaSiguiente.config_competiciones = cfgNext;
+    salaSiguiente.config_competiciones = compactarConfigCompeticiones(cfgNext, salaSiguiente.temporada_actual, reparados.clubes);
   }
   state.sala = salaSiguiente;
   state.competiciones = dedup.competiciones;
@@ -25841,12 +26449,13 @@ async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = [
   procesadas.push(clave);
   cfg.fechas_fifa_procesadas = procesadas;
   cfg.selecciones_estado = selEstado;
-  cfg.ultima_fecha_fifa = {
+  cfg.ultima_fecha_fifa = compactarUltimaFechaFifa({
     temporada,
     jornada: siguienteJornada,
+    fecha: typeof obtenerFechaVirtualActualSala === 'function' ? obtenerFechaVirtualActualSala(mundo.sala || state.sala, cfg) : '',
     totalConvocados,
     porClub,
-  };
+  });
   await db.actualizarPorId('salas', salaId, { config_competiciones: cfg });
   if (state.sala?.id === salaId) state.sala.config_competiciones = cfg;
 
@@ -25966,43 +26575,22 @@ function calcularBalanceLineas(clubId) {
 }
 
 function obtenerEstadoSalonFamaSala(sala = state.sala) {
-  const raw = sala?.config_competiciones?.salon_fama;
-  return {
-    leyendas_club: raw?.leyendas_club && typeof raw.leyendas_club === 'object' ? { ...raw.leyendas_club } : {},
-    records_competicion: {
-      max_goles_partido: raw?.records_competicion?.max_goles_partido || null,
-      max_goleada: raw?.records_competicion?.max_goleada || null,
-      max_puntos_temp: raw?.records_competicion?.max_puntos_temp || null,
-      max_goleador_temp: raw?.records_competicion?.max_goleador_temp || null,
-      campeones_historicos: Array.isArray(raw?.records_competicion?.campeones_historicos)
-        ? raw.records_competicion.campeones_historicos.slice()
-        : [],
-      mvps_historicos: Array.isArray(raw?.records_competicion?.mvps_historicos)
-        ? raw.records_competicion.mvps_historicos.slice()
-        : [],
-    },
-  };
+  return normalizarYMigrarSalonFamaCompacto(sala?.config_competiciones?.salon_fama);
 }
 
 function actualizarSalonFamaConPartidos(cfg, partidosSimulados, clubMap) {
-  const sf = {
-    leyendas_club: cfg?.salon_fama?.leyendas_club ? JSON.parse(JSON.stringify(cfg.salon_fama.leyendas_club)) : {},
-    records_competicion: cfg?.salon_fama?.records_competicion
-      ? JSON.parse(JSON.stringify(cfg.salon_fama.records_competicion))
-      : { campeones_historicos: [], mvps_historicos: [] },
-  };
-  if (!Array.isArray(sf.records_competicion.campeones_historicos)) {
-    sf.records_competicion.campeones_historicos = [];
-  }
-  if (!Array.isArray(sf.records_competicion.mvps_historicos)) {
-    sf.records_competicion.mvps_historicos = [];
-  }
+  const sf = normalizarYMigrarSalonFamaCompacto(cfg?.salon_fama);
+  const golesMap = new Map(sf.records_historicos.goles.map(([n, v]) => [n.toLowerCase(), [n, v]]));
+  const asistMap = new Map(sf.records_historicos.asistencias.map(([n, v]) => [n.toLowerCase(), [n, v]]));
+  const presMap = new Map(sf.records_historicos.presencias.map(([n, v]) => [n.toLowerCase(), [n, v]]));
 
-  const asegurarClubSf = (cid) => {
-    if (!sf.leyendas_club[cid]) sf.leyendas_club[cid] = { jugadores: {}, dts: {} };
-    if (!sf.leyendas_club[cid].jugadores) sf.leyendas_club[cid].jugadores = {};
-    if (!sf.leyendas_club[cid].dts) sf.leyendas_club[cid].dts = {};
-    return sf.leyendas_club[cid];
+  const sumarTupla = (mapa, nombre, delta) => {
+    const clean = String(nombre || '').trim().slice(0, 60);
+    if (!clean || delta <= 0) return;
+    const k = clean.toLowerCase();
+    const prev = mapa.get(k);
+    if (prev) prev[1] += delta;
+    else mapa.set(k, [clean, delta]);
   };
 
   for (const p of partidosSimulados || []) {
@@ -26010,54 +26598,17 @@ function actualizarSalonFamaConPartidos(cfg, partidosSimulados, clubMap) {
     const vis = clubMap.get(p.visitante_id);
     const cron = Array.isArray(p.cronica) ? p.cronica : [];
 
-    for (const sideInfo of [
-      { club: loc, side: 'L', gf: Number(p.goles_local || 0), gc: Number(p.goles_visitante || 0) },
-      { club: vis, side: 'V', gf: Number(p.goles_visitante || 0), gc: Number(p.goles_local || 0) },
-    ]) {
-      const c = sideInfo.club;
-      if (!c) continue;
-      const entry = asegurarClubSf(c.id);
-      const dtNombre = normalizarEntrenadorClub(c).nombre;
-      if (!entry.dts[dtNombre]) entry.dts[dtNombre] = { nombre: dtNombre, partidos: 0, victorias: 0, titulos: 0 };
-      entry.dts[dtNombre].partidos += 1;
-      if (sideInfo.gf > sideInfo.gc) entry.dts[dtNombre].victorias += 1;
-    }
-
     const valEv = cron.find((ev) => ev?.tipo === 'VALORACIONES' && Array.isArray(ev.datos));
     if (valEv) {
       for (const v of valEv.datos) {
-        if (!v?.club_id || !v?.nombre) continue;
-        const entry = asegurarClubSf(v.club_id);
-        const key = v.id || v.nombre;
-        if (!entry.jugadores[key]) {
-          entry.jugadores[key] = { id: v.id || null, nombre: v.nombre, pos: v.pos || 'MED', partidos: 0, goles: 0, asistencias: 0 };
-        }
-        entry.jugadores[key].nombre = v.nombre;
-        entry.jugadores[key].partidos += 1;
+        if (v?.nombre) sumarTupla(presMap, v.nombre, 1);
       }
     }
 
     for (const ev of cron) {
       if (ev?.tipo !== 'GOL') continue;
-      const cid = ev.lado === 'L' ? p.local_id : p.visitante_id;
-      if (!cid) continue;
-      const entry = asegurarClubSf(cid);
-      if (ev.jugador) {
-        const gKey = ev.jugador_id || ev.jugador;
-        if (!entry.jugadores[gKey]) {
-          entry.jugadores[gKey] = { id: ev.jugador_id || null, nombre: ev.jugador, pos: 'DEL', partidos: 0, goles: 0, asistencias: 0 };
-        }
-        entry.jugadores[gKey].nombre = ev.jugador;
-        entry.jugadores[gKey].goles += 1;
-      }
-      if (ev.asistencia) {
-        const aKey = ev.asistencia_id || ev.asistencia;
-        if (!entry.jugadores[aKey]) {
-          entry.jugadores[aKey] = { id: ev.asistencia_id || null, nombre: ev.asistencia, pos: 'MED', partidos: 0, goles: 0, asistencias: 0 };
-        }
-        entry.jugadores[aKey].nombre = ev.asistencia;
-        entry.jugadores[aKey].asistencias += 1;
-      }
+      if (ev.jugador) sumarTupla(golesMap, ev.jugador, 1);
+      if (ev.asistencia) sumarTupla(asistMap, ev.asistencia, 1);
     }
 
     // Récords de partido único
@@ -26072,6 +26623,11 @@ function actualizarSalonFamaConPartidos(cfg, partidosSimulados, clubMap) {
     }
   }
 
+  sf.records_historicos = {
+    goles: compactarTop10TuplasRecord(Array.from(golesMap.values())),
+    asistencias: compactarTop10TuplasRecord(Array.from(asistMap.values())),
+    presencias: compactarTop10TuplasRecord(Array.from(presMap.values())),
+  };
   cfg.salon_fama = sf;
   return sf;
 }
@@ -29235,7 +29791,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
         fechas: Number(les.fechas || 1),
         jornada: mundoPost.sala.jornada_actual || 1,
       },
-    ].slice(-8);
+    ].slice(-MAX_LESIONES_POR_JUGADOR_CFG);
   }
   cfgSalaAct.historial_lesiones_jugadores = histLesGlobal;
 
@@ -29604,18 +30160,23 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     cfgSalaAct.horario_proxima_fecha = null;
     if (partidosHumanosVivo.length > 0) {
       const nowMsOfi = Date.now();
-      vivoOfiObjLocal = {
-        id: uuid(),
-        activa: true,
-        es_pretemporada: false,
-        temporada: mundoPost.sala.temporada_actual,
-        jornada: jornadaJugadaLocal,
-        minuto_inicial: 0,
-        inicio_ms: nowMsOfi,
-        iniciada_en_ms: nowMsOfi,
-        duracion_ms: 90000,
-        partido_ids: partidosHumanosVivo.map((p) => String(p.id)),
-      };
+      vivoOfiObjLocal = construirTransmisionVivoLiviana(
+        {
+          id: uuid(),
+          activa: true,
+          es_pretemporada: false,
+          temporada: mundoPost.sala.temporada_actual,
+          jornada: jornadaJugadaLocal,
+          minuto: 0,
+          minuto_inicial: 0,
+          inicio_ms: nowMsOfi,
+          iniciada_en_ms: nowMsOfi,
+          duracion_ms: 90000,
+          partido_ids: partidosHumanosVivo.map((p) => String(p.id)),
+          partidos: partidosHumanosVivo,
+        },
+        mundoPost.clubes
+      );
       cfgSalaAct.vivo_actual = vivoOfiObjLocal;
       cfgSalaAct.transmision_vivo = vivoOfiObjLocal;
     } else {
@@ -29625,10 +30186,11 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       cfgSalaAct.transmision_vivo = null;
     }
     cfgSalaAct.avanzando_lock_hasta = null;
-    mundoPost.sala.config_competiciones = cfgSalaAct;
+    mundoPost.sala.config_competiciones = compactarConfigCompeticiones(cfgSalaAct, mundoPost.sala.temporada_actual, mundoPost.clubes);
     cambioConfigVivo = true;
   } else {
     cfgSalaAct.avanzando_lock_hasta = null;
+    mundoPost.sala.config_competiciones = compactarConfigCompeticiones(cfgSalaAct, mundoPost.sala.temporada_actual, mundoPost.clubes);
   }
 
   const hayCambiosConfigSala =
@@ -29762,7 +30324,12 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
   } finally {
     if (!actualizacionSalaConfirmada) {
-      await liberarCandadoAvanceSala(salaIdSim);
+      await liberarCandadoAvanceSala(salaIdSim, { limpiarVivo: true });
+    }
+    if (!estaVivoEnPantallaActivo()) {
+      state.jornadaEnCursoLock = false;
+      state.avanceEnCursoLock = false;
+      restaurarBotonJugarJornada();
     }
   }
 }
@@ -30459,6 +31026,34 @@ async function avanzarTemporada(confirmadoContratos = false) {
   const precontratosAplicadosLog = [];
   const progresoTempMap = {};
   const persMentoriaActualizadas = new Map();
+  // Pre-calcular PJ, goles y asistencias de temporada cerrada en O(partidos)
+  const statsCarreraPorId = new Map();
+  const statsCarreraPorNombre = new Map();
+  const sumarStatCar = (mapa, clave, campo) => {
+    if (!clave) return;
+    const prev = mapa.get(clave) || { pj: 0, goles: 0, asistencias: 0 };
+    prev[campo] += 1;
+    mapa.set(clave, prev);
+  };
+  for (const mCar of state.partidos || []) {
+    if (!mCar?.jugado || Number(mCar.temporada) !== Number(temporadaCerrada)) continue;
+    const cronCar = Array.isArray(mCar.cronica) ? mCar.cronica : [];
+    const valCar = cronCar.find((ev) => ev?.tipo === 'VALORACIONES' && Array.isArray(ev.datos));
+    if (valCar) {
+      for (const d of valCar.datos) {
+        if (d?.id) sumarStatCar(statsCarreraPorId, d.id, 'pj');
+        else if (d?.nombre) sumarStatCar(statsCarreraPorNombre, String(d.nombre).trim().toLowerCase(), 'pj');
+      }
+    }
+    for (const ev of cronCar) {
+      if (ev?.tipo !== 'GOL') continue;
+      if (ev.jugador_id) sumarStatCar(statsCarreraPorId, ev.jugador_id, 'goles');
+      else if (ev.jugador) sumarStatCar(statsCarreraPorNombre, String(ev.jugador).trim().toLowerCase(), 'goles');
+      if (ev.asistencia_id) sumarStatCar(statsCarreraPorId, ev.asistencia_id, 'asistencias');
+      else if (ev.asistencia) sumarStatCar(statsCarreraPorNombre, String(ev.asistencia).trim().toLowerCase(), 'asistencias');
+    }
+  }
+  const clubNombrePorIdCarrera = new Map((state.clubes || []).map((cl) => [cl.id, String(cl.nombre || 'Libre').slice(0, 48)]));
 
   for (const jRaw of state.jugadores) {
     const j = normalizarAtributosJugador(jRaw);
@@ -30681,6 +31276,22 @@ async function avanzarTemporada(confirmadoContratos = false) {
       const nuevoValor = calcularValorJugador(nuevaMedia, nuevaEdad);
       const precontratoAplicado = precontratoPorJugador.get(j.id);
       const atrBaseCierre = j.atributos && typeof j.atributos === 'object' ? { ...j.atributos } : {};
+      // Tupla compacta historial_carrera: [temporada, clubNombre, pj, goles, asistencias]
+      const stIdCar = statsCarreraPorId.get(j.id);
+      const stNomCar = statsCarreraPorNombre.get(String(j.nombre || '').trim().toLowerCase());
+      let pjTempJug = (stIdCar?.pj || 0) + (stIdCar ? 0 : (stNomCar?.pj || 0));
+      const golTempJug = (stIdCar?.goles || 0) + (stIdCar ? 0 : (stNomCar?.goles || 0));
+      const asistTempJug = (stIdCar?.asistencias || 0) + (stIdCar ? 0 : (stNomCar?.asistencias || 0));
+      if (pjTempJug === 0 && Number(j.minutos_temporada || 0) > 0) {
+        pjTempJug = Math.max(1, Math.round(Number(j.minutos_temporada || 0) / 90));
+      }
+      const histCarreraPrev = normalizarHistorialCarreraJugador(jRaw).filter((r) => r[0] !== Number(temporadaCerrada));
+      if (j.club_id || pjTempJug > 0 || golTempJug > 0 || asistTempJug > 0) {
+        const clubCarreraNom = clubNombrePorIdCarrera.get(j.club_id) || 'Libre';
+        histCarreraPrev.push([Number(temporadaCerrada), clubCarreraNom, pjTempJug, golTempJug, Number(asistTempJug || 0)]);
+      }
+      atrBaseCierre.historial_carrera = histCarreraPrev.sort((a, b) => a[0] - b[0]);
+
       const atrCierre = precontratoAplicado && nuevoClubId === precontratoAplicado.club_destino_id
         ? {
             ...atrBaseCierre,
@@ -30690,6 +31301,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
             ...(precontratoAplicado.incentivos_contrato ? { incentivos_contrato: precontratoAplicado.incentivos_contrato } : {}),
           }
         : atrBaseCierre;
+      const tieneColHistorialCarrera = tablaJugadoresTieneColumnaReal('historial_carrera', jRaw);
       jugadoresActualizados.push({
         id: j.id,
         nombre: nuevoNombre,
@@ -30707,6 +31319,7 @@ async function avanzarTemporada(confirmadoContratos = false) {
         clausula_rescision: nuevoClubId
           ? Math.max(Number(j.clausula_rescision || 0), calcularClausulaDefecto(nuevoValor, nuevaMedia))
           : 0,
+        ...(tieneColHistorialCarrera ? { historial_carrera: atrCierre.historial_carrera } : {}),
         ...(Object.keys(atrCierre).length > 0 ? { atributos: atrCierre } : {}),
       });
     }
@@ -31582,55 +32195,92 @@ async function avanzarTemporada(confirmadoContratos = false) {
       cfg.fichados_catalogo = cfg.fichados_catalogo.filter((id) => !prestamosCatRetornarSet.has(id));
     }
 
-    // Archivar récords y campeones de la temporada en el Salón de la Fama
-    const sf = {
-      leyendas_club: cfg.salon_fama?.leyendas_club ? JSON.parse(JSON.stringify(cfg.salon_fama.leyendas_club)) : {},
-      records_competicion: cfg.salon_fama?.records_competicion
-        ? JSON.parse(JSON.stringify(cfg.salon_fama.records_competicion))
-        : { campeones_historicos: [], mvps_historicos: [] },
-    };
-    if (!Array.isArray(sf.records_competicion.campeones_historicos)) {
-      sf.records_competicion.campeones_historicos = [];
+    // Archivar Salón de la Fama compacto (Podios argentinos, Historial Primera y Récords top 10)
+    const sf = normalizarYMigrarSalonFamaCompacto(cfg.salon_fama);
+    const nuevosPodios = [];
+    const mvpPorCompMap = new Map(mvpsTorneosCerrada.map((mv) => [mv.competicion_id, String(mv.nombre || '').trim()]));
+
+    // 1. Historial Primera División: tuplas compactas [nombreClub, pts, pj, dg]
+    const tuplasPrimera = (anualFin.filas || []).map((rAn) => [
+      clubNombre(rAn.club_id).slice(0, 56),
+      Math.round(Number(rAn.puntos || 0)),
+      Math.max(0, Math.round(Number(rAn.pj || 0))),
+      Math.round(Number(rAn.dg ?? (Number(rAn.gf || 0) - Number(rAn.gc || 0)))),
+    ]);
+    if (tuplasPrimera.length > 0) {
+      sf.historial_puntos_primera[String(temporadaCerrada)] = tuplasPrimera.sort(
+        (a, b) => b[1] - a[1] || b[3] - a[3] || a[0].localeCompare(b[0])
+      );
     }
-    if (!Array.isArray(sf.records_competicion.mvps_historicos)) {
-      sf.records_competicion.mvps_historicos = [];
-    }
-    if (mvpsTorneosCerrada.length > 0) {
-      sf.records_competicion.mvps_historicos = [...mvpsTorneosCerrada, ...sf.records_competicion.mvps_historicos].slice(0, 60);
-    }
-    if (campLigaCerradaId) {
-      const cLigaObj = state.clubes.find((cl) => cl.id === campLigaCerradaId);
-      if (cLigaObj) {
-        sf.records_competicion.campeones_historicos.unshift({
-          temporada: temporadaCerrada,
-          competicion: 'Campeón de Liga (Anual)',
-          club_id: cLigaObj.id,
-          club: cLigaObj.nombre,
-        });
+
+    // 2. Podios deduplicados por (temporada, competicion) con strings cortos
+    const golesTempMap = new Map();
+    const golesPorCompMap = new Map();
+    for (const m of state.partidos) {
+      if (m.temporada !== temporadaCerrada || !m.jugado) continue;
+      for (const ev of Array.isArray(m.cronica) ? m.cronica : []) {
+        if (ev?.tipo !== 'GOL' || !ev.jugador) continue;
+        const k = ev.jugador_id || ev.jugador;
+        const cid = ev.lado === 'L' ? m.local_id : m.visitante_id;
+        const prev = golesTempMap.get(k) || { nombre: ev.jugador, club: clubNombre(cid), goles: 0 };
+        prev.goles += 1;
+        golesTempMap.set(k, prev);
+        if (!golesPorCompMap.has(m.competicion_id)) golesPorCompMap.set(m.competicion_id, new Map());
+        const cm = golesPorCompMap.get(m.competicion_id);
+        const pc = cm.get(k) || { nombre: ev.jugador, goles: 0 };
+        pc.goles += 1;
+        cm.set(k, pc);
       }
     }
+    const topGolTemp = Array.from(golesTempMap.values()).sort((a, b) => b.goles - a.goles)[0];
+
+    if (campLigaCerradaId) {
+      const subAnual = anualFin.filas?.[1]?.club_id ? clubNombre(anualFin.filas[1].club_id) : '';
+      const terAnual = anualFin.filas?.[2]?.club_id ? clubNombre(anualFin.filas[2].club_id) : '';
+      nuevosPodios.push({
+        temporada: temporadaCerrada,
+        competicion: 'Campeón de Liga (Anual)',
+        campeon: clubNombre(campLigaCerradaId),
+        subcampeon: subAnual,
+        tercero: terAnual,
+        goleador: topGolTemp ? `${topGolTemp.nombre} (${topGolTemp.goles})` : '',
+        mvp: mvpsTorneosCerrada[0]?.nombre || '',
+      });
+    }
+
     for (const cItem of state.competiciones) {
       if (!cItem.campeon_club_id) continue;
       if (cItem.codigo_externo === 'MUNDIAL_DE_CLUBES' && !esTemporadaMundial(temporadaCerrada)) continue;
       const campClub = state.clubes.find((cl) => cl.id === cItem.campeon_club_id);
       if (!campClub) continue;
-      sf.records_competicion.campeones_historicos.unshift({
+      const finalPart = state.partidos.find(
+        (m) => m.competicion_id === cItem.id && m.temporada === temporadaCerrada && m.fase === 'FINAL' && m.jugado
+      );
+      let subNom = '';
+      let terNom = '';
+      if (finalPart) {
+        const subId = perdedorPartido(finalPart);
+        if (subId) subNom = clubNombre(subId);
+      } else {
+        const ordC = ordenarTabla(state.participantes.filter((p) => p.competicion_id === cItem.id));
+        if (ordC[1]?.club_id) subNom = clubNombre(ordC[1].club_id);
+        if (ordC[2]?.club_id) terNom = clubNombre(ordC[2].club_id);
+      }
+      const gMapC = golesPorCompMap.get(cItem.id);
+      const topGolC = gMapC ? Array.from(gMapC.values()).sort((a, b) => b.goles - a.goles)[0] : null;
+      nuevosPodios.push({
         temporada: temporadaCerrada,
         competicion: obtenerNombreCompeticion(cItem),
-        club_id: campClub.id,
-        club: campClub.nombre,
+        campeon: campClub.nombre,
+        subcampeon: subNom,
+        tercero: terNom,
+        goleador: topGolC ? `${topGolC.nombre} (${topGolC.goles})` : '',
+        mvp: mvpPorCompMap.get(cItem.id) || '',
       });
-      const dtNom = normalizarEntrenadorClub(campClub).nombre;
-      if (!sf.leyendas_club[campClub.id]) sf.leyendas_club[campClub.id] = { jugadores: {}, dts: {} };
-      if (!sf.leyendas_club[campClub.id].dts) sf.leyendas_club[campClub.id].dts = {};
-      if (!sf.leyendas_club[campClub.id].dts[dtNom]) {
-        sf.leyendas_club[campClub.id].dts[dtNom] = { nombre: dtNom, partidos: 0, victorias: 0, titulos: 0 };
-      }
-      sf.leyendas_club[campClub.id].dts[dtNom].titulos += 1;
     }
-    sf.records_competicion.campeones_historicos = sf.records_competicion.campeones_historicos.slice(0, 60);
+    sf.podios_argentinos = deduplicarPodiosArgentinos([...nuevosPodios, ...sf.podios_argentinos]);
 
-    // Máximo puntaje liguero de temporada y goleador de temporada
+    // 3. Máximo puntaje liguero de temporada y goleador de temporada
     for (const rAn of anualFin.filas || []) {
       const pts = Number(rAn.puntos || 0);
       const cNom = clubNombre(rAn.club_id);
@@ -31646,19 +32296,6 @@ async function avanzarTemporada(confirmadoContratos = false) {
         sf.records_competicion.max_puntos_temp = { valor: pts, detalle: `${cNom} · ${pts} pts (Primera Nac. T${temporadaCerrada})` };
       }
     }
-    const golesTempMap = new Map();
-    for (const m of state.partidos) {
-      if (m.temporada !== temporadaCerrada || !m.jugado) continue;
-      for (const ev of Array.isArray(m.cronica) ? m.cronica : []) {
-        if (ev?.tipo !== 'GOL' || !ev.jugador) continue;
-        const k = ev.jugador_id || ev.jugador;
-        const cid = ev.lado === 'L' ? m.local_id : m.visitante_id;
-        const prev = golesTempMap.get(k) || { nombre: ev.jugador, club: clubNombre(cid), goles: 0 };
-        prev.goles += 1;
-        golesTempMap.set(k, prev);
-      }
-    }
-    const topGolTemp = Array.from(golesTempMap.values()).sort((a, b) => b.goles - a.goles)[0];
     if (topGolTemp && (!sf.records_competicion.max_goleador_temp || topGolTemp.goles > sf.records_competicion.max_goleador_temp.valor)) {
       sf.records_competicion.max_goleador_temp = {
         valor: topGolTemp.goles,
@@ -36440,6 +37077,51 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         </div>
       </div>
 
+      ${(() => {
+        const filasCarrera = normalizarHistorialCarreraJugador(j);
+        const totCarrera = calcularTotalCarreraJugador(filasCarrera);
+        if (filasCarrera.length === 0) return '';
+        return `
+        <div class="p-3 rounded-xl bg-canvas/80 border border-white/10 space-y-1.5 tabular-nums">
+          <p class="text-[11px] font-bold text-emerald-300">Carrera</p>
+          <div class="overflow-x-auto">
+            <table class="w-full text-[11px] text-left">
+              <thead>
+                <tr class="border-b border-white/10 text-slate-400">
+                  <th class="py-1 pr-2">Temp.</th>
+                  <th class="py-1 pr-2">Club</th>
+                  <th class="py-1 px-1.5 text-right">PJ</th>
+                  <th class="py-1 px-1.5 text-right">G</th>
+                  <th class="py-1 pl-1.5 text-right">Asist.</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-white/5 text-slate-200">
+                ${filasCarrera
+                  .map(
+                    ([t, clubNom, pj, g, a]) => `
+                  <tr>
+                    <td class="py-1 pr-2 font-mono text-amber-300">T${t}</td>
+                    <td class="py-1 pr-2 truncate max-w-[140px]">${esc(clubNom)}</td>
+                    <td class="py-1 px-1.5 text-right font-mono">${pj}</td>
+                    <td class="py-1 px-1.5 text-right font-mono text-emerald-300">${g}</td>
+                    <td class="py-1 pl-1.5 text-right font-mono text-sky-300">${a}</td>
+                  </tr>`
+                  )
+                  .join('')}
+              </tbody>
+              <tfoot>
+                <tr class="border-t border-white/15 font-bold text-white">
+                  <td class="pt-1.5 pr-2" colspan="2">Total carrera</td>
+                  <td class="pt-1.5 px-1.5 text-right font-mono">${totCarrera.pj}</td>
+                  <td class="pt-1.5 px-1.5 text-right font-mono text-emerald-400">${totCarrera.goles}</td>
+                  <td class="pt-1.5 pl-1.5 text-right font-mono text-sky-300">${totCarrera.asistencias}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>`;
+      })()}
+
       ${
         (() => {
           const clubPorIdFicha = new Map((state.clubes || []).map((c) => [c.id, c]));
@@ -39880,19 +40562,26 @@ function renderResumen() {
   const btnJugar = document.getElementById('btn-jugar-jornada');
   if (btnJugar) {
     btnJugar.onclick = async () => {
-      const txtPrev = btnJugar.textContent;
+      const txtPrev = btnJugar.dataset.labelOriginal || btnJugar.textContent;
+      btnJugar.dataset.labelOriginal = txtPrev;
+      const esperaMs = restantesCooldownRetrySalasMs();
+      if (esperaMs > 0) {
+        avisarBloqueoJornada(`Esperá ${Math.ceil(esperaMs / 1000)} s antes de reintentar tras el último error del servidor.`, 'info');
+        return;
+      }
       btnJugar.disabled = true;
       btnJugar.textContent = 'Iniciando jornada en vivo...';
       let inicioOk = false;
       try {
         inicioOk = Boolean(await jugarProximaJornada(false, { esManual: true }));
       } catch (err) {
+        if (esErrorTimeoutO500Salas(err)) registrarCooldownRetrySalas();
         avisarBloqueoJornada(`No se pudo iniciar la jornada: ${err?.message || 'error inesperado.'}`, 'error');
       } finally {
-        const btnAct = document.getElementById('btn-jugar-jornada');
-        if (btnAct && !inicioOk && !estaVivoEnPantallaActivo()) {
-          btnAct.disabled = false;
-          btnAct.textContent = txtPrev;
+        if (!inicioOk && !estaVivoEnPantallaActivo()) {
+          state.jornadaEnCursoLock = false;
+          state.avanceEnCursoLock = false;
+          restaurarBotonJugarJornada(txtPrev);
         }
       }
     };
@@ -43364,180 +44053,78 @@ function renderCompeticiones() {
     `;
   } else if (subTab === 'salon_fama') {
     const sf = obtenerEstadoSalonFamaSala(state.sala);
-    const hallModo = state.compHallSubtab === 'competicion' ? 'competicion' : 'club';
-    const clubHallId =
-      state.hallClubId && clubPorId.has(state.hallClubId)
-        ? state.hallClubId
-        : state.miClubId && clubPorId.has(state.miClubId)
-        ? state.miClubId
-        : state.clubes[0]?.id || '';
-    const clubHall = clubPorId.get(clubHallId);
-    const leyClub = sf.leyendas_club[clubHallId] || { jugadores: {}, dts: {} };
-    const topJugsHall = Object.values(leyClub.jugadores || {})
-      .slice()
-      .sort((a, b) => (b.goles || 0) - (a.goles || 0) || (b.asistencias || 0) - (a.asistencias || 0) || (b.partidos || 0) - (a.partidos || 0))
-      .slice(0, 12);
-    const topDtsHall = Object.values(leyClub.dts || {})
-      .slice()
-      .sort((a, b) => (b.titulos || 0) - (a.titulos || 0) || (b.victorias || 0) - (a.victorias || 0) || (b.partidos || 0) - (a.partidos || 0))
-      .slice(0, 8);
-    const idolosActualesHall = state.jugadores
-      .filter((j) => j.club_id === clubHallId && !j.retirado)
-      .map(normalizarAtributosJugador)
-      .filter((j) => j.afecto_hinchada >= 70)
-      .sort((a, b) => b.afecto_hinchada - a.afecto_hinchada || b.media - a.media);
+    const hallModo =
+      state.compHallSubtab === 'historial_primera' || state.compHallSubtab === 'records'
+        ? state.compHallSubtab
+        : 'podios';
     const recs = sf.records_competicion || {};
+    const podios = Array.isArray(sf.podios_argentinos) ? sf.podios_argentinos : [];
+    const histMap = sf.historial_puntos_primera || {};
+    const tempsHist = Object.keys(histMap)
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => b - a);
+    const histTempSel =
+      state.hallHistTempSel && state.hallHistTempSel !== 'ACUMULADO' && histMap[String(state.hallHistTempSel)]
+        ? String(state.hallHistTempSel)
+        : 'ACUMULADO';
+    const filasHist =
+      histTempSel === 'ACUMULADO'
+        ? calcularAcumuladoHistorialPrimera(histMap)
+        : (histMap[histTempSel] || []).map(([nombre, pts, pj, dg]) => ({ nombre, pts, pj, dg, temporadas: 1 }));
+    const recTop = sf.records_historicos || { goles: [], asistencias: [], presencias: [] };
 
     cuerpoSubTab = `
       <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
         <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <div>
-            <h3 class="font-display text-xl font-bold text-white">Salón de la Fama · FutCel</h3>
-            <p class="text-[11px] text-slate-400">Leyendas históricas de cada club y récords absolutos de la liga.</p>
+            <h3 class="font-display text-xl font-bold text-white">Salón de la Fama</h3>
+            <p class="text-[11px] text-slate-400">Podios argentinos, historial de Primera División y récords históricos.</p>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <button type="button" id="btn-ver-ultimo-cierre" class="min-h-[40px] px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/35 border border-emerald-500/40 text-emerald-200 text-xs font-bold shrink-0">
               Ver último cierre
             </button>
-            <div class="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-panel border border-white/10">
-              <button type="button" data-hall-sub="club" class="btn-hall-sub min-h-[40px] px-3 rounded-lg text-xs font-semibold ${hallModo === 'club' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
-                Leyendas del Club
+            <div class="grid grid-cols-3 gap-1 p-1 rounded-xl bg-panel border border-white/10">
+              <button type="button" data-hall-sub="podios" class="btn-hall-sub min-h-[38px] px-2.5 rounded-lg text-xs font-semibold ${hallModo === 'podios' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
+                Podios
               </button>
-              <button type="button" data-hall-sub="competicion" class="btn-hall-sub min-h-[40px] px-3 rounded-lg text-xs font-semibold ${hallModo === 'competicion' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
-                Récords de Liga
+              <button type="button" data-hall-sub="historial_primera" class="btn-hall-sub min-h-[38px] px-2.5 rounded-lg text-xs font-semibold ${hallModo === 'historial_primera' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
+                Historial Primera
+              </button>
+              <button type="button" data-hall-sub="records" class="btn-hall-sub min-h-[38px] px-2.5 rounded-lg text-xs font-semibold ${hallModo === 'records' ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300'}">
+                Récords
               </button>
             </div>
           </div>
         </div>
 
         ${
-          hallModo === 'club'
+          hallModo === 'podios'
             ? `<div class="space-y-4">
-                <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                  <label for="sel-hall-club" class="text-xs font-semibold text-slate-300">Seleccionar Club:</label>
-                  <select id="sel-hall-club" class="sm:w-72 min-h-[44px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
-                    ${state.clubes
-                      .slice()
-                      .sort((a, b) => (a.id === state.miClubId ? -1 : b.id === state.miClubId ? 1 : a.nombre.localeCompare(b.nombre)))
-                      .map((cl) => `<option value="${esc(cl.id)}" ${cl.id === clubHallId ? 'selected' : ''}>${esc(cl.nombre)}${cl.id === state.miClubId ? ' (Mi Club)' : ''}</option>`)
-                      .join('')}
-                  </select>
-                </div>
-
-                ${
-                  idolosActualesHall.length > 0
-                    ? `<div class="p-3.5 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-1.5">
-                        <p class="text-xs font-bold text-amber-300">Ídolos Vigentes de ${esc(clubHall?.nombre || 'Club')}</p>
-                        <div class="flex flex-wrap gap-3 text-xs text-white tabular-nums">
-                          ${idolosActualesHall.map((idJ) => `<span data-jugador-id="${esc(idJ.id || '')}" data-jugador-nombre="${esc(idJ.nombre || '')}" class="cursor-pointer hover:text-emerald-300"><strong class="text-amber-200">#${idJ.dorsal || 10}</strong> ${esc(idJ.nombre)} (${idJ.afecto_hinchada} afecto)</span>`).join('')}
-                        </div>
-                      </div>`
-                    : ''
-                }
-
-                <div class="grid grid-cols-1 lg:grid-cols-12 gap-4">
-                  <div class="lg:col-span-7 p-4 rounded-xl bg-panel/60 border border-white/10 space-y-2.5">
-                    <h4 class="text-xs font-bold text-emerald-400">Goleadores y Referentes Históricos</h4>
-                    ${
-                      topJugsHall.length === 0
-                        ? `<p class="text-xs text-slate-400">Aún no hay partidos disputados para registrar leyendas de este club.</p>`
-                        : `<div class="divide-y divide-white/5 text-xs tabular-nums">
-                            ${topJugsHall
-                              .map(
-                                (lj, idx) => `
-                              <div class="py-2 flex items-center justify-between gap-2">
-                                <span data-jugador-id="${esc(lj.id || '')}" data-jugador-nombre="${esc(lj.nombre || '')}" class="text-white truncate cursor-pointer hover:text-emerald-300"><strong class="font-mono text-amber-300 mr-1.5">${idx + 1}.</strong>${esc(lj.nombre)} <span class="text-[10px] text-slate-400">${esc(lj.pos)}</span></span>
-                                <span class="font-mono text-slate-300 shrink-0">${lj.partidos || 0} PJ · <strong class="text-emerald-400">${lj.goles || 0}G</strong> · ${lj.asistencias || 0}A</span>
-                              </div>`
-                              )
-                              .join('')}
-                          </div>`
-                    }
-                  </div>
-                  <div class="lg:col-span-5 p-4 rounded-xl bg-panel/60 border border-white/10 space-y-2.5">
-                    <h4 class="text-xs font-bold text-sky-300">Directores Técnicos Históricos</h4>
-                    ${
-                      topDtsHall.length === 0
-                        ? `<p class="text-xs text-slate-400">Sin registros de dirección técnica aún.</p>`
-                        : `<div class="divide-y divide-white/5 text-xs tabular-nums">
-                            ${topDtsHall
-                              .map(
-                                (dtH) => `
-                              <div class="py-2 flex items-center justify-between gap-2">
-                                <span class="text-white font-medium truncate">${esc(dtH.nombre)}</span>
-                                <span class="font-mono text-slate-300 shrink-0">${dtH.victorias || 0}V/${dtH.partidos || 0}PJ${dtH.titulos > 0 ? ` · <strong class="text-amber-300">${dtH.titulos}🏆</strong>` : ''}</span>
-                              </div>`
-                              )
-                              .join('')}
-                          </div>`
-                    }
-                  </div>
-                </div>
-              </div>`
-            : `<div class="space-y-4">
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 tabular-nums">
-                  <div class="p-4 rounded-xl bg-panel/70 border border-white/10 space-y-1">
-                    <p class="text-[11px] font-semibold text-emerald-400">Partido con Más Goles</p>
-                    <p class="font-display text-lg font-bold text-white">${recs.max_goles_partido ? esc(recs.max_goles_partido.partido) : 'Sin registros'}</p>
-                    <p class="text-xs text-slate-300">${recs.max_goles_partido ? `${recs.max_goles_partido.marcador} (${recs.max_goles_partido.goles} goles · T${recs.max_goles_partido.temporada})` : 'Se actualizará al simular partidos.'}</p>
-                  </div>
-                  <div class="p-4 rounded-xl bg-panel/70 border border-white/10 space-y-1">
-                    <p class="text-[11px] font-semibold text-amber-300">Mayor Goleada Histórica</p>
-                    <p class="font-display text-lg font-bold text-white">${recs.max_goleada ? esc(recs.max_goleada.partido) : 'Sin registros'}</p>
-                    <p class="text-xs text-slate-300">${recs.max_goleada ? `${recs.max_goleada.marcador} (Dif +${recs.max_goleada.dif} · T${recs.max_goleada.temporada})` : 'Se actualizará al simular partidos.'}</p>
-                  </div>
-                  <div class="p-4 rounded-xl bg-panel/70 border border-white/10 space-y-1">
-                    <p class="text-[11px] font-semibold text-sky-300">Récord de Puntos en Temporada</p>
-                    <p class="font-display text-lg font-bold text-white">${recs.max_puntos_temp ? esc(recs.max_puntos_temp.club || recs.max_puntos_temp.detalle || 'Récord') : 'Sin registros'}</p>
-                    <p class="text-xs text-slate-300">${recs.max_puntos_temp ? (recs.max_puntos_temp.club ? `${recs.max_puntos_temp.puntos} pts · ${esc(recs.max_puntos_temp.comp)} (T${recs.max_puntos_temp.temporada})` : `${recs.max_puntos_temp.valor || 0} puntos acumulados`) : 'Se registra al finalizar cada temporada.'}</p>
-                  </div>
-                  <div class="p-4 rounded-xl bg-panel/70 border border-white/10 space-y-1">
-                    <p class="text-[11px] font-semibold text-rose-300">Goleador Récord en 1 Temporada</p>
-                    <p class="font-display text-lg font-bold text-white">${recs.max_goleador_temp ? esc(recs.max_goleador_temp.jugador || recs.max_goleador_temp.detalle || 'Récord') : 'Sin registros'}</p>
-                    <p class="text-xs text-slate-300">${recs.max_goleador_temp ? (recs.max_goleador_temp.jugador ? `${recs.max_goleador_temp.goles} goles en ${esc(recs.max_goleador_temp.club)} (T${recs.max_goleador_temp.temporada})` : `${recs.max_goleador_temp.valor || 0} goles en la temporada`) : 'Se registra al finalizar cada temporada.'}</p>
-                  </div>
-                </div>
-
                 <div class="p-4 rounded-xl bg-panel/60 border border-white/10 space-y-2">
-                  <h4 class="text-xs font-bold text-amber-300">Campeones Históricos de la Sala</h4>
+                  <h4 class="text-xs font-bold text-amber-300">Podios Argentinos</h4>
                   ${
-                    !recs.campeones_historicos || recs.campeones_historicos.length === 0
-                      ? `<p class="text-xs text-slate-400">Aún no concluyó ninguna temporada en esta sala.</p>`
+                    podios.length === 0
+                      ? `<p class="text-xs text-slate-400">Aún no hay podios registrados en esta sala.</p>`
                       : `<div class="divide-y divide-white/5 text-xs tabular-nums">
-                          ${recs.campeones_historicos
-                            .slice(0, 24)
+                          ${podios
                             .map(
-                              (ch) => `
-                            <div class="py-2 flex flex-wrap items-center justify-between gap-2">
-                              <span class="text-white">🏆 <strong class="text-amber-300">T${ch.temporada}</strong> · ${esc(ch.competicion)} — <strong>${esc(ch.campeon || ch.club || 'Campeón')}</strong></span>
-                              <span class="text-slate-400">DT: ${esc(ch.dt || '—')}</span>
+                              (p) => `
+                            <div class="py-2 space-y-0.5">
+                              <div class="flex flex-wrap items-center justify-between gap-2">
+                                <span class="text-white"><strong class="text-amber-300">T${p.temporada}</strong> · ${esc(p.competicion)}</span>
+                                <span class="font-bold text-emerald-300">${esc(p.campeon || '—')}</span>
+                              </div>
+                              <p class="text-[11px] text-slate-400">
+                                ${p.subcampeon ? `Sub: ${esc(p.subcampeon)}` : ''}${p.tercero ? ` · 3°: ${esc(p.tercero)}` : ''}${p.goleador ? ` · Gol: ${esc(p.goleador)}` : ''}${p.mvp ? ` · MVP: ${esc(p.mvp)}` : ''}
+                              </p>
                             </div>`
                             )
                             .join('')}
                         </div>`
                   }
                 </div>
-
-                <div class="p-4 rounded-xl bg-panel/60 border border-amber-500/20 space-y-2">
-                  <h4 class="text-xs font-bold text-amber-300">Figuras Históricas de Torneos (MVP)</h4>
-                  ${
-                    !recs.mvps_historicos || recs.mvps_historicos.length === 0
-                      ? `<p class="text-xs text-slate-400">La Figura del Torneo se coronará al finalizar cada campeonato.</p>`
-                      : `<div class="divide-y divide-white/5 text-xs tabular-nums">
-                          ${recs.mvps_historicos
-                            .slice(0, 24)
-                            .map(
-                              (mv) => `
-                            <div class="py-2 flex flex-wrap items-center justify-between gap-2">
-                              <span class="text-white">⭐ <strong class="text-amber-300">T${mv.temporada}</strong> · ${esc(mv.competicion)} — <strong>${esc(mv.nombre)}</strong> <span class="text-slate-400">(${esc(mv.club || 'Club')})</span></span>
-                              <span class="font-mono text-emerald-300 shrink-0">${mv.premios_mvp || 1} MVP · ${Number(mv.nota_prom || 0).toFixed(2)}</span>
-                            </div>`
-                            )
-                            .join('')}
-                        </div>`
-                  }
-                </div>
-
                 ${(() => {
                   const histMundo = Array.isArray(state.sala?.config_competiciones?.campeones_internacionales_historial)
                     ? state.sala.config_competiciones.campeones_internacionales_historial
@@ -43570,6 +44157,98 @@ function renderCompeticiones() {
                       </div>
                     </div>`;
                 })()}
+              </div>`
+            : hallModo === 'historial_primera'
+            ? `<div class="space-y-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label for="sel-hall-hist-temp" class="text-xs font-semibold text-slate-300">Temporada:</label>
+                  <select id="sel-hall-hist-temp" class="min-h-[40px] px-3 rounded-xl bg-canvas border border-white/15 text-xs text-white">
+                    <option value="ACUMULADO" ${histTempSel === 'ACUMULADO' ? 'selected' : ''}>Acumulado histórico</option>
+                    ${tempsHist.map((t) => `<option value="${t}" ${histTempSel === String(t) ? 'selected' : ''}>T${t}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="p-3 rounded-xl bg-panel/60 border border-white/10 overflow-x-auto">
+                  ${
+                    filasHist.length === 0
+                      ? `<p class="text-xs text-slate-400">Sin cierres de tabla anual de Primera División todavía.</p>`
+                      : `<table class="w-full text-xs text-left tabular-nums">
+                          <thead>
+                            <tr class="border-b border-white/10 text-slate-400">
+                              <th class="py-1.5 pr-2">#</th>
+                              <th class="py-1.5 pr-2">Club</th>
+                              <th class="py-1.5 px-2 text-right">Pts</th>
+                              <th class="py-1.5 px-2 text-right">PJ</th>
+                              <th class="py-1.5 px-2 text-right">DG</th>
+                              ${histTempSel === 'ACUMULADO' ? `<th class="py-1.5 pl-2 text-right">Temp.</th>` : ''}
+                            </tr>
+                          </thead>
+                          <tbody class="divide-y divide-white/5 text-white">
+                            ${filasHist
+                              .map(
+                                (r, idx) => `
+                              <tr>
+                                <td class="py-1.5 pr-2 font-mono text-amber-300">${idx + 1}</td>
+                                <td class="py-1.5 pr-2 truncate max-w-[180px]">${esc(r.nombre)}</td>
+                                <td class="py-1.5 px-2 text-right font-mono font-bold text-emerald-300">${r.pts}</td>
+                                <td class="py-1.5 px-2 text-right font-mono text-slate-300">${r.pj}</td>
+                                <td class="py-1.5 px-2 text-right font-mono ${r.dg >= 0 ? 'text-sky-300' : 'text-rose-300'}">${r.dg >= 0 ? '+' : ''}${r.dg}</td>
+                                ${histTempSel === 'ACUMULADO' ? `<td class="py-1.5 pl-2 text-right font-mono text-slate-400">${r.temporadas}</td>` : ''}
+                              </tr>`
+                              )
+                              .join('')}
+                          </tbody>
+                        </table>`
+                  }
+                </div>
+              </div>`
+            : `<div class="space-y-4">
+                <div class="grid grid-cols-1 md:grid-cols-3 gap-3 tabular-nums">
+                  ${[
+                    { titulo: 'Top 10 Goles', items: recTop.goles || [], color: 'text-emerald-400' },
+                    { titulo: 'Top 10 Asistencias', items: recTop.asistencias || [], color: 'text-sky-300' },
+                    { titulo: 'Top 10 Presencias', items: recTop.presencias || [], color: 'text-amber-300' },
+                  ]
+                    .map(
+                      (blq) => `
+                    <div class="p-3.5 rounded-xl bg-panel/60 border border-white/10 space-y-2">
+                      <h4 class="text-xs font-bold ${blq.color}">${blq.titulo}</h4>
+                      ${
+                        blq.items.length === 0
+                          ? `<p class="text-xs text-slate-400">Sin registros aún.</p>`
+                          : `<div class="divide-y divide-white/5 text-xs">
+                              ${blq.items
+                                .map(
+                                  ([nom, val], idx) => `
+                                <div class="py-1.5 flex items-center justify-between gap-2">
+                                  <span data-jugador-nombre="${esc(nom)}" class="text-white truncate cursor-pointer hover:text-emerald-300"><strong class="font-mono text-slate-400 mr-1">${idx + 1}.</strong>${esc(nom)}</span>
+                                  <span class="font-mono font-bold ${blq.color}">${val}</span>
+                                </div>`
+                                )
+                                .join('')}
+                            </div>`
+                      }
+                    </div>`
+                    )
+                    .join('')}
+                </div>
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 tabular-nums">
+                  <div class="p-3.5 rounded-xl bg-panel/70 border border-white/10 space-y-1">
+                    <p class="text-[11px] font-semibold text-emerald-400">Partido con Más Goles</p>
+                    <p class="text-xs text-slate-200">${recs.max_goles_partido ? `${esc(recs.max_goles_partido.detalle)} (${recs.max_goles_partido.valor}G)` : 'Sin registros'}</p>
+                  </div>
+                  <div class="p-3.5 rounded-xl bg-panel/70 border border-white/10 space-y-1">
+                    <p class="text-[11px] font-semibold text-amber-300">Mayor Goleada Histórica</p>
+                    <p class="text-xs text-slate-200">${recs.max_goleada ? `${esc(recs.max_goleada.detalle)} (+${recs.max_goleada.valor})` : 'Sin registros'}</p>
+                  </div>
+                  <div class="p-3.5 rounded-xl bg-panel/70 border border-white/10 space-y-1">
+                    <p class="text-[11px] font-semibold text-sky-300">Récord de Puntos en Temporada</p>
+                    <p class="text-xs text-slate-200">${recs.max_puntos_temp ? esc(recs.max_puntos_temp.detalle) : 'Sin registros'}</p>
+                  </div>
+                  <div class="p-3.5 rounded-xl bg-panel/70 border border-white/10 space-y-1">
+                    <p class="text-[11px] font-semibold text-rose-300">Goleador Récord en 1 Temporada</p>
+                    <p class="text-xs text-slate-200">${recs.max_goleador_temp ? esc(recs.max_goleador_temp.detalle) : 'Sin registros'}</p>
+                  </div>
+                </div>
               </div>`
         }
       </div>
@@ -44218,6 +44897,14 @@ function renderCompeticiones() {
   const btnUltCierre = document.getElementById('btn-ver-ultimo-cierre');
   if (btnUltCierre) {
     btnUltCierre.onclick = () => abrirModalUltimoCierre();
+  }
+
+  const selHallHistTemp = document.getElementById('sel-hall-hist-temp');
+  if (selHallHistTemp) {
+    selHallHistTemp.onchange = (e) => {
+      state.hallHistTempSel = e.target.value || 'ACUMULADO';
+      programarRenderCompeticiones();
+    };
   }
 
   const selHallClub = document.getElementById('sel-hall-club');
