@@ -7246,11 +7246,11 @@ async function cambiarGrupoPlantelJugador(jugadorId, nuevoGrupo, { desdeModal = 
   const conteoConvocados = plantel.filter((x) => obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'CONVOCADO').length;
 
   if (target === 'TITULAR' && conteoTitulares >= CUPO_TITULARES_MAX) {
-    toast(`Límite alcanzado: ya tenés ${CUPO_TITULARES_MAX} Titulares. Pasá otro a Convocado o Reserva primero.`, 'error');
+    toast(`Límite alcanzado: ya tenés ${CUPO_TITULARES_MAX} Titulares. Pasá otro a Suplentes o Reserva primero.`, 'error');
     return false;
   }
   if (target === 'CONVOCADO' && conteoConvocados >= CUPO_CONVOCADOS_BANCO) {
-    toast(`Cupo del banco completo (${CUPO_CONVOCADOS_BANCO} Convocados). Liberá un lugar antes.`, 'error');
+    toast(`Cupo del banco completo (${CUPO_CONVOCADOS_BANCO} Suplentes). Liberá un lugar antes.`, 'error');
     return false;
   }
 
@@ -7276,7 +7276,7 @@ async function cambiarGrupoPlantelJugador(jugadorId, nuevoGrupo, { desdeModal = 
     return false;
   }
 
-  const labelGrupo = target === 'TITULAR' ? 'Titulares (11)' : target === 'CONVOCADO' ? 'Convocados (Banco)' : 'No convocados / Reserva';
+  const labelGrupo = target === 'TITULAR' ? 'Titulares' : target === 'CONVOCADO' ? 'Suplentes' : 'Reserva';
   toast(`${jug.nombre} → ${labelGrupo}.`);
   if (state.tab === 'plantilla') renderPlantilla();
   if (desdeModal) {
@@ -13206,8 +13206,64 @@ function seleccionarIndicePartidoVivo(partidosTv, miClubId = state.miClubId, clu
   return 0;
 }
 
+function partidoInvolucraClubHumano(partido, clubesList = state.clubes) {
+  if (!partido) return false;
+  if (
+    partido.local_es_humano === true ||
+    partido.visitante_es_humano === true ||
+    partido.es_humano_local === true ||
+    partido.es_humano_visitante === true
+  ) {
+    return true;
+  }
+  const lista = Array.isArray(clubesList) ? clubesList : [];
+  const humanosIdSet = new Set();
+  const humanosNombreSet = new Set();
+  for (const c of lista) {
+    if (!c?.es_humano) continue;
+    if (c.id) humanosIdSet.add(String(c.id));
+    if (c.nombre) humanosNombreSet.add(normalizarTextoVivo(c.nombre));
+  }
+  if (humanosIdSet.size === 0 && humanosNombreSet.size === 0) return false;
+  if (
+    humanosIdSet.has(String(partido.local_id ?? '')) ||
+    humanosIdSet.has(String(partido.visitante_id ?? ''))
+  ) {
+    return true;
+  }
+  if (
+    humanosNombreSet.has(normalizarTextoVivo(partido.local_nombre || partido.local)) ||
+    humanosNombreSet.has(normalizarTextoVivo(partido.visitante_nombre || partido.visitante))
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function filtrarPartidosConHumanosParaVivo(partidos, clubesList = state.clubes) {
+  if (!Array.isArray(partidos)) return [];
+  return partidos.filter((p) => p && partidoInvolucraClubHumano(p, clubesList));
+}
+
 function activarVivoEnPantallaMemoria({ partidos = [], tvCfg = null, esPretemporada = false, jornada = 1, temporada = 1 } = {}) {
-  const listaPartidos = Array.isArray(partidos) ? partidos.filter(Boolean) : [];
+  const listaBruta = Array.isArray(partidos) ? partidos.filter(Boolean) : [];
+  const listaPartidos = filtrarPartidosConHumanosParaVivo(listaBruta, state.clubes);
+  if (listaPartidos.length === 0) {
+    // Regla dura: si no hay al menos un club humano en cancha, nunca abrir transmisión en vivo.
+    state.vivoEnPantalla = null;
+    if (state.vivoTimerId) {
+      clearInterval(state.vivoTimerId);
+      state.vivoTimerId = null;
+    }
+    if (state.sala?.config_competiciones && typeof state.sala.config_competiciones === 'object') {
+      state.sala.config_competiciones = {
+        ...state.sala.config_competiciones,
+        vivo_actual: null,
+        transmision_vivo: null,
+      };
+    }
+    return null;
+  }
   const nowMs = Date.now();
   const baseInicio = Number(tvCfg?.inicio_ms || tvCfg?.iniciada_en_ms || nowMs);
   const durMs = Math.max(1000, Number(tvCfg?.duracion_ms || 90000));
@@ -13478,33 +13534,41 @@ function activarVistaYModalTransmisionEnVivo({ forzarApertura = false } = {}) {
   if (tvId && state.vivoAutoAbiertaId === tvId) {
     if (!forzarApertura || modalAbierto) return false;
   }
-  if (!activoMemoria && tvCfg) {
-    const partidosBase = Array.isArray(state.partidos) ? state.partidos : [];
-    const esPre = Boolean(tvCfg.es_pretemporada && Array.isArray(tvCfg.pretemporada_partidos) && tvCfg.pretemporada_partidos.length > 0);
-    const idSet = new Set((Array.isArray(tvCfg.partido_ids) ? tvCfg.partido_ids : []).map((x) => String(x)));
-    const partidosRes = esPre
-      ? tvCfg.pretemporada_partidos.filter(Boolean)
-      : partidosBase.filter((p) => p && idSet.has(String(p.id)));
-    const partidosFallback =
-      partidosRes.length > 0
-        ? partidosRes
-        : partidosBase.filter(
-            (p) =>
-              p &&
-              Number(p.temporada || 1) === Number(tvCfg.temporada || state.sala?.temporada_actual || 1) &&
-              Number(p.jornada || 0) === Number(tvCfg.jornada || 0)
-          );
-    if (partidosFallback.length > 0) {
-      return Boolean(
-        activarVivoEnPantallaMemoria({
-          partidos: partidosFallback,
-          tvCfg,
-          esPretemporada: esPre,
-          jornada: tvCfg.jornada || state.sala?.jornada_actual || 1,
-          temporada: tvCfg.temporada || state.sala?.temporada_actual || 1,
-        })
-      );
-    }
+  const partidosHumanosFallback = !activoMemoria && tvCfg
+    ? (() => {
+        const partidosBase = Array.isArray(state.partidos) ? state.partidos : [];
+        const esPre = Boolean(tvCfg.es_pretemporada && Array.isArray(tvCfg.pretemporada_partidos) && tvCfg.pretemporada_partidos.length > 0);
+        const idSet = new Set((Array.isArray(tvCfg.partido_ids) ? tvCfg.partido_ids : []).map((x) => String(x)));
+        const partidosRes = esPre
+          ? tvCfg.pretemporada_partidos.filter(Boolean)
+          : partidosBase.filter((p) => p && idSet.has(String(p.id)));
+        const baseLista =
+          partidosRes.length > 0
+            ? partidosRes
+            : partidosBase.filter(
+                (p) =>
+                  p &&
+                  Number(p.temporada || 1) === Number(tvCfg.temporada || state.sala?.temporada_actual || 1) &&
+                  Number(p.jornada || 0) === Number(tvCfg.jornada || 0)
+              );
+        return { esPre, lista: filtrarPartidosConHumanosParaVivo(baseLista, state.clubes) };
+      })()
+    : null;
+  if (!activoMemoria && partidosHumanosFallback) {
+    if (partidosHumanosFallback.lista.length === 0) return false;
+    return Boolean(
+      activarVivoEnPantallaMemoria({
+        partidos: partidosHumanosFallback.lista,
+        tvCfg,
+        esPretemporada: partidosHumanosFallback.esPre,
+        jornada: tvCfg.jornada || state.sala?.jornada_actual || 1,
+        temporada: tvCfg.temporada || state.sala?.temporada_actual || 1,
+      })
+    );
+  }
+  if (activoMemoria && filtrarPartidosConHumanosParaVivo(state.vivoEnPantalla?.partidos || [], state.clubes).length === 0) {
+    state.vivoEnPantalla = null;
+    return false;
   }
   state.vivoAutoAbiertaId = tvId || `vivo_${Date.now()}`;
   state.tab = 'resumen';
@@ -16887,9 +16951,17 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         await simularPartidosLote(infoAlcanzado.partidos, true, { lockYaAdquirido: false });
       }
       if (estaVivoEnPantallaActivo() || isTransmisionEnVivoActiva(state.sala)) {
-        activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+        const abrioVivo = activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
+        toast(
+          motivo ||
+            (abrioVivo
+              ? `Llegaste a ${formatearFechaVirtualAR(calNuevo)} · Fecha en vivo (minuto 0).`
+              : `Llegaste a ${formatearFechaVirtualAR(calNuevo)} · Fecha CPU vs. CPU resuelta a resultado final.`)
+        );
+      } else {
+        renderizarTodo();
+        toast(motivo || `Llegaste a ${formatearFechaVirtualAR(calNuevo)} · Fecha CPU vs. CPU resuelta a resultado final.`);
       }
-      toast(motivo || `Llegaste a ${formatearFechaVirtualAR(calNuevo)} · Fecha en vivo (minuto 0).`);
       return true;
     } finally {
       state.jornadaEnCursoLock = false;
@@ -19478,12 +19550,15 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
         p.jugado = true;
         p.cronica = res.cronica;
         p.incidencias = (res.cronica || []).filter((e) => e.tipo === 'GOL');
-        partidosEnVivoPre.push({
+        const pVivoCand = {
           ...p,
           es_pretemporada: true,
           es_mini_pretemporada: esMiniMundo,
           competicion_nombre: torneo.sponsor_nombre || torneo.titulo,
-        });
+        };
+        if (partidoInvolucraClubHumano(pVivoCand, allClubes)) {
+          partidosEnVivoPre.push(pVivoCand);
+        }
 
         const locClub = clubPorId.get(p.local_id);
         const visClub = clubPorId.get(p.visitante_id) || torneo.equipos?.find((e) => e.id === p.visitante_id) || null;
@@ -19818,24 +19893,31 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
         });
         Object.assign(cfg, selloPre.cfg);
       }
-      const nowMsPre = Date.now();
-      const vivoPreObj = {
-        id: uuid(),
-        activa: true,
-        es_pretemporada: true,
-        es_mini_pretemporada: esMiniMundo,
-        temporada: tempAct,
-        jornada: jPre,
-        sponsor_nombre: primerT?.sponsor_nombre || primerT?.titulo || null,
-        minuto_inicial: 0,
-        inicio_ms: nowMsPre,
-        iniciada_en_ms: nowMsPre,
-        duracion_ms: 90000,
-        pretemporada_partidos: partidosEnVivoPre,
-      };
-      vivoPreRef = vivoPreObj;
-      cfg.vivo_actual = vivoPreObj;
-      cfg.transmision_vivo = vivoPreObj;
+      if (partidosEnVivoPre.length > 0) {
+        const nowMsPre = Date.now();
+        const vivoPreObj = {
+          id: uuid(),
+          activa: true,
+          es_pretemporada: true,
+          es_mini_pretemporada: esMiniMundo,
+          temporada: tempAct,
+          jornada: jPre,
+          sponsor_nombre: primerT?.sponsor_nombre || primerT?.titulo || null,
+          minuto_inicial: 0,
+          inicio_ms: nowMsPre,
+          iniciada_en_ms: nowMsPre,
+          duracion_ms: 90000,
+          pretemporada_partidos: partidosEnVivoPre,
+        };
+        vivoPreRef = vivoPreObj;
+        cfg.vivo_actual = vivoPreObj;
+        cfg.transmision_vivo = vivoPreObj;
+      } else {
+        // Sin clubes humanos en esta fecha de pretemporada: no abrir modo en vivo
+        vivoPreRef = null;
+        cfg.vivo_actual = null;
+        cfg.transmision_vivo = null;
+      }
       cfg.avanzando_lock_hasta = null;
       return cfg;
     });
@@ -19853,21 +19935,30 @@ async function ejecutarJornadaPretemporada(forzadoPorRegla = false, { lockYaAdqu
       }
     }
 
-    activarVivoEnPantallaMemoria({
-      partidos: partidosEnVivoPre,
-      tvCfg: vivoPreRef,
-      esPretemporada: true,
-      jornada: jPre,
-      temporada: tempAct,
-    });
     const titSp = primerT?.sponsor_nombre || primerT?.titulo || (esMiniMundo ? 'Mini Pretemporada' : 'Pretemporada');
-    toast(
-      terminoPretemporada
-        ? esMiniMundo
-          ? `Final de ${titSp} en vivo. Al terminar arrancan Torneo Clausura y PN J18 juntos.`
-          : `Final de ${titSp} en vivo. Al terminar pasa a la Jornada 1 Oficial.`
-        : `${titSp} · Fecha ${jPre}/${maxJPre} en vivo (90 min en 90 seg)`
-    );
+    if (partidosEnVivoPre.length > 0 && vivoPreRef) {
+      activarVivoEnPantallaMemoria({
+        partidos: partidosEnVivoPre,
+        tvCfg: vivoPreRef,
+        esPretemporada: true,
+        jornada: jPre,
+        temporada: tempAct,
+      });
+      toast(
+        terminoPretemporada
+          ? esMiniMundo
+            ? `Final de ${titSp} en vivo. Al terminar arrancan Torneo Clausura y PN J18 juntos.`
+            : `Final de ${titSp} en vivo. Al terminar pasa a la Jornada 1 Oficial.`
+          : `${titSp} · Fecha ${jPre}/${maxJPre} en vivo (90 min en 90 seg)`
+      );
+    } else {
+      await abrirSala(salaId);
+      toast(
+        terminoPretemporada
+          ? `${titSp} finalizada (cruces CPU vs. CPU resueltos directo a resultado final).`
+          : `${titSp} · Fecha ${jPre}/${maxJPre} resuelta a resultado final (sin clubes humanos en cancha).`
+      );
+    }
   } finally {
     if (!estaVivoEnPantallaActivo()) {
       await liberarCandadoAvanceSala(salaId);
@@ -20120,8 +20211,11 @@ function evaluarVencimientoFichajeFuturo(tr, ctx = {}) {
   // Si aún está explícitamente en una temporada futura, no ejecutar todavía
   if (tempLleg > temporadaActual) return false;
 
-  // Sin fecha/jornada/temporada explícita: se ejecuta en receso, Mini Pretemporada o ventana forzada
+  // Sin fecha/jornada/temporada explícita: si es una oferta ya aceptada/concretada, incorporar ahora; si no, en receso/Mini/ventana forzada.
   if (!fechaLleg && jorLleg === 0 && tempLleg === 0 && !marcadoMitad) {
+    if (tr._ofertaRef && String(tr._ofertaRef.estado || '').toUpperCase().match(/^(ACEPTADA|CONCRETADA)$/)) {
+      return true;
+    }
     return Boolean(esRecesoOMini || forzarTodosVentana || !ctx.soloVencidos);
   }
 
@@ -20218,13 +20312,60 @@ function resolverPorcentajeFichajeFuturo(tr) {
   return clampNum(Math.round(Number(raw || 100)), 1, 100);
 }
 
+function normalizarNombreJugadorClave(nombre) {
+  return String(nombre || '')
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ');
+}
+
+function buscarJugadorCatalogoMundialPorClave(nombreRaw, catIdRaw = null) {
+  const clubesCat = state.catalogo?.clubes?.length ? state.catalogo.clubes : catalogoMundialCache?.clubes || [];
+  if (!Array.isArray(clubesCat) || clubesCat.length === 0) return null;
+  const idBusq = catIdRaw ? String(catIdRaw) : '';
+  const nomNorm = normalizarNombreJugadorClave(nombreRaw);
+  if (!idBusq && !nomNorm) return null;
+  let matchNombre = null;
+  for (const clubCat of clubesCat) {
+    const listaJ = Array.isArray(clubCat?.jugadores) ? clubCat.jugadores : [];
+    for (const jCat of listaJ) {
+      if (!jCat) continue;
+      if (idBusq && String(jCat.id || '') === idBusq) {
+        return { jugador: jCat, club: clubCat };
+      }
+      if (!matchNombre && nomNorm && normalizarNombreJugadorClave(jCat.nombre) === nomNorm) {
+        matchNombre = { jugador: jCat, club: clubCat };
+      }
+    }
+  }
+  return matchNombre;
+}
+
+function esOfertaPendienteDeIncorporar(oferta) {
+  if (!oferta || typeof oferta !== 'object') return false;
+  const est = String(oferta.estado || '').toUpperCase();
+  if (est !== 'ACEPTADA' && est !== 'CONCRETADA') return false;
+  const condObj = oferta.condiciones_publicacion && typeof oferta.condiciones_publicacion === 'object' ? oferta.condiciones_publicacion : {};
+  const detObj = oferta.detalle && typeof oferta.detalle === 'object' ? oferta.detalle : {};
+  if (oferta.incorporado === true || condObj.incorporado === true || detObj.incorporado === true) return false;
+  return Boolean(oferta.club_ofertante_id && (oferta.jugador_id || oferta.jugador_nombre || condObj.nombre_jugador || detObj.nombre_jugador));
+}
+
 async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs = [], opciones = {}) {
   // Evitar consultas innecesarias a Supabase cuando la cola local ya está vacía o hay una corrida activa
   if (state._ejecutandoTraspasosLock) return 0;
+  const hayOfertasAceptadasLocal = Array.isArray(state.ofertas) && state.ofertas.some((o) => {
+    if (!esOfertaPendienteDeIncorporar(o)) return false;
+    const condExtra = state.sala?.config_competiciones?.condiciones_contrato_ofertas?.[o.id];
+    return !(condExtra && condExtra.incorporado === true);
+  });
   if (
     state.sala?.id === salaId &&
     obtenerTraspasosPendientesSala(state.sala).length === 0 &&
-    obtenerPrecontratosSala(state.sala).length === 0
+    obtenerPrecontratosSala(state.sala).length === 0 &&
+    !hayOfertasAceptadasLocal
   ) {
     return 0;
   }
@@ -20238,20 +20379,35 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
     : {};
   const pendientesRaw = Array.isArray(cfg.traspasos_pendientes) ? cfg.traspasos_pendientes : [];
   const precontratosRaw = Array.isArray(cfg.precontratos) ? cfg.precontratos : [];
-  if (pendientesRaw.length === 0 && precontratosRaw.length === 0) return 0;
-
-  // Fusionar precontratos que no figuren en traspasos_pendientes (sin duplicar, incluye jugadores con club de origen)
-  const clavesCola = new Set(
-    pendientesRaw
-      .filter((t) => t && t.jugador_id && (t.club_destino_id || t.club_comprador_id))
-      .map((t) => `${String(t.jugador_id)}::${String(t.club_destino_id || t.club_comprador_id)}`)
+  const condOfertasMap = cfg.condiciones_contrato_ofertas && typeof cfg.condiciones_contrato_ofertas === 'object'
+    ? { ...cfg.condiciones_contrato_ofertas }
+    : {};
+  const ofertasAceptadas = (Array.isArray(mundo.ofertas) ? mundo.ofertas : Array.isArray(state.ofertas) ? state.ofertas : []).filter(
+    (o) => esOfertaPendienteDeIncorporar(o) && !(condOfertasMap[o.id]?.incorporado === true)
   );
+  if (pendientesRaw.length === 0 && precontratosRaw.length === 0 && ofertasAceptadas.length === 0) return 0;
+
+  // Fusionar precontratos y ofertas aceptadas/cerradas que aún no figuren incorporadas (incluye catálogo extranjero y con club vendedor)
+  const clavesCola = new Set();
+  const registrarClaveCola = (id, nom, buyer) => {
+    if (!buyer) return;
+    if (id) clavesCola.add(`ID:${String(id)}::${String(buyer)}`);
+    const nn = normalizarNombreJugadorClave(nom);
+    if (nn) clavesCola.add(`NOM:${nn}::${String(buyer)}`);
+  };
+  for (const t of pendientesRaw) {
+    if (!t) continue;
+    registrarClaveCola(t.jugador_id || t.cat_jugador?.id, t.nombre_deseado || t.jugador_nombre || t.nombre || t.cat_jugador?.nombre, t.club_destino_id || t.club_comprador_id);
+  }
   const candidatos = pendientesRaw.slice();
   for (const pc of precontratosRaw) {
-    if (!pc || !pc.jugador_id || !pc.club_destino_id) continue;
-    const par = `${String(pc.jugador_id)}::${String(pc.club_destino_id)}`;
-    if (!clavesCola.has(par)) {
-      clavesCola.add(par);
+    if (!pc || !pc.club_destino_id) continue;
+    const nnPc = normalizarNombreJugadorClave(pc.nombre_deseado || pc.jugador_nombre || pc.nombre || pc.cat_jugador?.nombre);
+    const yaEnCola =
+      (pc.jugador_id && clavesCola.has(`ID:${String(pc.jugador_id)}::${String(pc.club_destino_id)}`)) ||
+      (nnPc && clavesCola.has(`NOM:${nnPc}::${String(pc.club_destino_id)}`));
+    if (!yaEnCola) {
+      registrarClaveCola(pc.jugador_id || pc.cat_jugador?.id, pc.nombre_deseado || pc.jugador_nombre || pc.nombre || pc.cat_jugador?.nombre, pc.club_destino_id);
       candidatos.push({
         ...pc,
         es_precontrato: true,
@@ -20260,6 +20416,52 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         club_vendedor_id: pc.club_vendedor_id ?? pc.club_origen_id ?? null,
         pago_procesado: pc.pago_procesado === true,
       });
+    }
+  }
+  for (const ofA of ofertasAceptadas) {
+    const condObj = ofA.condiciones_publicacion && typeof ofA.condiciones_publicacion === 'object' ? ofA.condiciones_publicacion : {};
+    const detObj = ofA.detalle && typeof ofA.detalle === 'object' ? ofA.detalle : {};
+    const extMeta = condOfertasMap[ofA.id] && typeof condOfertasMap[ofA.id] === 'object' ? condOfertasMap[ofA.id] : {};
+    const buyerIdOf = ofA.club_ofertante_id;
+    const nomOf = ofA.jugador_nombre || condObj.nombre_jugador || detObj.nombre_jugador || extMeta.nombre_jugador || '';
+    const nnOf = normalizarNombreJugadorClave(nomOf);
+    const yaEnColaOf =
+      (ofA.jugador_id && clavesCola.has(`ID:${String(ofA.jugador_id)}::${String(buyerIdOf)}`)) ||
+      (nnOf && clavesCola.has(`NOM:${nnOf}::${String(buyerIdOf)}`));
+    if (!yaEnColaOf) {
+      registrarClaveCola(ofA.jugador_id, nomOf, buyerIdOf);
+      candidatos.push({
+        id: `oferta_${ofA.id}`,
+        oferta_id: ofA.id,
+        tipo: String(ofA.jugador_id || '').startsWith('cat::') ? 'CATALOGO' : 'OFERTA',
+        jugador_id: ofA.jugador_id || null,
+        jugador_nombre: nomOf,
+        nombre_deseado: nomOf,
+        club_comprador_id: buyerIdOf,
+        club_destino_id: buyerIdOf,
+        club_vendedor_id: ofA.club_origen_id || null,
+        monto_total: Number(ofA.contraoferta_monto || ofA.monto_oferta || 0),
+        porcentaje_adquirido: Number(extMeta.porcentaje_pase ?? condObj.porcentaje_pase ?? detObj.porcentaje_pase ?? 100),
+        pago_procesado: String(ofA.estado || '').toUpperCase() === 'CONCRETADA' || extMeta.pago_procesado === true,
+        fecha_llegada: condObj.fecha_llegada || detObj.fecha_llegada || extMeta.fecha_llegada || null,
+        jornada_llegada: condObj.jornada_llegada || detObj.jornada_llegada || extMeta.jornada_llegada || 0,
+        temporada_llegada: condObj.temporada_llegada || detObj.temporada_llegada || extMeta.temporada_llegada || 0,
+        cat_jugador: condObj.cat_jugador || detObj.cat_jugador || null,
+        condiciones_publicacion: fusionarJsonObjetoSeguro(condObj, detObj),
+        _ofertaRef: ofA,
+      });
+    }
+  }
+
+  // Asegurar catálogo mundial cargado si algún candidato podría venir del extranjero
+  if (
+    (!state.catalogo?.clubes?.length && !catalogoMundialCache?.clubes?.length) &&
+    candidatos.some((c) => c && (c.tipo === 'CATALOGO' || c.cat_jugador || !c.jugador_id || !mundo.jugadores.some((j) => j.id === c.jugador_id)))
+  ) {
+    try {
+      await cargarCatalogoMundial();
+    } catch {
+      // continuar si el catálogo no está disponible
     }
   }
 
@@ -20282,6 +20484,21 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
 
   const clubMap = new Map(mundo.clubes.map((c) => [c.id, c]));
   const jugMap = new Map(mundo.jugadores.map((j) => [j.id, j]));
+  const jugPorNombre = new Map();
+  const jugPorNombreYClub = new Map();
+  const registrarJugadorIndice = (j) => {
+    if (!j) return;
+    const nn = normalizarNombreJugadorClave(j.nombre);
+    if (!nn) return;
+    if (!jugPorNombre.has(nn) || (jugPorNombre.get(nn)?.retirado && !j.retirado)) {
+      jugPorNombre.set(nn, j);
+    }
+    if (j.club_id && !j.retirado) {
+      jugPorNombreYClub.set(`${nn}::${String(j.club_id)}`, j);
+    }
+  };
+  for (const j of mundo.jugadores) registrarJugadorIndice(j);
+
   const dorsalesPorClub = new Map();
   for (const j of mundo.jugadores) {
     if (j.club_id && !j.retirado) {
@@ -20301,20 +20518,40 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
   const updatesJug = [];
   const nuevosJug = [];
   const movimientosNuevos = [];
+  const ofertasIncorporadas = [];
   const deltasPresupuesto = new Map();
   const directivaUpdates = new Map();
   const fichadosSet = new Set(Array.isArray(cfg.fichados_catalogo) ? cfg.fichados_catalogo : []);
   const ejecutadosSet = new Set(Array.isArray(cfg.fichajes_futuros_ejecutados) ? cfg.fichajes_futuros_ejecutados : []);
   const copropiedadesNext = cfg.copropiedades && typeof cfg.copropiedades === 'object' ? { ...cfg.copropiedades } : {};
   let cambioCoprop = false;
+  let cambioCondOfertas = false;
   const pendientesRestantes = [];
   const paresConsumidos = new Set();
+  const nombresConsumidos = new Set();
   let ejecutados = 0;
   let cambioCola = false;
 
   const sumarDeltaCaja = (cid, delta) => {
     if (!cid || !Number.isFinite(delta) || delta === 0) return;
     deltasPresupuesto.set(cid, (deltasPresupuesto.get(cid) || 0) + Math.round(delta));
+  };
+
+  const marcarOfertaIncorporada = (tr, buyerId) => {
+    const offerId = tr.oferta_id || tr._ofertaRef?.id || null;
+    if (!offerId) return;
+    const prevMeta = condOfertasMap[offerId] && typeof condOfertasMap[offerId] === 'object' ? condOfertasMap[offerId] : {};
+    condOfertasMap[offerId] = {
+      ...prevMeta,
+      incorporado: true,
+      incorporado_en: new Date().toISOString(),
+      club_destino_id: buyerId,
+    };
+    cambioCondOfertas = true;
+    const ofObj = tr._ofertaRef || ofertasAceptadas.find((o) => String(o.id) === String(offerId));
+    if (ofObj) {
+      ofertasIncorporadas.push(ofObj);
+    }
   };
 
   for (const tr of candidatos) {
@@ -20324,9 +20561,13 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
     }
     const buyerId = tr.club_destino_id || tr.club_comprador_id;
     const claveIdemp = construirClaveIdempotenciaFichaje(tr);
+    const nomCandidato = String(tr.nombre_deseado || tr.jugador_nombre || tr.nombre || tr.cat_jugador?.nombre || '').trim();
+    const normNomCand = normalizarNombreJugadorClave(nomCandidato);
 
-    if (claveIdemp && ejecutadosSet.has(claveIdemp)) {
+    if (tr.incorporado === true || (claveIdemp && ejecutadosSet.has(claveIdemp))) {
       if (tr.jugador_id && buyerId) paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyerId)}`);
+      if (normNomCand && buyerId) nombresConsumidos.add(`${normNomCand}::${String(buyerId)}`);
+      marcarOfertaIncorporada(tr, buyerId);
       cambioCola = true;
       continue;
     }
@@ -20348,113 +20589,45 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
     const pagoYaProcesado = tr.pago_procesado === true;
     const persTr = PERSONALIDADES[tr.personalidad_deseada] ? tr.personalidad_deseada : null;
 
-    if (tr.tipo === 'CATALOGO' && tr.cat_jugador) {
-      const catJ = tr.cat_jugador;
-      if (catJ.id && fichadosSet.has(catJ.id)) {
-        // Idempotencia: no duplicar jugador de catálogo ya incorporado
+    // 1) Buscar jugador existente en public.jugadores por ID O por nombre normalizado sin tildes (ej. nicolas paz = nicolás paz)
+    let jugExistente = tr.jugador_id ? jugMap.get(tr.jugador_id) : null;
+    if ((!jugExistente || jugExistente.retirado) && normNomCand) {
+      const porNom = jugPorNombre.get(normNomCand);
+      if (porNom && !porNom.retirado) jugExistente = porNom;
+    }
+
+    // 2) Si ya existe en public.jugadores, actualizar club_id fusionando JSON sin pisar claves previas
+    if (jugExistente && !jugExistente.retirado) {
+      if (String(jugExistente.club_id || '') === String(buyer.id)) {
+        // Idempotencia: ya está en el club comprador; marcar incorporado: true sin volver a cobrar ni duplicar
+        tr.incorporado = true;
+        marcarOfertaIncorporada(tr, buyer.id);
         if (claveIdemp) ejecutadosSet.add(claveIdemp);
+        if (tr.jugador_id) paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
+        paresConsumidos.add(`${String(jugExistente.id)}::${String(buyer.id)}`);
+        if (normNomCand) nombresConsumidos.add(`${normNomCand}::${String(buyer.id)}`);
         cambioCola = true;
         continue;
       }
-      const nombreFinal = String(tr.nombre_deseado || catJ.nombre).trim() || catJ.nombre;
-      const dorsal = buscarDorsal(buyer.id, catJ.dorsal || 19);
-      const sec = generarAtributosSecundarios({ nombre: nombreFinal, posicion: catJ.posicion, media: catJ.media, dorsal });
-      const val = Number(catJ.valor || calcularValorJugador(catJ.media, catJ.edad));
-      const newId = uuid();
-      const persFinalCat = persTr || catJ.personalidad || asignarPersonalidadDefecto({ id: newId, nombre: nombreFinal, edad: catJ.edad, media: catJ.media });
-      const atrCatBase = {};
-      if (tr.condiciones_publicacion && typeof tr.condiciones_publicacion === 'object') {
-        atrCatBase.condiciones_publicacion = fusionarJsonObjetoSeguro({}, tr.condiciones_publicacion);
-      }
-      if (tr.afecto_clubes && typeof tr.afecto_clubes === 'object') {
-        atrCatBase.afecto_clubes = fusionarJsonObjetoSeguro({}, tr.afecto_clubes);
-      }
-      if (pctAdq < 100) atrCatBase.porcentaje_pase = pctAdq;
-      nuevosJug.push({
-        id: newId,
-        sala_id: salaId,
-        club_id: buyer.id,
-        nombre: nombreFinal,
-        nacionalidad: catJ.nacionalidad || catJ._pais || tr.pais || 'Argentina',
-        posicion: catJ.posicion,
-        edad: catJ.edad,
-        media: catJ.media,
-        potencial: catJ.potencial || catJ.media,
-        valor: val,
-        dorsal,
-        titular: false,
-        en_mercado: false,
-        es_canterano: false,
-        retirado: false,
-        pedir_continuidad: false,
-        velocidad: catJ.velocidad ?? sec.velocidad,
-        altura: catJ.altura ?? sec.altura,
-        tecnica: catJ.tecnica ?? sec.tecnica,
-        forma: 4,
-        animo: 4,
-        salario: Number(tr.salario || calcularSalarioEsperado(catJ.media, catJ.edad)),
-        anios_contrato: clampNum(Number(tr.anios_contrato || 3), 1, 4),
-        minutos_temporada: 0,
-        personalidad: persFinalCat,
-        max_ranuras_virtud: calcularMaxRanurasVirtud({ id: newId, media: catJ.media, potencial: catJ.potencial || catJ.media }),
-        virtudes: Array.isArray(catJ.virtudes) ? catJ.virtudes : [],
-        clausula_rescision: Math.max(100000, Number(tr.clausula_rescision || calcularClausulaDefecto(val, catJ.media))),
-        ...(Object.keys(atrCatBase).length > 0 ? { atributos: atrCatBase } : {}),
-      });
-      if (!pagoYaProcesado && montoTotalTr > 0) {
-        sumarDeltaCaja(buyer.id, -montoTotalTr);
-        movimientosNuevos.push(
-          crearMovimiento(
-            salaId,
-            buyer.id,
-            temporadaActual,
-            'FICHAJE',
-            `Fichaje programado incorporado: ${nombreFinal}${pctAdq < 100 ? ` (${pctAdq}%)` : ''}`,
-            -montoTotalTr
-          )
-        );
-      }
-      if (catJ.id) fichadosSet.add(catJ.id);
-      if (claveIdemp) ejecutadosSet.add(claveIdemp);
-      cambioCola = true;
-      ejecutados++;
-      if (buyer.id === state.miClubId) recargarNotifs.push(`Fichaje incorporado: llegó ${nombreFinal}.`);
-    } else if (tr.jugador_id) {
-      // Procesa por igual agentes libres (club_vendedor_id == null) y jugadores con club de origen (club_vendedor_id != null)
-      const jug = jugMap.get(tr.jugador_id);
-      if (!jug || jug.retirado) {
-        if (claveIdemp) ejecutadosSet.add(claveIdemp);
-        paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
-        cambioCola = true;
-        continue;
-      }
-      if (String(jug.club_id || '') === String(buyer.id)) {
-        // Idempotencia: el jugador ya pertenece al club comprador; solo limpiar marca de pendiente sin volver a cobrar
-        if (claveIdemp) ejecutadosSet.add(claveIdemp);
-        paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
-        cambioCola = true;
-        continue;
-      }
-      const vendedorId = tr.club_vendedor_id ?? tr.club_origen_id ?? jug.club_id ?? null;
+      const vendedorId = tr.club_vendedor_id ?? tr.club_origen_id ?? jugExistente.club_id ?? null;
       const origenClub = vendedorId ? clubMap.get(vendedorId) : null;
       const esClasicoRival = Boolean(origenClub && esPartidoClasico(buyer, origenClub));
       const exDt = evaluarExigenciaDtClub(buyer);
-      const cumplioExDt = Boolean(exDt && exDt.pos === jug.posicion && !exDt.cumplida);
-      const nombreFinal = String(tr.nombre_deseado || jug.nombre).trim() || jug.nombre;
-      const dorsal = buscarDorsal(buyer.id, jug.dorsal || 19);
+      const cumplioExDt = Boolean(exDt && exDt.pos === jugExistente.posicion && !exDt.cumplida);
+      const nombreFinal = String(tr.nombre_deseado || jugExistente.nombre).trim() || jugExistente.nombre;
+      const dorsal = buscarDorsal(buyer.id, jugExistente.dorsal || 19);
 
-      // Fusión segura de JSON existentes (condiciones_publicacion y afecto_clubes) sin pisar claves previas
-      const atrBase = jug.atributos && typeof jug.atributos === 'object' ? { ...jug.atributos } : {};
+      const atrBase = jugExistente.atributos && typeof jugExistente.atributos === 'object' ? { ...jugExistente.atributos } : {};
       const condPrev =
-        jug.condiciones_publicacion && typeof jug.condiciones_publicacion === 'object'
-          ? jug.condiciones_publicacion
+        jugExistente.condiciones_publicacion && typeof jugExistente.condiciones_publicacion === 'object'
+          ? jugExistente.condiciones_publicacion
           : atrBase.condiciones_publicacion;
       const condFusionada = fusionarJsonObjetoSeguro(condPrev, tr.condiciones_publicacion);
       const tieneCond = Object.keys(condFusionada).length > 0;
 
       const afectoPrev =
-        jug.afecto_clubes && typeof jug.afecto_clubes === 'object'
-          ? jug.afecto_clubes
+        jugExistente.afecto_clubes && typeof jugExistente.afecto_clubes === 'object'
+          ? jugExistente.afecto_clubes
           : atrBase.afecto_clubes;
       const afectoFusionado = fusionarJsonObjetoSeguro(afectoPrev, tr.afecto_clubes);
       if (esClasicoRival) {
@@ -20463,11 +20636,10 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
       }
       const tieneAfecto = Object.keys(afectoFusionado).length > 0;
 
-      // Actualizar porcentaje/copropiedad en config_competiciones sin pisar otras entradas
       if (pctAdq < 100 && vendedorId && String(vendedorId) !== String(buyer.id)) {
-        copropiedadesNext[jug.id] = {
-          ...(copropiedadesNext[jug.id] && typeof copropiedadesNext[jug.id] === 'object' ? copropiedadesNext[jug.id] : {}),
-          jugador_id: jug.id,
+        copropiedadesNext[jugExistente.id] = {
+          ...(copropiedadesNext[jugExistente.id] && typeof copropiedadesNext[jugExistente.id] === 'object' ? copropiedadesNext[jugExistente.id] : {}),
+          jugador_id: jugExistente.id,
           jugador_nombre: nombreFinal,
           club_federativo_id: buyer.id,
           socio_id: vendedorId,
@@ -20475,8 +20647,8 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
           pct_socio: 100 - pctAdq,
         };
         cambioCoprop = true;
-      } else if (pctAdq >= 100 && copropiedadesNext[jug.id]) {
-        delete copropiedadesNext[jug.id];
+      } else if (pctAdq >= 100 && copropiedadesNext[jugExistente.id]) {
+        delete copropiedadesNext[jugExistente.id];
         cambioCoprop = true;
       }
 
@@ -20485,6 +20657,7 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         ...(tieneCond ? { condiciones_publicacion: condFusionada } : {}),
         ...(tieneAfecto ? { afecto_clubes: afectoFusionado } : {}),
         porcentaje_pase: pctAdq,
+        incorporado: true,
         ...(pctAdq < 100 && vendedorId && String(vendedorId) !== String(buyer.id)
           ? {
               copropiedad: {
@@ -20498,7 +20671,7 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
       };
 
       const updJug = {
-        id: jug.id,
+        id: jugExistente.id,
         club_id: buyer.id,
         en_mercado: false,
         titular: false,
@@ -20507,15 +20680,14 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         dorsal,
         forma: 4,
         animo: 4,
-        salario: Number(tr.salario || calcularSalarioEsperado(jug.media, jug.edad)),
+        salario: Number(tr.salario || calcularSalarioEsperado(jugExistente.media, jugExistente.edad)),
         anios_contrato: clampNum(Number(tr.anios_contrato || 3), 1, 4),
         minutos_temporada: 0,
-        clausula_rescision: Math.max(100000, Number(tr.clausula_rescision || calcularClausulaDefecto(jug.valor, jug.media))),
+        clausula_rescision: Math.max(100000, Number(tr.clausula_rescision || calcularClausulaDefecto(jugExistente.valor, jugExistente.media))),
         atributos: nextAtr,
       };
       if (persTr) updJug.personalidad = persTr;
 
-      // Liquidar pago únicamente si NO estaba previamente debitado (pago_procesado !== true)
       if (!pagoYaProcesado && montoTotalTr > 0) {
         sumarDeltaCaja(buyer.id, -montoTotalTr);
         movimientosNuevos.push(
@@ -20533,7 +20705,7 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
           if (typeof liquidarCopropiedadSiCorresponde === 'function' && pctAdq >= 100) {
             try {
               const liq = await liquidarCopropiedadSiCorresponde({
-                jugadorId: jug.id,
+                jugadorId: jugExistente.id,
                 jugadorNombre: nombreFinal,
                 clubVendedorId: origenClub.id,
                 clubCompradorId: buyer.id,
@@ -20544,8 +20716,8 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
                 clubMap,
               });
               montoVendedor = Number(liq?.montoVendedor ?? montoTotalTr);
-              if (liq?.limpioCopropiedad && copropiedadesNext[jug.id]) {
-                delete copropiedadesNext[jug.id];
+              if (liq?.limpioCopropiedad && copropiedadesNext[jugExistente.id]) {
+                delete copropiedadesNext[jugExistente.id];
                 cambioCoprop = true;
               }
             } catch {
@@ -20572,19 +20744,24 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         const dirB = directivaUpdates.get(buyer.id) || obtenerDirectivaPresidente(buyer);
         const dirNext = {
           ...dirB,
-          ...(persTr ? { personalidades_jugadores: { ...(dirB.personalidades_jugadores || {}), [jug.id]: persTr } } : {}),
-          ...(esClasicoRival ? { afectos_jugadores: { ...(dirB.afectos_jugadores || {}), [jug.id]: -65 } } : {}),
-          ...(cumplioExDt ? { dt_exigencia: { pos: jug.posicion, cumplida: true }, enojo_dt: 0 } : {}),
+          ...(persTr ? { personalidades_jugadores: { ...(dirB.personalidades_jugadores || {}), [jugExistente.id]: persTr } } : {}),
+          ...(esClasicoRival ? { afectos_jugadores: { ...(dirB.afectos_jugadores || {}), [jugExistente.id]: -65 } } : {}),
+          ...(cumplioExDt ? { dt_exigencia: { pos: jugExistente.posicion, cumplida: true }, enojo_dt: 0 } : {}),
         };
         buyer.directiva_presidente = dirNext;
         directivaUpdates.set(buyer.id, dirNext);
       }
 
       updatesJug.push(updJug);
-      jug.club_id = buyer.id;
-      jug.atributos = nextAtr;
+      jugExistente.club_id = buyer.id;
+      jugExistente.atributos = nextAtr;
+      registrarJugadorIndice(jugExistente);
+      tr.incorporado = true;
+      marcarOfertaIncorporada(tr, buyer.id);
       if (claveIdemp) ejecutadosSet.add(claveIdemp);
-      paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
+      if (tr.jugador_id) paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
+      paresConsumidos.add(`${String(jugExistente.id)}::${String(buyer.id)}`);
+      if (normNomCand) nombresConsumidos.add(`${normNomCand}::${String(buyer.id)}`);
       cambioCola = true;
       ejecutados++;
       if (buyer.id === state.miClubId) {
@@ -20594,13 +20771,121 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
             : `Fichaje incorporado: llegó ${nombreFinal}${origenClub ? ` (desde ${origenClub.nombre})` : ''} a tu plantel.`
         );
       }
+      continue;
+    }
+
+    // 3) Si NO existía en public.jugadores: buscar en cat_jugador o catalogo_mundial.json (por ID o nombre sin tildes) y crear fila real
+    let catJ = tr.cat_jugador || null;
+    let catClubOrigen = null;
+    if (!catJ) {
+      const halladoCat = buscarJugadorCatalogoMundialPorClave(nomCandidato, tr.jugador_id);
+      if (halladoCat?.jugador) {
+        catJ = halladoCat.jugador;
+        catClubOrigen = halladoCat.club || null;
+      }
+    }
+    if (catJ) {
+      const nombreFinal = String(tr.nombre_deseado || catJ.nombre || nomCandidato).trim() || catJ.nombre;
+      const normFinal = normalizarNombreJugadorClave(nombreFinal);
+      // Evitar duplicados por nombre normalizado + club comprador
+      if (normFinal && jugPorNombreYClub.has(`${normFinal}::${String(buyer.id)}`)) {
+        tr.incorporado = true;
+        marcarOfertaIncorporada(tr, buyer.id);
+        if (catJ.id) fichadosSet.add(catJ.id);
+        if (claveIdemp) ejecutadosSet.add(claveIdemp);
+        if (normNomCand) nombresConsumidos.add(`${normNomCand}::${String(buyer.id)}`);
+        cambioCola = true;
+        continue;
+      }
+      const dorsal = buscarDorsal(buyer.id, catJ.dorsal || 19);
+      const mediaVal = Math.max(40, Number(catJ.media || 70));
+      const edadVal = Math.max(15, Number(catJ.edad || 22));
+      const sec = generarAtributosSecundarios({ nombre: nombreFinal, posicion: catJ.posicion || 'MC', media: mediaVal, dorsal });
+      const val = Number(catJ.valor || calcularValorJugador(mediaVal, edadVal));
+      const newId = uuid();
+      const persFinalCat = persTr || catJ.personalidad || asignarPersonalidadDefecto({ id: newId, nombre: nombreFinal, edad: edadVal, media: mediaVal });
+      const atrCatBase = {
+        incorporado: true,
+        origen_catalogo_id: catJ.id || null,
+        club_origen_catalogo: catClubOrigen?.nombre || tr.club_vendedor_nombre || null,
+      };
+      if (tr.condiciones_publicacion && typeof tr.condiciones_publicacion === 'object') {
+        atrCatBase.condiciones_publicacion = fusionarJsonObjetoSeguro({}, tr.condiciones_publicacion);
+      }
+      if (tr.afecto_clubes && typeof tr.afecto_clubes === 'object') {
+        atrCatBase.afecto_clubes = fusionarJsonObjetoSeguro({}, tr.afecto_clubes);
+      }
+      if (pctAdq < 100) atrCatBase.porcentaje_pase = pctAdq;
+      const filaNueva = {
+        id: newId,
+        sala_id: salaId,
+        club_id: buyer.id,
+        nombre: nombreFinal,
+        nacionalidad: catJ.nacionalidad || catJ._pais || catClubOrigen?.pais || tr.pais || 'Argentina',
+        posicion: catJ.posicion || 'MC',
+        edad: edadVal,
+        media: mediaVal,
+        potencial: Number(catJ.potencial || mediaVal),
+        valor: val,
+        dorsal,
+        titular: false,
+        en_mercado: false,
+        es_canterano: false,
+        retirado: false,
+        pedir_continuidad: false,
+        velocidad: catJ.velocidad ?? sec.velocidad,
+        altura: catJ.altura ?? sec.altura,
+        tecnica: catJ.tecnica ?? sec.tecnica,
+        forma: 4,
+        animo: 4,
+        salario: Number(tr.salario || calcularSalarioEsperado(mediaVal, edadVal)),
+        anios_contrato: clampNum(Number(tr.anios_contrato || 3), 1, 4),
+        minutos_temporada: 0,
+        personalidad: persFinalCat,
+        max_ranuras_virtud: calcularMaxRanurasVirtud({ id: newId, media: mediaVal, potencial: catJ.potencial || mediaVal }),
+        virtudes: Array.isArray(catJ.virtudes) ? catJ.virtudes : [],
+        clausula_rescision: Math.max(100000, Number(tr.clausula_rescision || calcularClausulaDefecto(val, mediaVal))),
+        atributos: atrCatBase,
+      };
+      nuevosJug.push(filaNueva);
+      registrarJugadorIndice(filaNueva);
+      if (!pagoYaProcesado && montoTotalTr > 0) {
+        sumarDeltaCaja(buyer.id, -montoTotalTr);
+        movimientosNuevos.push(
+          crearMovimiento(
+            salaId,
+            buyer.id,
+            temporadaActual,
+            'FICHAJE',
+            `Fichaje programado incorporado: ${nombreFinal}${pctAdq < 100 ? ` (${pctAdq}%)` : ''}`,
+            -montoTotalTr
+          )
+        );
+      }
+      tr.incorporado = true;
+      marcarOfertaIncorporada(tr, buyer.id);
+      if (catJ.id) fichadosSet.add(catJ.id);
+      if (claveIdemp) ejecutadosSet.add(claveIdemp);
+      if (tr.jugador_id) paresConsumidos.add(`${String(tr.jugador_id)}::${String(buyer.id)}`);
+      if (normFinal) nombresConsumidos.add(`${normFinal}::${String(buyer.id)}`);
+      cambioCola = true;
+      ejecutados++;
+      if (buyer.id === state.miClubId) recargarNotifs.push(`Fichaje incorporado: llegó ${nombreFinal}.`);
+    } else if (pendientesRaw.includes(tr)) {
+      // Conservar si no se encontró todavía ni en DB ni en catálogo (evitar pérdida silenciosa)
+      pendientesRestantes.push(tr);
     }
   }
 
   const precontratosRestantes = precontratosRaw.filter((pc) => {
-    if (!pc || !pc.jugador_id || !pc.club_destino_id) return false;
-    const par = `${String(pc.jugador_id)}::${String(pc.club_destino_id)}`;
-    return !paresConsumidos.has(par);
+    if (!pc || !pc.club_destino_id) return false;
+    if (pc.incorporado === true) return false;
+    const par = pc.jugador_id ? `${String(pc.jugador_id)}::${String(pc.club_destino_id)}` : '';
+    const nnPc = normalizarNombreJugadorClave(pc.nombre_deseado || pc.jugador_nombre || pc.nombre || pc.cat_jugador?.nombre);
+    const parNom = nnPc ? `${nnPc}::${String(pc.club_destino_id)}` : '';
+    if (par && paresConsumidos.has(par)) return false;
+    if (parNom && nombresConsumidos.has(parNom)) return false;
+    return true;
   });
   if (precontratosRestantes.length !== precontratosRaw.length) cambioCola = true;
 
@@ -20624,11 +20909,24 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
   if (movimientosNuevos.length > 0) await db.insertar('movimientos_financieros', movimientosNuevos);
   if (updatesJug.length > 0) await db.actualizarLote('jugadores', updatesJug);
   if (nuevosJug.length > 0) await db.insertar('jugadores', nuevosJug);
-  if (cambioCola || cambioCoprop || updatesJug.length > 0 || nuevosJug.length > 0) {
+  for (const ofInc of ofertasIncorporadas) {
+    try {
+      const { payload: patchInc } = filtrarPayloadOfertaMercadoPorColumnasReales(
+        tablaOfertasRemota || 'ofertas_mercado',
+        { estado: 'CONCRETADA', incorporado: true },
+        { filaOriginal: ofInc, extrasBase: { incorporado: true } }
+      );
+      await db.actualizarPorId('ofertas_mercado', ofInc.id, patchInc, salaId);
+    } catch {
+      // No bloquear la incorporación si la columna opcional no está en caché
+    }
+  }
+  if (cambioCola || cambioCoprop || cambioCondOfertas || updatesJug.length > 0 || nuevosJug.length > 0) {
     cfg.traspasos_pendientes = pendientesRestantes;
     cfg.precontratos = precontratosRestantes;
     cfg.fichados_catalogo = Array.from(fichadosSet);
     cfg.fichajes_futuros_ejecutados = Array.from(ejecutadosSet).slice(-500);
+    if (cambioCondOfertas) cfg.condiciones_contrato_ofertas = condOfertasMap;
     if (cambioCoprop) cfg.copropiedades = copropiedadesNext;
     if (state.sala?.id === salaId) state.sala.config_competiciones = cfg;
     await db.actualizarPorId('salas', salaId, { config_competiciones: cfg });
@@ -22884,9 +23182,16 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
       // no bloquear apertura de sala si falla persistencia de actas
     }
   }
-  // Verificar fichajes futuros y precontratos vencidos (libres y con club de origen) al abrir la sala
+  // Verificar fichajes futuros, precontratos y ofertas aceptadas/cerradas sin incorporar al abrir la sala
   if (!desdeRealtime && state.sala.fase_estado !== 'LOBBY') {
-    if (obtenerTraspasosPendientesSala(state.sala).length > 0 || obtenerPrecontratosSala(state.sala).length > 0) {
+    const hayOfertasAceptadasApertura = Array.isArray(state.ofertas) && state.ofertas.some((o) =>
+      esOfertaPendienteDeIncorporar(o) && !(state.sala?.config_competiciones?.condiciones_contrato_ofertas?.[o.id]?.incorporado === true)
+    );
+    if (
+      obtenerTraspasosPendientesSala(state.sala).length > 0 ||
+      obtenerPrecontratosSala(state.sala).length > 0 ||
+      hayOfertasAceptadasApertura
+    ) {
       try {
         const ejecApertura = await ejecutarTraspasosVentana(salaId, 'Apertura de Sala', [], {
           soloVencidos: true,
@@ -28972,24 +29277,32 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   let cambioConfigVivo = false;
   let vivoOfiObjLocal = null;
   let jornadaJugadaLocal = jornadaActual || 1;
+  const partidosHumanosVivo = filtrarPartidosConHumanosParaVivo(actualizadosPartidos, mundoPost.clubes);
   if (recargarUI) {
     jornadaJugadaLocal = loteFinalSim[0]?.jornada || jornadaActual || 1;
     cfgSalaAct.horario_proxima_fecha = null;
-    const nowMsOfi = Date.now();
-    vivoOfiObjLocal = {
-      id: uuid(),
-      activa: true,
-      es_pretemporada: false,
-      temporada: mundoPost.sala.temporada_actual,
-      jornada: jornadaJugadaLocal,
-      minuto_inicial: 0,
-      inicio_ms: nowMsOfi,
-      iniciada_en_ms: nowMsOfi,
-      duracion_ms: 90000,
-      partido_ids: actualizadosPartidos.map((p) => String(p.id)),
-    };
-    cfgSalaAct.vivo_actual = vivoOfiObjLocal;
-    cfgSalaAct.transmision_vivo = vivoOfiObjLocal;
+    if (partidosHumanosVivo.length > 0) {
+      const nowMsOfi = Date.now();
+      vivoOfiObjLocal = {
+        id: uuid(),
+        activa: true,
+        es_pretemporada: false,
+        temporada: mundoPost.sala.temporada_actual,
+        jornada: jornadaJugadaLocal,
+        minuto_inicial: 0,
+        inicio_ms: nowMsOfi,
+        iniciada_en_ms: nowMsOfi,
+        duracion_ms: 90000,
+        partido_ids: partidosHumanosVivo.map((p) => String(p.id)),
+      };
+      cfgSalaAct.vivo_actual = vivoOfiObjLocal;
+      cfgSalaAct.transmision_vivo = vivoOfiObjLocal;
+    } else {
+      // Sin clubes humanos en esta fecha: resolver CPU vs. CPU directo a resultado final sin modo en vivo
+      vivoOfiObjLocal = null;
+      cfgSalaAct.vivo_actual = null;
+      cfgSalaAct.transmision_vivo = null;
+    }
     cfgSalaAct.avanzando_lock_hasta = null;
     mundoPost.sala.config_competiciones = cfgSalaAct;
     cambioConfigVivo = true;
@@ -29028,9 +29341,8 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     actualizacionSalaConfirmada = true;
   }
 
-  // Fuente única de verdad en memoria: abrir el vivo INMEDIATAMENTE con los partidos recién simulados,
-  // sin esperar a ofertas, eventos, Fecha FIFA ni refetches que puedan pisar el estado.
-  if (recargarUI && vivoOfiObjLocal) {
+  // Fuente única de verdad en memoria: abrir el vivo INMEDIATAMENTE solo con los partidos que involucran clubes humanos.
+  if (recargarUI) {
     const porIdAct = new Map(actualizadosPartidos.map((p) => [String(p.id), p]));
     state.partidos = (Array.isArray(state.partidos) ? state.partidos : []).map((p) =>
       p && porIdAct.has(String(p.id)) ? porIdAct.get(String(p.id)) : p
@@ -29040,13 +29352,18 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       ...(partidosPendientesTotales.length === 0 ? { fase_estado: 'FIN_TEMPORADA' } : { jornada_actual: siguienteJornada, fase_estado: 'EN_CURSO' }),
       config_competiciones: cfgSalaAct,
     };
-    activarVivoEnPantallaMemoria({
-      partidos: actualizadosPartidos,
-      tvCfg: vivoOfiObjLocal,
-      esPretemporada: false,
-      jornada: jornadaJugadaLocal,
-      temporada: mundoPost.sala.temporada_actual,
-    });
+    if (vivoOfiObjLocal && partidosHumanosVivo.length > 0) {
+      activarVivoEnPantallaMemoria({
+        partidos: partidosHumanosVivo,
+        tvCfg: vivoOfiObjLocal,
+        esPretemporada: false,
+        jornada: jornadaJugadaLocal,
+        temporada: mundoPost.sala.temporada_actual,
+      });
+    } else {
+      state.vivoEnPantalla = null;
+      toast(`Fecha ${jornadaJugadaLocal} resuelta a resultado final (sin clubes humanos en cancha).`);
+    }
   }
 
   // 3. Resolver ofertas simultáneas (Libres/CPU) y expirar ofertas Humano vs Humano tras 2 fechas
@@ -29069,9 +29386,13 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       mundoPost.partidos,
       mundoPost.competiciones
     );
+    const hayOfertasAceptadasPost = Array.isArray(mundoPost.ofertas) && mundoPost.ofertas.some((o) =>
+      esOfertaPendienteDeIncorporar(o) && !(mundoPost.sala?.config_competiciones?.condiciones_contrato_ofertas?.[o.id]?.incorporado === true)
+    );
     if (
       obtenerTraspasosPendientesSala(mundoPost.sala).length > 0 ||
-      obtenerPrecontratosSala(mundoPost.sala).length > 0
+      obtenerPrecontratosSala(mundoPost.sala).length > 0 ||
+      hayOfertasAceptadasPost
     ) {
       const etiquetaTr = miniPretemporadaRecienAbierta
         ? `Apertura Mini Pretemporada T${Number(mundoPost.sala.temporada_actual || 1)}`
@@ -34442,6 +34763,88 @@ async function firmarPatrocinio(ofertaId) {
 // ============================================================================
 // ACCIONES DE TÁCTICA Y ALINEACIÓN
 // ============================================================================
+function etiquetaCortaGrupoPlantel(grupo) {
+  const g = String(grupo || '').toUpperCase();
+  if (g === 'TITULAR') return 'Titulares';
+  if (g === 'CONVOCADO') return 'Suplentes';
+  return 'Reserva';
+}
+
+function obtenerContextoGruposPlantel(club) {
+  const plantel = state.jugadores
+    .filter((x) => x.club_id === club.id && !x.retirado)
+    .map(normalizarAtributosJugador);
+  const dir = obtenerDirectivaPresidente(club);
+  const gruposMap = { ...(dir.grupos_plantel && typeof dir.grupos_plantel === 'object' ? dir.grupos_plantel : {}) };
+  const noTitularesOrd = plantel
+    .filter((x) => !x.titular && !esJugadorCedidoAFilial(x.id, club))
+    .slice()
+    .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
+  const convDefaultSet = new Set(noTitularesOrd.slice(0, CUPO_CONVOCADOS_BANCO).map((x) => x.id));
+  return { plantel, dir, gruposMap, convDefaultSet };
+}
+
+async function moverJugadorTacticaGrupo(jugadorId, nuevoGrupo) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  if (!club || !jugadorId) return false;
+  const target = String(nuevoGrupo || '').toUpperCase();
+  if (!['TITULAR', 'CONVOCADO', 'RESERVA'].includes(target)) return false;
+
+  const { plantel, dir, gruposMap, convDefaultSet } = obtenerContextoGruposPlantel(club);
+  const jug = plantel.find((x) => x.id === jugadorId);
+  if (!jug) return false;
+
+  const grupoActual = obtenerGrupoPlantelJugador(jug, club, convDefaultSet);
+  if (grupoActual === target) return true;
+
+  const conteoTit = plantel.filter((x) => obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'TITULAR').length;
+  const conteoSup = plantel.filter((x) => obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'CONVOCADO').length;
+
+  if (target === 'TITULAR' && conteoTit >= CUPO_TITULARES_MAX) {
+    toast(`Límite alcanzado: ya tenés ${CUPO_TITULARES_MAX} Titulares. Bajá uno o usá el intercambio rápido.`, 'error');
+    return false;
+  }
+  if (target === 'CONVOCADO' && conteoSup >= CUPO_CONVOCADOS_BANCO) {
+    toast(`Cupo completo: ya tenés ${CUPO_CONVOCADOS_BANCO} Suplentes. Liberá un lugar o usá el intercambio rápido.`, 'error');
+    return false;
+  }
+
+  const prevDir = club.directiva_presidente;
+  const idxLocal = state.jugadores.findIndex((x) => x.id === jugadorId);
+  const prevJug = idxLocal !== -1 ? state.jugadores[idxLocal] : null;
+  const esTitularNuevo = target === 'TITULAR';
+
+  gruposMap[jugadorId] = target;
+  const nextDir = { ...dir, grupos_plantel: gruposMap };
+
+  club.directiva_presidente = nextDir;
+  if (idxLocal !== -1) {
+    state.jugadores[idxLocal] = {
+      ...state.jugadores[idxLocal],
+      titular: esTitularNuevo,
+      grupo_plantel: target,
+    };
+  }
+  if (state.tacticaSeleccionadoId === jugadorId) {
+    state.tacticaSeleccionadoId = null;
+  }
+  renderTactica();
+
+  try {
+    await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir });
+    await db.actualizarPorId('jugadores', jugadorId, { titular: esTitularNuevo });
+    toast(`${jug.nombre} → ${etiquetaCortaGrupoPlantel(target)}`);
+    return true;
+  } catch (err) {
+    club.directiva_presidente = prevDir;
+    if (idxLocal !== -1 && prevJug) state.jugadores[idxLocal] = prevJug;
+    renderTactica();
+    console.error('Error al mover jugador de grupo:', err);
+    toast(`No se pudo mover a ${jug.nombre}: ${err?.message || 'reintentá'}`, 'error');
+    return false;
+  }
+}
+
 async function intercambiarTitularSuplente(jugadorId) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
   if (!club) return;
@@ -34460,21 +34863,64 @@ async function intercambiarTitularSuplente(jugadorId) {
     return;
   }
 
-  const otro = state.jugadores.find((j) => j.id === state.tacticaSeleccionadoId && j.club_id === club.id);
+  const otro = state.jugadores.find((j) => j.id === state.tacticaSeleccionadoId && j.club_id === club.id && !j.retirado);
   if (!otro) {
     state.tacticaSeleccionadoId = null;
     renderTactica();
     return;
   }
 
-  if (otro.titular !== jug.titular) {
-    await db.actualizarLote('jugadores', [
-      { id: otro.id, titular: !otro.titular },
-      { id: jug.id, titular: !jug.titular },
-    ]);
+  const { dir, gruposMap, convDefaultSet } = obtenerContextoGruposPlantel(club);
+  const grupoJug = obtenerGrupoPlantelJugador(jug, club, convDefaultSet);
+  const grupoOtro = obtenerGrupoPlantelJugador(otro, club, convDefaultSet);
+
+  if (grupoOtro !== grupoJug) {
+    const prevDir = club.directiva_presidente;
+    const idxOtro = state.jugadores.findIndex((x) => x.id === otro.id);
+    const idxJug = state.jugadores.findIndex((x) => x.id === jug.id);
+    const prevOtro = idxOtro !== -1 ? state.jugadores[idxOtro] : null;
+    const prevJug = idxJug !== -1 ? state.jugadores[idxJug] : null;
+
+    const titularOtroNuevo = grupoJug === 'TITULAR';
+    const titularJugNuevo = grupoOtro === 'TITULAR';
+
+    gruposMap[otro.id] = grupoJug;
+    gruposMap[jug.id] = grupoOtro;
+    const nextDir = { ...dir, grupos_plantel: gruposMap };
+
+    club.directiva_presidente = nextDir;
+    if (idxOtro !== -1) {
+      state.jugadores[idxOtro] = {
+        ...state.jugadores[idxOtro],
+        titular: titularOtroNuevo,
+        grupo_plantel: grupoJug,
+      };
+    }
+    if (idxJug !== -1) {
+      state.jugadores[idxJug] = {
+        ...state.jugadores[idxJug],
+        titular: titularJugNuevo,
+        grupo_plantel: grupoOtro,
+      };
+    }
     state.tacticaSeleccionadoId = null;
-    await abrirSala(state.sala.id);
-    toast(`Cambio realizado: ${jug.titular ? otro.nombre : jug.nombre} entra al XI`);
+    renderTactica();
+
+    try {
+      await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir });
+      await db.actualizarLote('jugadores', [
+        { id: otro.id, titular: titularOtroNuevo },
+        { id: jug.id, titular: titularJugNuevo },
+      ]);
+      toast(`Intercambio: ${otro.nombre} → ${etiquetaCortaGrupoPlantel(grupoJug)} · ${jug.nombre} → ${etiquetaCortaGrupoPlantel(grupoOtro)}`);
+    } catch (err) {
+      club.directiva_presidente = prevDir;
+      if (idxOtro !== -1 && prevOtro) state.jugadores[idxOtro] = prevOtro;
+      if (idxJug !== -1 && prevJug) state.jugadores[idxJug] = prevJug;
+      renderTactica();
+      console.error('Error al intercambiar jugadores:', err);
+      toast(`No se pudo guardar el intercambio: ${err?.message || 'reintentá'}`, 'error');
+    }
   } else {
     state.tacticaSeleccionadoId = jug.id;
     renderTactica();
@@ -39898,11 +40344,18 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
     .map(normalizarAtributosJugador)
     .sort((a, b) => ordenPos[a.posicion] - ordenPos[b.posicion] || b.media - a.media);
 
-  const titulares = jugadoresClub.filter((j) => j.titular).slice(0, 11);
-  const suplentes = jugadoresClub.filter((j) => !titulares.some((t) => t.id === j.id));
+  const { convDefaultSet } = obtenerContextoGruposPlantel(club);
+  const grupoJugadorMap = new Map();
+  jugadoresClub.forEach((j) => {
+    grupoJugadorMap.set(j.id, obtenerGrupoPlantelJugador(j, club, convDefaultSet));
+  });
+
+  const titulares = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'TITULAR');
+  const suplentes = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'CONVOCADO');
+  const reserva = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'RESERVA');
 
   // Asignar los 11 titulares a las 11 coordenadas de la formación respetando posiciones
-  const disponibles = titulares.slice();
+  const disponibles = titulares.slice(0, 11);
   const nodosCancha = form.coords.map((coord) => {
     let idx = disponibles.findIndex((j) => j.posicion === coord.pos);
     if (idx === -1) idx = 0;
@@ -39912,6 +40365,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
 
   const selId = state.tacticaSeleccionadoId;
   const jugSel = jugadoresClub.find((j) => j.id === selId);
+  const grupoSel = jugSel ? grupoJugadorMap.get(jugSel.id) || 'RESERVA' : null;
 
   const colorPrim = club.colores?.camiseta?.primario || '#10b981';
   const colorSec = club.colores?.camiseta?.secundario || '#ffffff';
@@ -39924,18 +40378,35 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
   const jugadoresCampoBp = jugadoresClub
     .filter((j) => j.posicion !== 'POR')
     .sort((a, b) => Number(b.titular) - Number(a.titular) || b.tecnica - a.tecnica || b.media - a.media);
-  const sinergiasRoles = evaluarSinergiasRolesXI(titulares, bal.estiloKey);
+  const sinergiasRoles = evaluarSinergiasRolesXI(titulares.slice(0, 11), bal.estiloKey);
   const exigDtTac = evaluarExigenciaDtClub(club);
   const dtFormMatch = bal.entrenador.formacion_preferida === bal.formKey;
   const persDtTac = PERSONALIDADES[bal.entrenador.personalidad] || PERSONALIDADES.PROFESIONAL;
 
   const capTacId = bal.liderazgoCapitan?.capitan?.id || null;
 
-  const renderFilaTactica = (j, esTitular) => {
+  const destinosDirectosPorGrupo = {
+    TITULAR: [
+      { destino: 'CONVOCADO', label: '→ Suplentes', cls: 'bg-sky-600/20 hover:bg-sky-600/35 border-sky-500/40 text-sky-200' },
+      { destino: 'RESERVA', label: '→ Reserva', cls: 'bg-panel hover:bg-slate-700 border-white/15 text-slate-200' },
+    ],
+    CONVOCADO: [
+      { destino: 'TITULAR', label: '→ Titulares', cls: 'bg-emerald-600/20 hover:bg-emerald-600/35 border-emerald-500/40 text-emerald-200' },
+      { destino: 'RESERVA', label: '→ Reserva', cls: 'bg-panel hover:bg-slate-700 border-white/15 text-slate-200' },
+    ],
+    RESERVA: [
+      { destino: 'TITULAR', label: '→ Titulares', cls: 'bg-emerald-600/20 hover:bg-emerald-600/35 border-emerald-500/40 text-emerald-200' },
+      { destino: 'CONVOCADO', label: '→ Suplentes', cls: 'bg-sky-600/20 hover:bg-sky-600/35 border-sky-500/40 text-sky-200' },
+    ],
+  };
+
+  const renderFilaTactica = (j, grupo) => {
+    const esTitular = grupo === 'TITULAR';
     const fArrow = indicadorFlechaEstado(j.forma, 'forma');
     const aArrow = indicadorFlechaEstado(j.animo, 'animo');
     const tieneCont = Boolean(j.pedir_continuidad || continuidadSet.has(j.id));
     const lesTac = obtenerLesionJugador(j.id);
+    const suspTac = typeof obtenerSuspensionJugador === 'function' ? obtenerSuspensionJugador(j.id) : null;
     const compRolTac = evaluarCompatibilidadRolJugador(j, bal.estiloKey);
     const esCapTac = Boolean(j.es_capitan || (capTacId && j.id === capTacId));
     const rolColorTac =
@@ -39944,30 +40415,62 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
         : compRolTac.etiqueta === 'Compatible'
         ? 'text-sky-300'
         : 'text-amber-300';
+    const destinos = destinosDirectosPorGrupo[grupo] || [];
+    const edadTxt = Number(j.edad || 0) > 0 ? `${Math.round(Number(j.edad))}a` : '—';
+    const isSelFila = j.id === selId;
     return `
-      <div class="flex items-center gap-1.5">
-        <button data-tac-jug="${esc(j.id)}" class="btn-tac-swap flex-1 min-h-[46px] px-3 py-2 rounded-xl border ${
-          j.id === selId ? 'bg-emerald-500/20 border-emerald-400' : esTitular ? 'bg-panel/70 border-white/5 hover:bg-panel' : 'bg-canvas/70 border-white/5 hover:bg-panel'
-        } flex items-center justify-between text-left transition-colors min-w-0">
-          <div class="min-w-0">
-            <div class="flex items-center gap-2 min-w-0">
-              <span class="font-mono text-xs font-bold w-8 shrink-0 ${esTitular ? 'text-emerald-400' : 'text-slate-400'}">${j.posicion}</span>
-              ${esCapTac ? '<span title="Capitán" class="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 font-mono text-[10px] font-extrabold leading-none shrink-0">C</span>' : ''}
-              <span class="text-sm font-medium ${esTitular ? 'text-white' : 'text-slate-200'} truncate">${esc(j.nombre)}</span>
-              ${lesTac ? `<span class="text-[10px] font-semibold text-rose-400 shrink-0">· Lesión ${lesTac.fechas}f</span>` : ''}
-              ${tieneCont ? `<span class="text-[10px] font-semibold text-amber-300 shrink-0">· Continuidad</span>` : ''}
+      <div class="rounded-xl border ${
+        isSelFila
+          ? 'bg-emerald-500/15 border-emerald-400'
+          : esTitular
+          ? 'bg-panel/70 border-white/10'
+          : 'bg-canvas/70 border-white/5'
+      } p-2 space-y-1.5 transition-colors">
+        <div class="flex items-center gap-1.5">
+          <button
+            type="button"
+            data-tac-jug="${esc(j.id)}"
+            title="Tocá dos jugadores de distintos grupos para intercambiarlos"
+            class="btn-tac-swap flex-1 min-h-[44px] px-1.5 py-1 rounded-lg hover:bg-white/5 flex items-center justify-between gap-2 text-left transition-colors min-w-0"
+          >
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="font-mono text-xs font-bold w-8 shrink-0 ${esTitular ? 'text-emerald-400' : grupo === 'CONVOCADO' ? 'text-sky-300' : 'text-slate-400'}">${j.posicion}</span>
+                ${esCapTac ? '<span title="Capitán" class="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 font-mono text-[10px] font-extrabold leading-none shrink-0">C</span>' : ''}
+                <span class="text-sm font-medium ${esTitular ? 'text-white' : 'text-slate-200'} truncate">${esc(j.nombre)}</span>
+                <span class="font-mono text-[11px] text-slate-400 shrink-0 tabular-nums">${edadTxt}</span>
+              </div>
+              <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-9 mt-0.5 text-[10px] tabular-nums">
+                <span title="Forma física: ${esc(fArrow.etiqueta)}" class="font-mono font-bold ${fArrow.color}">F${fArrow.simbolo}</span>
+                <span title="Estado de ánimo: ${esc(aArrow.etiqueta)}" class="font-mono font-bold ${aArrow.color}">A${aArrow.simbolo}</span>
+                ${lesTac ? `<span class="font-semibold text-rose-400">Lesión ${lesTac.fechas}f</span>` : ''}
+                ${suspTac ? `<span class="font-semibold text-amber-300">Susp. ${suspTac.fechas}f</span>` : ''}
+                ${!lesTac && !suspTac ? `<span class="text-emerald-400/90">Apto</span>` : ''}
+                ${tieneCont ? `<span class="font-semibold text-amber-300">· Continuidad</span>` : ''}
+                <span class="${rolColorTac} truncate">${esc(compRolTac.rol.nombre)}</span>
+              </div>
             </div>
-            <p class="text-[10px] ${rolColorTac} pl-10 truncate">${esc(compRolTac.rol.nombre)} · ${esc(compRolTac.etiqueta)}</p>
-          </div>
-          <div class="flex items-center gap-2.5 shrink-0 tabular-nums">
-            <span title="Forma física: ${esc(fArrow.etiqueta)}" class="font-mono text-xs font-bold ${fArrow.color}">F${fArrow.simbolo}</span>
-            <span title="Estado de ánimo: ${esc(aArrow.etiqueta)}" class="font-mono text-xs font-bold ${aArrow.color}">A${aArrow.simbolo}</span>
-            <span class="font-mono text-sm font-bold ${esTitular ? 'text-white' : 'text-slate-300'} w-6 text-right">${j.media}</span>
-          </div>
-        </button>
-        <button data-ficha-id="${esc(j.id)}" title="Editar rol, capitán, nombre o ver ficha" class="btn-abrir-ficha-tac min-w-[46px] min-h-[46px] px-2 rounded-xl bg-panel hover:bg-slate-700 border border-white/10 text-[11px] font-semibold text-slate-300 hover:text-white shrink-0">
-          Ficha
-        </button>
+            <div class="flex flex-col items-end shrink-0 tabular-nums">
+              <span class="text-[9px] uppercase tracking-wide text-slate-500 leading-none">MED</span>
+              <span class="font-mono text-sm font-bold ${esTitular ? 'text-white' : 'text-slate-200'}">${j.media}</span>
+            </div>
+          </button>
+          <button type="button" data-ficha-id="${esc(j.id)}" title="Editar rol, capitán, nombre o ver ficha" class="btn-abrir-ficha-tac min-w-[44px] min-h-[44px] px-2 rounded-lg bg-panel hover:bg-slate-700 border border-white/10 text-[11px] font-semibold text-slate-300 hover:text-white shrink-0">
+            Ficha
+          </button>
+        </div>
+        <div class="grid grid-cols-2 gap-1.5">
+          ${destinos
+            .map(
+              (d) => `<button
+                type="button"
+                data-tac-jug="${esc(j.id)}"
+                data-tac-destino="${d.destino}"
+                class="btn-tac-mover min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${d.cls}"
+              >${d.label}</button>`
+            )
+            .join('')}
+        </div>
       </div>`;
   };
 
@@ -40239,33 +40742,58 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
           </div>
         </section>
 
-        <!-- Columna Derecha: Asignación de Titulares y Suplentes -->
+        <!-- Columna Derecha: Asignación en 3 bloques (Titulares, Suplentes, Reserva) -->
         <section class="lg:col-span-6 space-y-4">
           ${
             jugSel
               ? `<div class="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-500/40 flex items-center justify-between gap-2 text-xs">
                   <span class="text-emerald-200">
-                    Seleccionado: <strong>${esc(jugSel.nombre)}</strong> (${jugSel.titular ? 'Titular' : 'Suplente'}). Toca otro jugador para intercambiarlos.
+                    Seleccionado: <strong>${esc(jugSel.nombre)}</strong> (${esc(etiquetaCortaGrupoPlantel(grupoSel))}). Tocá otro jugador de otro grupo para intercambiarlos.
                   </span>
-                  <button id="btn-cancelar-sel-tac" class="px-2.5 py-1 rounded-lg bg-panel text-slate-200">Cancelar</button>
+                  <button id="btn-cancelar-sel-tac" type="button" class="px-2.5 py-1 rounded-lg bg-panel text-slate-200 shrink-0">Cancelar</button>
                 </div>`
-              : ''
+              : `<p class="text-[11px] text-slate-400 px-1">Mové en un toque con los botones directos o tocá dos jugadores de distintos grupos para intercambiarlos.</p>`
           }
 
-          <div class="p-4 rounded-2xl bg-surface border border-white/10 space-y-2.5">
+          <div class="p-4 rounded-2xl bg-surface border border-emerald-500/25 space-y-2.5">
             <div class="flex items-center justify-between">
-              <h3 class="text-xs font-semibold text-emerald-400">Titulares (${titulares.length}/11)</h3>
-              <span class="text-[11px] text-slate-400">F: Forma · A: Ánimo</span>
+              <h3 class="text-sm font-bold text-emerald-400">Titulares</h3>
+              <span class="font-mono text-xs font-semibold text-emerald-300 tabular-nums">${titulares.length}/${CUPO_TITULARES_MAX}</span>
             </div>
-            <div class="space-y-1.5">
-              ${titulares.map((j) => renderFilaTactica(j, true)).join('')}
+            <div class="space-y-2">
+              ${
+                titulares.length > 0
+                  ? titulares.map((j) => renderFilaTactica(j, 'TITULAR')).join('')
+                  : '<p class="text-xs text-slate-400 py-2">Sin jugadores asignados a Titulares.</p>'
+              }
+            </div>
+          </div>
+
+          <div class="p-4 rounded-2xl bg-surface border border-sky-500/25 space-y-2.5">
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-bold text-sky-300">Suplentes</h3>
+              <span class="font-mono text-xs font-semibold text-sky-200 tabular-nums">${suplentes.length}/${CUPO_CONVOCADOS_BANCO}</span>
+            </div>
+            <div class="space-y-2">
+              ${
+                suplentes.length > 0
+                  ? suplentes.map((j) => renderFilaTactica(j, 'CONVOCADO')).join('')
+                  : '<p class="text-xs text-slate-400 py-2">Sin jugadores asignados a Suplentes.</p>'
+              }
             </div>
           </div>
 
           <div class="p-4 rounded-2xl bg-surface border border-white/10 space-y-2.5">
-            <h3 class="text-xs font-semibold text-slate-400">Banco de Suplentes (${suplentes.length})</h3>
-            <div class="space-y-1.5">
-              ${suplentes.map((j) => renderFilaTactica(j, false)).join('')}
+            <div class="flex items-center justify-between">
+              <h3 class="text-sm font-bold text-slate-200">Reserva</h3>
+              <span class="font-mono text-xs font-semibold text-slate-400 tabular-nums">${reserva.length}</span>
+            </div>
+            <div class="space-y-2">
+              ${
+                reserva.length > 0
+                  ? reserva.map((j) => renderFilaTactica(j, 'RESERVA')).join('')
+                  : '<p class="text-xs text-slate-400 py-2">Sin jugadores asignados a Reserva.</p>'
+              }
             </div>
           </div>
         </section>
@@ -40353,6 +40881,15 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
   document.querySelectorAll('.btn-tac-swap').forEach((b) => {
     b.onclick = () => {
       if (b.dataset.tacJug) intercambiarTitularSuplente(b.dataset.tacJug);
+    };
+  });
+
+  document.querySelectorAll('.btn-tac-mover').forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const jugId = b.dataset.tacJug;
+      const destino = b.dataset.tacDestino;
+      if (jugId && destino) moverJugadorTacticaGrupo(jugId, destino);
     };
   });
 
@@ -41494,7 +42031,7 @@ function renderCompeticiones() {
               ${renderInsigniaCapaHTML(estRes?.modo || 'LIVIANA')}
             </div>
             <p class="text-[11px] text-slate-400">
-              Actualizado al receso: <strong class="text-emerald-300">${esc(recesoResTxt)}</strong> · Juegan los de <span class="text-white">No convocados / Reserva</span> y juveniles &le;20 años no titulares.
+              Actualizado al receso: <strong class="text-emerald-300">${esc(recesoResTxt)}</strong> · Juegan los de <span class="text-white">Reserva</span> y juveniles &le;20 años no titulares.
             </p>
           </div>
           <div class="flex flex-wrap gap-1.5">
@@ -41525,7 +42062,7 @@ function renderCompeticiones() {
                      .join('')}
                  </div>
                </div>`
-            : `<p class="text-xs text-slate-400 p-3 rounded-xl bg-panel/50 border border-white/10">Asigná jugadores a <strong>No convocados / Reserva</strong> desde Plantel → Lista para sumar rodaje en Reserva.</p>`
+            : `<p class="text-xs text-slate-400 p-3 rounded-xl bg-panel/50 border border-white/10">Asigná jugadores a <strong>Reserva</strong> desde Plantel para sumar rodaje en Reserva.</p>`
         }
 
         <div class="rounded-xl bg-panel/50 border border-white/10 overflow-x-auto">
@@ -43662,9 +44199,9 @@ function renderPlantilla() {
 
     const gruposAbiertos = state.plantillaGruposAbiertos || { TITULAR: true, CONVOCADO: true, RESERVA: true };
     const bloquesConfig = [
-      { key: 'TITULAR', titulo: 'Titulares (11)', cupoTxt: `${totalTitularesPl}/${CUPO_TITULARES_MAX}`, colorBorde: 'border-emerald-500/35', colorTit: 'text-emerald-300' },
-      { key: 'CONVOCADO', titulo: 'Convocados (Banco)', cupoTxt: `${totalConvocadosPl}/${CUPO_CONVOCADOS_BANCO}`, colorBorde: 'border-sky-500/35', colorTit: 'text-sky-300' },
-      { key: 'RESERVA', titulo: 'No convocados / Reserva', cupoTxt: `${totalReservaPl}`, colorBorde: 'border-white/15', colorTit: 'text-slate-300' },
+      { key: 'TITULAR', titulo: 'Titulares', cupoTxt: `${totalTitularesPl}/${CUPO_TITULARES_MAX}`, colorBorde: 'border-emerald-500/35', colorTit: 'text-emerald-300' },
+      { key: 'CONVOCADO', titulo: 'Suplentes', cupoTxt: `${totalConvocadosPl}/${CUPO_CONVOCADOS_BANCO}`, colorBorde: 'border-sky-500/35', colorTit: 'text-sky-300' },
+      { key: 'RESERVA', titulo: 'Reserva', cupoTxt: `${totalReservaPl}`, colorBorde: 'border-white/15', colorTit: 'text-slate-300' },
     ];
 
     const renderFilaJugadorPl = (j) => {
@@ -43826,9 +44363,9 @@ function renderPlantilla() {
         <div class="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
           ${[
             { k: 'TODOS', l: `Todos (${jugadores.length})` },
-            { k: 'TITULAR', l: `Titulares (11)` },
-            { k: 'CONVOCADO', l: `Convocados (${totalConvocadosPl})` },
-            { k: 'RESERVA', l: `No convocados / Reserva (${totalReservaPl})` },
+            { k: 'TITULAR', l: `Titulares (${totalTitularesPl})` },
+            { k: 'CONVOCADO', l: `Suplentes (${totalConvocadosPl})` },
+            { k: 'RESERVA', l: `Reserva (${totalReservaPl})` },
           ]
             .map(
               (fg) => `<button type="button" data-pl-grupo="${fg.k}" class="btn-pl-grupo min-h-[34px] px-2.5 rounded-lg text-[11px] font-semibold shrink-0 whitespace-nowrap border transition-colors ${
@@ -44317,7 +44854,12 @@ function renderPlantilla() {
     b.onclick = () => {
       state.plantillaSubtab = b.dataset.plTab;
       if (state.plantillaSubtab === 'altas_cesiones' && state.sala?.id) {
-        const cantCola = obtenerTraspasosPendientesSala(state.sala).length + obtenerPrecontratosSala(state.sala).length;
+        const cantOfertasAcc = Array.isArray(state.ofertas)
+          ? state.ofertas.filter((o) =>
+              esOfertaPendienteDeIncorporar(o) && !(state.sala?.config_competiciones?.condiciones_contrato_ofertas?.[o.id]?.incorporado === true)
+            ).length
+          : 0;
+        const cantCola = obtenerTraspasosPendientesSala(state.sala).length + obtenerPrecontratosSala(state.sala).length + cantOfertasAcc;
         const altasKey = `${state.sala.id}|T${state.sala.temporada_actual}|J${state.sala.jornada_actual}|Q${cantCola}`;
         if (cantCola > 0 && state._altasCheckKey !== altasKey) {
           state._altasCheckKey = altasKey;
