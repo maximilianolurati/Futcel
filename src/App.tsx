@@ -573,6 +573,7 @@ export interface TraspasoPendienteResumen {
   media?: number;
   club_origen_id?: string | null;
   club_origen_nombre?: string | null;
+  club_vendedor_id?: string | null;
   club_destino_id?: string | null;
   club_comprador_id?: string | null;
   fecha_llegada?: string | null;
@@ -580,6 +581,7 @@ export interface TraspasoPendienteResumen {
   jornada_llegada?: number | null;
   es_mitad_temporada?: boolean;
   es_precontrato?: boolean;
+  pago_procesado?: boolean;
   tipo?: string | null;
   ventana_objetivo?: string | null;
   ventana_llegada?: string | null;
@@ -588,6 +590,10 @@ export interface TraspasoPendienteResumen {
   monto_total?: number;
   monto?: number;
   porcentaje_adquirido?: number;
+  pct_pase?: number | null;
+  porcentaje?: number | null;
+  condiciones_publicacion?: Record<string, unknown> | null;
+  afecto_clubes?: Record<string, number> | null;
   cat_jugador?: {
     id?: string;
     nombre?: string;
@@ -1634,6 +1640,18 @@ export interface ResumenInicioDatos {
   plantel_lista?: JugadorPlantelResumen[] | null;
   traspasos_pendientes?: TraspasoPendienteResumen[] | null;
   prestamos_salientes?: PrestamoSalienteResumen[] | null;
+  pujas_lista?: Array<{
+    id: string;
+    jugador_id?: string | null;
+    jugador_nombre?: string | null;
+    club_origen_id?: string | null;
+    club_ofertante_id?: string | null;
+    monto_oferta?: number | null;
+    contraoferta_monto?: number | null;
+    estado?: string | null;
+    tipo_objetivo?: string | null;
+    mensaje?: string | null;
+  }> | null;
   mercado_lista?: Array<{
     id: string;
     nombre: string;
@@ -3587,10 +3605,14 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
   const [mercadoBusquedaDebounced, setMercadoBusquedaDebounced] = useState<string>('');
   const [mercadoFiltroPos, setMercadoFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
   const [mercadoOrden, setMercadoOrden] = useState<'media_desc' | 'valor_asc' | 'edad_asc'>('media_desc');
-  const [mercadoSubtab, setMercadoSubtab] = useState<'todos' | 'libres'>('todos');
+  const [mercadoSubtab, setMercadoSubtab] = useState<'todos' | 'libres' | 'publicados' | 'pujas'>('todos');
   const [mercadoPagina, setMercadoPagina] = useState<number>(1);
   const presenciaVerificadaRef = useRef<Set<string>>(new Set());
   const avanceEnCursoRef = useRef<boolean>(false);
+  const avanceDiaRef = useRef<boolean>(false);
+  const [avanzandoDia, setAvanzandoDia] = useState<boolean>(false);
+  const [inscripcionPreActiva, setInscripcionPreActiva] = useState<string>('');
+  const [ofertaEmergente, setOfertaEmergente] = useState<OfertaEmergenteCardData | null>(null);
   const enviandoOfertaRef = useRef<boolean>(false);
   const clavesIdempotenciaRef = useRef<Record<string, string>>({});
   const respondiendoCorreoRef = useRef<Set<string>>(new Set());
@@ -3763,32 +3785,89 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
     return base.filter((j) => !j.club_id).length;
   }, [inicioDatos?.mercado_lista]);
 
-  const mercadoFiltradoMemo = useMemo(() => {
+  const publicadosCountMemo = useMemo(
+    () => (Array.isArray(inicioDatos?.publicados_mercado) ? inicioDatos.publicados_mercado.length : 0),
+    [inicioDatos?.publicados_mercado]
+  );
+
+  const pujasActivasMemo = useMemo(() => {
+    if (mercadoSubtab !== 'pujas') return [];
+    const base = Array.isArray(inicioDatos?.pujas_lista) ? inicioDatos.pujas_lista : [];
+    return base.filter((p) => {
+      const est = String(p?.estado || '').toUpperCase();
+      return est !== 'RECHAZADA' && est !== 'EXPIRADA' && est !== 'CANCELADA';
+    });
+  }, [inicioDatos?.pujas_lista, mercadoSubtab]);
+
+  const pujasCountMemo = useMemo(() => {
+    const base = Array.isArray(inicioDatos?.pujas_lista) ? inicioDatos.pujas_lista : [];
+    return base.filter((p) => {
+      const est = String(p?.estado || '').toUpperCase();
+      return est === 'PENDIENTE' || est === 'CONTRAOFERTA' || est === 'ACEPTADA';
+    }).length;
+  }, [inicioDatos?.pujas_lista]);
+
+  const publicadosFiltradosMemo = useMemo(() => {
+    if (mercadoSubtab !== 'publicados') return [];
+    const base = Array.isArray(inicioDatos?.publicados_mercado) ? inicioDatos.publicados_mercado : [];
+    const q = mercadoBusquedaDebounced.trim().toLowerCase();
+    if (!q) return base;
+    return base.filter((pub) =>
+      String((pub as { jugador_nombre?: string }).jugador_nombre || '').toLowerCase().includes(q)
+    );
+  }, [inicioDatos?.publicados_mercado, mercadoSubtab, mercadoBusquedaDebounced]);
+
+  const libresFiltradoMemo = useMemo(() => {
+    if (mercadoSubtab !== 'libres') return [];
     const base = Array.isArray(inicioDatos?.mercado_lista) ? inicioDatos.mercado_lista : [];
     const q = mercadoBusquedaDebounced.trim().toLowerCase();
-    const filtrados = base.filter((j) => {
-      if (mercadoSubtab === 'libres' && j.club_id) return false;
-      if (mercadoFiltroPos !== 'TODOS' && j.posicion !== mercadoFiltroPos) return false;
-      if (!q) return true;
-      return (
-        String(j.nombre || '').toLowerCase().includes(q) ||
-        String(j.club_nombre || '').toLowerCase().includes(q) ||
-        String(j.pais || '').toLowerCase().includes(q)
-      );
-    });
-    return filtrados.slice().sort((a, b) => {
-      if (mercadoOrden === 'valor_asc') return Number(a.valor || 0) - Number(b.valor || 0) || b.media - a.media;
-      if (mercadoOrden === 'edad_asc') return a.edad - b.edad || b.media - a.media;
-      return b.media - a.media || Number(a.valor || 0) - Number(b.valor || 0);
-    });
+    return base
+      .filter((j) => {
+        if (j.club_id) return false;
+        if (mercadoFiltroPos !== 'TODOS' && j.posicion !== mercadoFiltroPos) return false;
+        if (!q) return true;
+        return (
+          String(j.nombre || '').toLowerCase().includes(q) ||
+          String(j.club_nombre || '').toLowerCase().includes(q) ||
+          String(j.pais || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (mercadoOrden === 'valor_asc') return Number(a.valor || 0) - Number(b.valor || 0) || b.media - a.media;
+        if (mercadoOrden === 'edad_asc') return a.edad - b.edad || b.media - a.media;
+        return b.media - a.media || Number(a.valor || 0) - Number(b.valor || 0);
+      });
   }, [inicioDatos?.mercado_lista, mercadoSubtab, mercadoBusquedaDebounced, mercadoFiltroPos, mercadoOrden]);
 
+  const buscarFiltradoMemo = useMemo(() => {
+    if (mercadoSubtab !== 'todos') return [];
+    const base = Array.isArray(inicioDatos?.mercado_lista) ? inicioDatos.mercado_lista : [];
+    const q = mercadoBusquedaDebounced.trim().toLowerCase();
+    return base
+      .filter((j) => {
+        if (mercadoFiltroPos !== 'TODOS' && j.posicion !== mercadoFiltroPos) return false;
+        if (!q) return true;
+        return (
+          String(j.nombre || '').toLowerCase().includes(q) ||
+          String(j.club_nombre || '').toLowerCase().includes(q) ||
+          String(j.pais || '').toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => {
+        if (mercadoOrden === 'valor_asc') return Number(a.valor || 0) - Number(b.valor || 0) || b.media - a.media;
+        if (mercadoOrden === 'edad_asc') return a.edad - b.edad || b.media - a.media;
+        return b.media - a.media || Number(a.valor || 0) - Number(b.valor || 0);
+      });
+  }, [inicioDatos?.mercado_lista, mercadoSubtab, mercadoBusquedaDebounced, mercadoFiltroPos, mercadoOrden]);
+
+  const mercadoFiltradoMemo = mercadoSubtab === 'libres' ? libresFiltradoMemo : buscarFiltradoMemo;
   const totalPaginasMercado = Math.max(1, Math.ceil(mercadoFiltradoMemo.length / MERCADO_PAGE_SIZE));
   const paginaMercadoActual = Math.max(1, Math.min(mercadoPagina, totalPaginasMercado));
   const mercadoPaginaSlice = useMemo(() => {
+    if (mercadoSubtab !== 'todos' && mercadoSubtab !== 'libres') return [];
     const start = (paginaMercadoActual - 1) * MERCADO_PAGE_SIZE;
     return mercadoFiltradoMemo.slice(start, start + MERCADO_PAGE_SIZE);
-  }, [mercadoFiltradoMemo, paginaMercadoActual]);
+  }, [mercadoSubtab, mercadoFiltradoMemo, paginaMercadoActual]);
 
   const [vivoEnPantalla, setVivoEnPantalla] = useState<VivoEnPantallaEstado | null>(null);
   const vivoEnPantallaRef = useRef<VivoEnPantallaEstado | null>(null);
@@ -4114,16 +4193,69 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
               />
             </ErrorBoundary>
           ) : tab === 'resumen' ? (
-            <PanelInicioSeguro
-              datos={{
-                ...inicioDatos,
-                tabla_resumida: tablaPosicionesMemo,
-                promedios_tabla: promediosMemo,
-                estadisticas_torneo: estadisticasTorneoMemo,
-                correos_vestuario: correosLocal,
-              }}
-              usuarioEsAdminAprobado={usuarioEsAdminAprobado}
-            />
+            <div className="space-y-3">
+              <PanelInicioSeguro
+                datos={{
+                  ...inicioDatos,
+                  tabla_resumida: tablaPosicionesMemo,
+                  promedios_tabla: promediosMemo,
+                  estadisticas_torneo: estadisticasTorneoMemo,
+                  correos_vestuario: correosLocal,
+                }}
+                usuarioEsAdminAprobado={usuarioEsAdminAprobado}
+              />
+              {(() => {
+                const inicioExtra = inicioDatos as Record<string, unknown> | null;
+                const ventPre = estaEnVentanaEleccionPretemporada({
+                  fasePretemporada: inicioExtra?.pretemporada_activa ? 'ELECCION' : undefined,
+                  jornadasRestantesLiga: Number(inicioExtra?.jornadas_restantes_liga ?? 99),
+                  jornadasRestantesApertura: Number(inicioExtra?.jornadas_restantes_apertura ?? 99),
+                  miniPretemporadaHecha: Boolean(inicioExtra?.mini_pretemporada_hecha),
+                });
+                if (!ventPre.activa) return null;
+                return (
+                  <div className="mx-4 rounded-2xl border border-amber-500/35 bg-[#141d2b] p-4 space-y-2.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                          Inscripción abierta · {ventPre.motivo}
+                        </p>
+                        <h3 className="text-base font-bold text-white">
+                          Elegí tu competición de pretemporada
+                        </h3>
+                      </div>
+                      {inscripcionPreActiva ? (
+                        <span className="rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-2 py-0.5 text-[10px] font-bold text-emerald-200">
+                          Elegido ✓
+                        </span>
+                      ) : null}
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                      {OPCIONES_INSCRIPCION_PRETEMPORADA.map((op) => {
+                        const sel = inscripcionPreActiva === op.key;
+                        return (
+                          <button
+                            key={op.key}
+                            type="button"
+                            onClick={() => setInscripcionPreActiva(op.key)}
+                            className={`min-h-[40px] rounded-xl border px-3 text-left text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
+                              sel
+                                ? 'bg-emerald-600/25 border-emerald-400 text-emerald-100'
+                                : 'bg-black/25 hover:bg-white/5 border-white/10 text-slate-200'
+                            }`}
+                          >
+                            <span className="truncate">{op.nombre}</span>
+                            <span className="font-mono text-[10px] text-slate-400 shrink-0">
+                              {op.tipo === 'AMISTOSOS' ? 'Ajuste' : 'Copa'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
           ) : tab === 'plantilla' ? (
             <div className="p-4 space-y-3">
               <div className="flex gap-1 overflow-x-auto rounded-xl border border-white/10 bg-[#141d2b] p-1">
@@ -4445,14 +4577,14 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
               )}
             </div>
           ) : tab === 'mercado' ? (
-            <div className="p-4 space-y-2">
+            <div id="view-mercado" className="p-4 space-y-2">
               <div className="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick={() => startTransition(() => { setMercadoSubtab('todos'); setMercadoPagina(1); })}
                   className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${mercadoSubtab === 'todos' ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
                 >
-                  Todos
+                  Buscar
                 </button>
                 <button
                   type="button"
@@ -4461,61 +4593,111 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                 >
                   Libres ({libresCountMemo})
                 </button>
-                <input
-                  type="search"
-                  value={mercadoBusquedaInput}
-                  onChange={(e) => setMercadoBusquedaInput(e.target.value)}
-                  placeholder="Buscar futbolista, club o país..."
-                  className="min-h-[40px] px-3 rounded-xl bg-black/30 border border-white/15 text-xs text-white"
-                />
-                {(['TODOS', 'POR', 'DEF', 'MED', 'DEL'] as const).map((pos) => (
-                  <button
-                    key={pos}
-                    type="button"
-                    onClick={() => startTransition(() => { setMercadoFiltroPos(pos); setMercadoPagina(1); })}
-                    className={`px-2.5 py-1 rounded-lg text-xs ${mercadoFiltroPos === pos ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
-                  >
-                    {pos}
-                  </button>
-                ))}
                 <button
                   type="button"
-                  onClick={() => startTransition(() => { setMercadoOrden(mercadoOrden === 'media_desc' ? 'valor_asc' : 'media_desc'); setMercadoPagina(1); })}
+                  onClick={() => startTransition(() => { setMercadoSubtab('publicados'); setMercadoPagina(1); })}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${mercadoSubtab === 'publicados' ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
                 >
-                  {mercadoOrden}
-                </button>
-              </div>
-              <p className="text-xs text-slate-400">
-                Mostrando {mercadoPaginaSlice.length} de {mercadoFiltradoMemo.length} (Pág. {paginaMercadoActual}/{totalPaginasMercado})
-              </p>
-              <div className="space-y-1.5">
-                {mercadoPaginaSlice.map((mj) => {
-                  const ins = obtenerInsigniasCesionCoprop(mj);
-                  return (
-                    <div key={mj.id} className="rounded-lg bg-black/20 px-3 py-2 text-xs">
-                      <p className="font-semibold text-white">{mj.nombre} · {mj.posicion} · {mj.media}</p>
-                      {ins.cesionTexto ? <span className="mr-1.5 inline-block text-[10px] text-sky-300">{ins.cesionTexto}</span> : null}
-                      {ins.copropiedadTexto ? <span className="inline-block text-[10px] text-amber-300">{ins.copropiedadTexto}</span> : null}
-                    </div>
-                  );
-                })}
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  disabled={paginaMercadoActual <= 1}
-                  onClick={() => startTransition(() => setMercadoPagina((p) => Math.max(1, p - 1)))}
-                >
-                  Anterior
+                  Publicados ({publicadosCountMemo})
                 </button>
                 <button
                   type="button"
-                  disabled={paginaMercadoActual >= totalPaginasMercado}
-                  onClick={() => startTransition(() => setMercadoPagina((p) => Math.min(totalPaginasMercado, p + 1)))}
+                  onClick={() => startTransition(() => { setMercadoSubtab('pujas'); setMercadoPagina(1); })}
+                  className={`px-2.5 py-1 rounded-lg text-xs font-semibold ${mercadoSubtab === 'pujas' ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
                 >
-                  Siguiente
+                  Pujas{pujasCountMemo > 0 ? ` (${pujasCountMemo})` : ''}
                 </button>
               </div>
+              {mercadoSubtab === 'pujas' ? (
+                <div className="space-y-1.5">
+                  {pujasActivasMemo.length === 0 ? (
+                    <p className="text-xs text-slate-400">No hay pujas activas en este momento.</p>
+                  ) : (
+                    pujasActivasMemo.map((pj) => (
+                      <div key={pj.id} className="rounded-lg bg-black/20 px-3 py-2 text-xs flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="font-semibold text-white truncate">{pj.jugador_nombre || 'Futbolista'}</p>
+                          <p className="text-[11px] text-slate-400 truncate">{pj.estado || 'PENDIENTE'}{pj.mensaje ? ` · ${pj.mensaje}` : ''}</p>
+                        </div>
+                        <span className="font-mono font-bold text-emerald-400 tabular-nums shrink-0">
+                          ${Number(pj.contraoferta_monto ?? pj.monto_oferta ?? 0).toLocaleString('es-AR')}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : mercadoSubtab === 'publicados' ? (
+                <div className="space-y-1.5">
+                  {publicadosFiltradosMemo.length === 0 ? (
+                    <p className="text-xs text-slate-400">No hay futbolistas publicados actualmente.</p>
+                  ) : (
+                    publicadosFiltradosMemo.map((pub, idx) => (
+                      <div key={String((pub as { id?: string }).id || idx)} className="rounded-lg bg-black/20 px-3 py-2 text-xs">
+                        <p className="font-semibold text-white">{String((pub as { jugador_nombre?: string }).jugador_nombre || 'Publicación')}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="flex flex-wrap gap-2">
+                    <input
+                      type="search"
+                      value={mercadoBusquedaInput}
+                      onChange={(e) => setMercadoBusquedaInput(e.target.value)}
+                      placeholder="Buscar futbolista, club o país..."
+                      className="min-h-[40px] px-3 rounded-xl bg-black/30 border border-white/15 text-xs text-white"
+                    />
+                    {(['TODOS', 'POR', 'DEF', 'MED', 'DEL'] as const).map((pos) => (
+                      <button
+                        key={pos}
+                        type="button"
+                        onClick={() => startTransition(() => { setMercadoFiltroPos(pos); setMercadoPagina(1); })}
+                        className={`px-2.5 py-1 rounded-lg text-xs ${mercadoFiltroPos === pos ? 'bg-emerald-600 text-white' : 'bg-white/5 text-slate-300'}`}
+                      >
+                        {pos}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => startTransition(() => { setMercadoOrden(mercadoOrden === 'media_desc' ? 'valor_asc' : 'media_desc'); setMercadoPagina(1); })}
+                    >
+                      {mercadoOrden}
+                    </button>
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    Mostrando {mercadoPaginaSlice.length} de {mercadoFiltradoMemo.length} (Pág. {paginaMercadoActual}/{totalPaginasMercado})
+                  </p>
+                  <div className="space-y-1.5">
+                    {mercadoPaginaSlice.map((mj) => {
+                      const ins = obtenerInsigniasCesionCoprop(mj);
+                      return (
+                        <div key={mj.id} className="rounded-lg bg-black/20 px-3 py-2 text-xs">
+                          <p className="font-semibold text-white">{mj.nombre} · {mj.posicion} · {mj.media}</p>
+                          {ins.cesionTexto ? <span className="mr-1.5 inline-block text-[10px] text-sky-300">{ins.cesionTexto}</span> : null}
+                          {ins.copropiedadTexto ? <span className="inline-block text-[10px] text-amber-300">{ins.copropiedadTexto}</span> : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      disabled={paginaMercadoActual <= 1}
+                      onClick={() => startTransition(() => setMercadoPagina((p) => Math.max(1, p - 1)))}
+                    >
+                      Anterior
+                    </button>
+                    <button
+                      type="button"
+                      disabled={paginaMercadoActual >= totalPaginasMercado}
+                      onClick={() => startTransition(() => setMercadoPagina((p) => Math.min(totalPaginasMercado, p + 1)))}
+                    >
+                      Siguiente
+                    </button>
+                  </div>
+                </>
+              )}
               {avisoRedMercado ? <p className="text-xs text-rose-300">{avisoRedMercado}</p> : null}
               <button
                 type="button"
@@ -4531,8 +4713,22 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
               >
                 {enviandoOferta ? 'Enviando...' : 'Enviar oferta'}
               </button>
-              <button type="button" onClick={() => void ejecutarAvanceLocalProtegido(async () => {})}>
-                Avanzar
+              <button
+                type="button"
+                disabled={avanzandoDia}
+                onClick={async () => {
+                  if (avanceDiaRef.current) return;
+                  avanceDiaRef.current = true;
+                  setAvanzandoDia(true);
+                  try {
+                    await ejecutarAvanceLocalProtegido(async () => {});
+                  } finally {
+                    avanceDiaRef.current = false;
+                    setAvanzandoDia(false);
+                  }
+                }}
+              >
+                {avanzandoDia ? 'Avanzando...' : 'Avanzar +1 día virtual'}
               </button>
               <button type="button" onClick={() => void responderCorreoDTOptimista(correosLocal[0]?.id || '', 'ANIMAR')}>
                 Animar
@@ -4686,6 +4882,32 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
           </div>
         );
       })() : null}
+      {ofertaEmergente && !(vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario) ? (
+        <ModalOfertaEmergente
+          oferta={ofertaEmergente}
+          vivoActivo={Boolean(vivoEnPantallaRef.current && !vivoEnPantallaRef.current.cerradoPorUsuario)}
+          onAceptar={() => {
+            marcarOfertaVistaStorage(ofertaEmergente);
+            setOfertaEmergente(null);
+          }}
+          onRechazar={() => {
+            marcarOfertaVistaStorage(ofertaEmergente);
+            setOfertaEmergente(null);
+          }}
+          onIrANegociar={() => {
+            marcarOfertaVistaStorage(ofertaEmergente);
+            setOfertaEmergente(null);
+            startTransition(() => {
+              setTab('mercado');
+              setMercadoSubtab('pujas');
+            });
+          }}
+          onVerDespues={() => {
+            marcarOfertaVistaStorage(ofertaEmergente);
+            setOfertaEmergente(null);
+          }}
+        />
+      ) : null}
       {toastPresencia ? (
         <div
           role="status"
@@ -4904,4 +5126,401 @@ export function evaluarAperturaMiniPretemporada(params: {
 
   return { abrir: false, marcarHechaSinAbrir: false, motivo: 'PENDIENTE' };
 }
+
+export function fusionarJsonObjetoSeguro<T extends Record<string, unknown>>(
+  base?: T | null,
+  patch?: Partial<T> | Record<string, unknown> | null
+): Record<string, unknown> {
+  const b = base && typeof base === 'object' && !Array.isArray(base) ? base : {};
+  const p = patch && typeof patch === 'object' && !Array.isArray(patch) ? patch : {};
+  return { ...b, ...p };
+}
+
+export interface ResultadoAplicacionFichajeFuturo {
+  clubIdDestino: string;
+  clubVendedorId: string | null;
+  debeDebitarComprador: boolean;
+  montoDebito: number;
+  porcentajeAdquirido: number;
+  atributosActualizados: Record<string, unknown>;
+}
+
+export function prepararAplicacionFichajeFuturo(
+  tr: TraspasoPendienteResumen,
+  jugadorActual: {
+    club_id?: string | null;
+    atributos?: Record<string, unknown> | null;
+    condiciones_publicacion?: Record<string, unknown> | null;
+    afecto_clubes?: Record<string, number> | null;
+  }
+): ResultadoAplicacionFichajeFuturo | null {
+  const clubIdDestino = String(tr.club_destino_id || tr.club_comprador_id || '').trim();
+  if (!clubIdDestino) return null;
+  const clubVendedorId = (tr.club_vendedor_id ?? tr.club_origen_id ?? jugadorActual.club_id ?? null) || null;
+  const montoRaw = tr.monto_total ?? tr.monto ?? 0;
+  const montoDebito = Math.max(0, Math.round(Number(montoRaw || 0)));
+  const debeDebitarComprador = tr.pago_procesado !== true && montoDebito > 0;
+  const porcentajeAdquirido = Math.max(
+    1,
+    Math.min(100, Math.round(Number(tr.porcentaje_adquirido ?? tr.pct_pase ?? tr.porcentaje ?? 100)))
+  );
+
+  const atrBase =
+    jugadorActual.atributos && typeof jugadorActual.atributos === 'object'
+      ? { ...jugadorActual.atributos }
+      : {};
+  const condFusionada = fusionarJsonObjetoSeguro(
+    (jugadorActual.condiciones_publicacion ?? atrBase.condiciones_publicacion) as Record<string, unknown> | null,
+    tr.condiciones_publicacion ?? null
+  );
+  const afectoFusionado = fusionarJsonObjetoSeguro(
+    (jugadorActual.afecto_clubes ?? atrBase.afecto_clubes) as Record<string, unknown> | null,
+    tr.afecto_clubes ?? null
+  );
+
+  const atributosActualizados: Record<string, unknown> = {
+    ...atrBase,
+    ...(Object.keys(condFusionada).length > 0 ? { condiciones_publicacion: condFusionada } : {}),
+    ...(Object.keys(afectoFusionado).length > 0 ? { afecto_clubes: afectoFusionado } : {}),
+    porcentaje_pase: porcentajeAdquirido,
+    ...(porcentajeAdquirido < 100 && clubVendedorId && clubVendedorId !== clubIdDestino
+      ? {
+          copropiedad: {
+            club_federativo_id: clubIdDestino,
+            socio_id: clubVendedorId,
+            pct_federativo: porcentajeAdquirido,
+            pct_socio: 100 - porcentajeAdquirido,
+          },
+        }
+      : {}),
+  };
+
+  return {
+    clubIdDestino,
+    clubVendedorId,
+    debeDebitarComprador,
+    montoDebito,
+    porcentajeAdquirido,
+    atributosActualizados,
+  };
+}
+
+// ============================================================================
+// SEPARACIÓN PRETEMPORADA / LIGA, INSCRIPCIÓN DE PRETEMPORADA Y MODAL OFERTAS
+// ============================================================================
+
+export function hayPretemporadaOMiniPendiente(params: {
+  faseEstado?: string;
+  pretemporadaActiva?: boolean;
+  pretemporadaCompletada?: boolean;
+  pretemporadaFase?: string;
+  pretemporadaPartidos?: Array<{ jugado?: boolean } | null>;
+  miniPretemporadaActiva?: boolean;
+  miniPretemporadaCompletada?: boolean;
+  miniPretemporadaFase?: string;
+  miniPretemporadaPartidos?: Array<{ jugado?: boolean } | null>;
+}): boolean {
+  if (params.faseEstado && params.faseEstado !== 'EN_CURSO') return false;
+  if (
+    params.pretemporadaActiva &&
+    !params.pretemporadaCompletada &&
+    params.pretemporadaFase !== 'FINALIZADA'
+  ) {
+    return true;
+  }
+  if (
+    params.miniPretemporadaActiva &&
+    !params.miniPretemporadaCompletada &&
+    params.miniPretemporadaFase !== 'FINALIZADA'
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(params.pretemporadaPartidos) &&
+    params.pretemporadaPartidos.some((p) => p && !p.jugado)
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(params.miniPretemporadaPartidos) &&
+    params.miniPretemporadaPartidos.some((p) => p && !p.jugado)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export interface OpcionInscripcionPretemporada {
+  key: string;
+  nombre: string;
+  tipo: 'COPA' | 'AMISTOSOS';
+}
+
+export const OPCIONES_INSCRIPCION_PRETEMPORADA: OpcionInscripcionPretemporada[] = [
+  { key: 'COPA_INKORPO', nombre: 'Copa Inkorpo Servicios', tipo: 'COPA' },
+  { key: 'COPA_REPAIRALOT', nombre: 'Copa Repairalot', tipo: 'COPA' },
+  { key: 'COPA_LURATI', nombre: 'Copa Lurati Consultora', tipo: 'COPA' },
+  { key: 'COPA_CERCOS', nombre: 'Copa Cercos Banroso', tipo: 'COPA' },
+  { key: 'COPA_LIGA_REYES', nombre: 'Copa Liga de Reyes', tipo: 'COPA' },
+  { key: 'SOLO_AMISTOSOS', nombre: 'Solo amistosos de ajuste', tipo: 'AMISTOSOS' },
+];
+
+export function estaEnVentanaEleccionPretemporada(params: {
+  fasePretemporada?: string;
+  jornadasRestantesLiga?: number;
+  jornadasRestantesApertura?: number;
+  miniPretemporadaHecha?: boolean;
+}): { activa: boolean; tipo: 'INICIAL' | 'MINI' | null; motivo: string } {
+  if (params.fasePretemporada === 'ELECCION') {
+    return { activa: true, tipo: 'INICIAL', motivo: 'Pretemporada inicial' };
+  }
+  const jAp = Number(params.jornadasRestantesApertura ?? 99);
+  if (!params.miniPretemporadaHecha && jAp > 0 && jAp <= 2) {
+    return { activa: true, tipo: 'MINI', motivo: 'Mini Pretemporada de mitad de temporada' };
+  }
+  const jLiga = Number(params.jornadasRestantesLiga ?? 99);
+  if (jLiga > 0 && jLiga <= 2) {
+    return { activa: true, tipo: 'INICIAL', motivo: 'Próxima Pretemporada' };
+  }
+  return { activa: false, tipo: null, motivo: '' };
+}
+
+export function agruparHumanosPorInscripcionPretemporada<
+  T extends { id: string; es_humano?: boolean },
+>(
+  humanos: T[],
+  inscripciones: Record<string, { opcion?: string; nombre_torneo?: string } | undefined>
+): Array<{ key: string; nombre: string; tipo: 'COPA' | 'AMISTOSOS'; humanos: T[] }> {
+  const porKey = new Map<string, T[]>();
+  const sinEleccion: T[] = [];
+  for (const h of humanos) {
+    const ins = inscripciones[String(h.id)];
+    const rawKey = String(ins?.opcion || ins?.nombre_torneo || '').trim().toLowerCase();
+    const opt = OPCIONES_INSCRIPCION_PRETEMPORADA.find(
+      (o) => o.key.toLowerCase() === rawKey || o.nombre.toLowerCase() === rawKey
+    );
+    if (opt) {
+      if (!porKey.has(opt.key)) porKey.set(opt.key, []);
+      porKey.get(opt.key)!.push(h);
+    } else {
+      sinEleccion.push(h);
+    }
+  }
+  const grupos: Array<{ key: string; nombre: string; tipo: 'COPA' | 'AMISTOSOS'; humanos: T[] }> = [];
+  for (const [key, clubs] of porKey.entries()) {
+    const opt = OPCIONES_INSCRIPCION_PRETEMPORADA.find((o) => o.key === key)!;
+    grupos.push({ key: opt.key, nombre: opt.nombre, tipo: opt.tipo, humanos: clubs.slice() });
+  }
+  if (grupos.length === 0) {
+    const def = OPCIONES_INSCRIPCION_PRETEMPORADA[0];
+    return [{ key: def.key, nombre: def.nombre, tipo: def.tipo, humanos: sinEleccion.slice() }];
+  }
+  for (const h of sinEleccion) {
+    const target =
+      grupos
+        .filter((g) => g.tipo === 'COPA')
+        .sort((a, b) => b.humanos.length - a.humanos.length)[0] || grupos[0];
+    target.humanos.push(h);
+  }
+  return grupos;
+}
+
+export const OFERTAS_VISTAS_STORAGE_KEY = 'pcf2001_ofertas_vistas_v1';
+
+export interface OfertaEmergenteCardData {
+  id: string;
+  estado: string;
+  ultimo_emisor_club_id?: string | null;
+  club_contraparte_nombre: string;
+  club_contraparte_escudo_url?: string | null;
+  jugador_nombre: string;
+  jugador_posicion: string;
+  jugador_edad: number;
+  jugador_media: number;
+  tipo_operacion: 'Compra' | 'Copropiedad' | 'Préstamo' | 'Contraoferta';
+  monto: number;
+  porcentaje_pase: number;
+  rol_prometido?: string;
+  incentivos_texto?: string;
+  mensaje?: string;
+  es_venta: boolean;
+}
+
+export function construirClaveOfertaEmergente(
+  oferta: Pick<OfertaEmergenteCardData, 'id' | 'estado' | 'ultimo_emisor_club_id' | 'monto'>
+): string {
+  return `${oferta.id}:${oferta.estado}:${oferta.ultimo_emisor_club_id || ''}:${Number(oferta.monto || 0)}`;
+}
+
+export function estaOfertaVistaStorage(
+  oferta: Pick<OfertaEmergenteCardData, 'id' | 'estado' | 'ultimo_emisor_club_id' | 'monto'>
+): boolean {
+  const key = construirClaveOfertaEmergente(oferta);
+  if (!key || typeof localStorage === 'undefined') return false;
+  try {
+    const raw = localStorage.getItem(OFERTAS_VISTAS_STORAGE_KEY);
+    if (!raw) return false;
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) && arr.includes(key);
+  } catch {
+    return false;
+  }
+}
+
+export function marcarOfertaVistaStorage(
+  oferta: Pick<OfertaEmergenteCardData, 'id' | 'estado' | 'ultimo_emisor_club_id' | 'monto'>
+): void {
+  const key = construirClaveOfertaEmergente(oferta);
+  if (!key || typeof localStorage === 'undefined') return;
+  try {
+    const raw = localStorage.getItem(OFERTAS_VISTAS_STORAGE_KEY);
+    const prev = raw ? JSON.parse(raw) : [];
+    const set = new Set<string>(Array.isArray(prev) ? prev.map(String) : []);
+    set.add(key);
+    localStorage.setItem(OFERTAS_VISTAS_STORAGE_KEY, JSON.stringify(Array.from(set).slice(-300)));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function ModalOfertaEmergente({
+  oferta,
+  vivoActivo,
+  onAceptar,
+  onRechazar,
+  onIrANegociar,
+  onVerDespues,
+}: {
+  oferta: OfertaEmergenteCardData;
+  vivoActivo?: boolean;
+  onAceptar: () => void;
+  onRechazar: () => void;
+  onIrANegociar: () => void;
+  onVerDespues: () => void;
+}) {
+  if (vivoActivo) return null;
+  const badgeCls =
+    oferta.tipo_operacion === 'Contraoferta'
+      ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+      : oferta.tipo_operacion === 'Préstamo'
+      ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+      : oferta.tipo_operacion === 'Copropiedad'
+      ? 'bg-violet-500/20 border-violet-400/50 text-violet-200'
+      : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+      onClick={onVerDespues}
+    >
+      <div
+        className="w-full max-w-md rounded-2xl border border-white/15 bg-[#141d2b] p-4 space-y-4 text-xs text-slate-200 shadow-2xl"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-white/15 bg-black/30 text-sm font-bold text-emerald-300 overflow-hidden">
+              {oferta.club_contraparte_escudo_url ? (
+                <img
+                  src={oferta.club_contraparte_escudo_url}
+                  alt={oferta.club_contraparte_nombre}
+                  className="h-full w-full object-contain"
+                />
+              ) : (
+                oferta.club_contraparte_nombre.slice(0, 2).toUpperCase()
+              )}
+            </div>
+            <div className="min-w-0">
+              <span className={`inline-block rounded-md border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wider ${badgeCls}`}>
+                {oferta.tipo_operacion}
+              </span>
+              <h3 className="mt-0.5 truncate text-lg font-bold text-white">
+                {oferta.club_contraparte_nombre}
+              </h3>
+              <p className="text-[11px] text-slate-400">
+                {oferta.es_venta ? 'Oferta recibida por tu futbolista' : 'Respuesta a tu negociación'}
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onVerDespues}
+            className="rounded-lg bg-white/10 px-2.5 py-1 text-slate-200 hover:bg-white/20"
+          >
+            ✕
+          </button>
+        </div>
+
+        <div className="rounded-2xl border border-white/10 bg-black/30 p-3.5 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <p className="truncate text-lg font-bold text-white">{oferta.jugador_nombre}</p>
+              <p className="text-xs text-slate-300">
+                {oferta.jugador_posicion} · {oferta.jugador_edad} años ·{' '}
+                <strong className="text-emerald-300">MED {oferta.jugador_media}</strong>
+              </p>
+            </div>
+            <div className="shrink-0 text-right">
+              <p className="text-[10px] uppercase tracking-wider text-slate-400">Monto</p>
+              <p className="font-mono text-lg font-bold text-emerald-300 tabular-nums">
+                ${Number(oferta.monto || 0).toLocaleString('es-AR')}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2 border-t border-white/10 pt-2 text-[11px] text-slate-300">
+            <span className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5 font-semibold">
+              {oferta.porcentaje_pase}% del pase
+            </span>
+            {oferta.rol_prometido ? (
+              <span className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5">
+                Rol: <strong className="text-white">{oferta.rol_prometido}</strong>
+              </span>
+            ) : null}
+            {oferta.incentivos_texto ? (
+              <span className="rounded-lg border border-white/10 bg-white/5 px-2 py-0.5">
+                {oferta.incentivos_texto}
+              </span>
+            ) : null}
+          </div>
+          {oferta.mensaje ? (
+            <p className="pt-1 text-xs italic text-slate-300">&ldquo;{oferta.mensaje}&rdquo;</p>
+          ) : null}
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            onClick={onAceptar}
+            className="min-h-[42px] rounded-xl bg-emerald-600 text-xs font-bold text-white hover:bg-emerald-500"
+          >
+            Aceptar
+          </button>
+          <button
+            type="button"
+            onClick={onRechazar}
+            className="min-h-[42px] rounded-xl bg-rose-600/85 text-xs font-bold text-white hover:bg-rose-500"
+          >
+            Rechazar
+          </button>
+          <button
+            type="button"
+            onClick={onIrANegociar}
+            className="min-h-[40px] rounded-xl bg-sky-600 text-xs font-semibold text-white hover:bg-sky-500"
+          >
+            Ir a negociar
+          </button>
+          <button
+            type="button"
+            onClick={onVerDespues}
+            className="min-h-[40px] rounded-xl border border-white/15 bg-white/5 text-xs font-semibold text-slate-200 hover:bg-white/10"
+          >
+            Ver después
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+
 
