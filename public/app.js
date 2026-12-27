@@ -2636,88 +2636,225 @@ const FORMACIONES = {
     nombre: '4-4-2 Clásico',
     cupos: { POR: 1, DEF: 4, MED: 4, DEL: 2 },
     coords: [
-      { pos: 'POR', x: 50, y: 90 },
-      { pos: 'DEF', x: 16, y: 72 },
-      { pos: 'DEF', x: 38, y: 74 },
-      { pos: 'DEF', x: 62, y: 74 },
-      { pos: 'DEF', x: 84, y: 72 },
-      { pos: 'MED', x: 16, y: 46 },
-      { pos: 'MED', x: 39, y: 50 },
-      { pos: 'MED', x: 61, y: 50 },
-      { pos: 'MED', x: 84, y: 46 },
-      { pos: 'DEL', x: 37, y: 20 },
-      { pos: 'DEL', x: 63, y: 20 },
+      { slot: 'ARQ', label: 'ARQ', linea: 'Arco', pos: 'POR', x: 50, y: 90 },
+      { slot: 'LI', label: 'LI', linea: 'Defensa', pos: 'DEF', x: 16, y: 72 },
+      { slot: 'DFC_IZQ', label: 'DFC Izq', linea: 'Defensa', pos: 'DEF', x: 38, y: 74 },
+      { slot: 'DFC_DER', label: 'DFC Der', linea: 'Defensa', pos: 'DEF', x: 62, y: 74 },
+      { slot: 'LD', label: 'LD', linea: 'Defensa', pos: 'DEF', x: 84, y: 72 },
+      { slot: 'MI', label: 'MI', linea: 'Mediocampo', pos: 'MED', x: 16, y: 46 },
+      { slot: 'MC_IZQ', label: 'MC Izq', linea: 'Mediocampo', pos: 'MED', x: 39, y: 50 },
+      { slot: 'MC_DER', label: 'MC Der', linea: 'Mediocampo', pos: 'MED', x: 61, y: 50 },
+      { slot: 'MD', label: 'MD', linea: 'Mediocampo', pos: 'MED', x: 84, y: 46 },
+      { slot: 'DC_IZQ', label: 'DC Izq', linea: 'Ataque', pos: 'DEL', x: 37, y: 20 },
+      { slot: 'DC_DER', label: 'DC Der', linea: 'Ataque', pos: 'DEL', x: 63, y: 20 },
     ],
   },
   '4-3-3': {
     nombre: '4-3-3 Ofensivo',
     cupos: { POR: 1, DEF: 4, MED: 3, DEL: 3 },
     coords: [
-      { pos: 'POR', x: 50, y: 90 },
-      { pos: 'DEF', x: 16, y: 72 },
-      { pos: 'DEF', x: 38, y: 74 },
-      { pos: 'DEF', x: 62, y: 74 },
-      { pos: 'DEF', x: 84, y: 72 },
-      { pos: 'MED', x: 26, y: 49 },
-      { pos: 'MED', x: 50, y: 53 },
-      { pos: 'MED', x: 74, y: 49 },
-      { pos: 'DEL', x: 20, y: 22 },
-      { pos: 'DEL', x: 50, y: 17 },
-      { pos: 'DEL', x: 80, y: 22 },
+      { slot: 'ARQ', label: 'ARQ', linea: 'Arco', pos: 'POR', x: 50, y: 90 },
+      { slot: 'LI', label: 'LI', linea: 'Defensa', pos: 'DEF', x: 16, y: 72 },
+      { slot: 'DFC_IZQ', label: 'DFC Izq', linea: 'Defensa', pos: 'DEF', x: 38, y: 74 },
+      { slot: 'DFC_DER', label: 'DFC Der', linea: 'Defensa', pos: 'DEF', x: 62, y: 74 },
+      { slot: 'LD', label: 'LD', linea: 'Defensa', pos: 'DEF', x: 84, y: 72 },
+      { slot: 'MC_IZQ', label: 'MC Izq', linea: 'Mediocampo', pos: 'MED', x: 26, y: 49 },
+      { slot: 'MCD', label: 'MCD', linea: 'Mediocampo', pos: 'MED', x: 50, y: 53 },
+      { slot: 'MC_DER', label: 'MC Der', linea: 'Mediocampo', pos: 'MED', x: 74, y: 49 },
+      { slot: 'EI', label: 'EI', linea: 'Enganche / Extremos', pos: 'DEL', x: 20, y: 22 },
+      { slot: 'ED', label: 'ED', linea: 'Enganche / Extremos', pos: 'DEL', x: 80, y: 22 },
+      { slot: 'DC', label: 'DC', linea: 'Ataque', pos: 'DEL', x: 50, y: 17 },
     ],
   },
   '3-5-2': {
     nombre: '3-5-2 Carrileros',
     cupos: { POR: 1, DEF: 3, MED: 5, DEL: 2 },
     coords: [
-      { pos: 'POR', x: 50, y: 90 },
-      { pos: 'DEF', x: 26, y: 74 },
-      { pos: 'DEF', x: 50, y: 75 },
-      { pos: 'DEF', x: 74, y: 74 },
-      { pos: 'MED', x: 13, y: 46 },
-      { pos: 'MED', x: 34, y: 53 },
-      { pos: 'MED', x: 50, y: 42 },
-      { pos: 'MED', x: 66, y: 53 },
-      { pos: 'MED', x: 87, y: 46 },
-      { pos: 'DEL', x: 37, y: 19 },
-      { pos: 'DEL', x: 63, y: 19 },
+      { slot: 'ARQ', label: 'ARQ', linea: 'Arco', pos: 'POR', x: 50, y: 90 },
+      { slot: 'DFC_IZQ', label: 'DFC Izq', linea: 'Defensa', pos: 'DEF', x: 26, y: 74 },
+      { slot: 'DFC', label: 'DFC Cen', linea: 'Defensa', pos: 'DEF', x: 50, y: 75 },
+      { slot: 'DFC_DER', label: 'DFC Der', linea: 'Defensa', pos: 'DEF', x: 74, y: 74 },
+      { slot: 'MI', label: 'MI', linea: 'Mediocampo', pos: 'MED', x: 13, y: 46 },
+      { slot: 'MC_IZQ', label: 'MC Izq', linea: 'Mediocampo', pos: 'MED', x: 34, y: 53 },
+      { slot: 'MC_DER', label: 'MC Der', linea: 'Mediocampo', pos: 'MED', x: 66, y: 53 },
+      { slot: 'MD', label: 'MD', linea: 'Mediocampo', pos: 'MED', x: 87, y: 46 },
+      { slot: 'MCO', label: 'MCO', linea: 'Enganche / Extremos', pos: 'MED', x: 50, y: 42 },
+      { slot: 'DC_IZQ', label: 'DC Izq', linea: 'Ataque', pos: 'DEL', x: 37, y: 19 },
+      { slot: 'DC_DER', label: 'DC Der', linea: 'Ataque', pos: 'DEL', x: 63, y: 19 },
     ],
   },
   '5-3-2': {
     nombre: '5-3-2 Defensivo',
     cupos: { POR: 1, DEF: 5, MED: 3, DEL: 2 },
     coords: [
-      { pos: 'POR', x: 50, y: 90 },
-      { pos: 'DEF', x: 12, y: 69 },
-      { pos: 'DEF', x: 31, y: 75 },
-      { pos: 'DEF', x: 50, y: 76 },
-      { pos: 'DEF', x: 69, y: 75 },
-      { pos: 'DEF', x: 88, y: 69 },
-      { pos: 'MED', x: 28, y: 48 },
-      { pos: 'MED', x: 50, y: 51 },
-      { pos: 'MED', x: 72, y: 48 },
-      { pos: 'DEL', x: 37, y: 20 },
-      { pos: 'DEL', x: 63, y: 20 },
+      { slot: 'ARQ', label: 'ARQ', linea: 'Arco', pos: 'POR', x: 50, y: 90 },
+      { slot: 'LI', label: 'LI', linea: 'Defensa', pos: 'DEF', x: 12, y: 69 },
+      { slot: 'DFC_IZQ', label: 'DFC Izq', linea: 'Defensa', pos: 'DEF', x: 31, y: 75 },
+      { slot: 'DFC', label: 'DFC Cen', linea: 'Defensa', pos: 'DEF', x: 50, y: 76 },
+      { slot: 'DFC_DER', label: 'DFC Der', linea: 'Defensa', pos: 'DEF', x: 69, y: 75 },
+      { slot: 'LD', label: 'LD', linea: 'Defensa', pos: 'DEF', x: 88, y: 69 },
+      { slot: 'MC_IZQ', label: 'MC Izq', linea: 'Mediocampo', pos: 'MED', x: 28, y: 48 },
+      { slot: 'MCD', label: 'MCD', linea: 'Mediocampo', pos: 'MED', x: 50, y: 51 },
+      { slot: 'MC_DER', label: 'MC Der', linea: 'Mediocampo', pos: 'MED', x: 72, y: 48 },
+      { slot: 'DC_IZQ', label: 'DC Izq', linea: 'Ataque', pos: 'DEL', x: 37, y: 20 },
+      { slot: 'DC_DER', label: 'DC Der', linea: 'Ataque', pos: 'DEL', x: 63, y: 20 },
     ],
   },
   '4-2-3-1': {
     nombre: '4-2-3-1 Moderno',
     cupos: { POR: 1, DEF: 4, MED: 5, DEL: 1 },
     coords: [
-      { pos: 'POR', x: 50, y: 90 },
-      { pos: 'DEF', x: 16, y: 73 },
-      { pos: 'DEF', x: 38, y: 75 },
-      { pos: 'DEF', x: 62, y: 75 },
-      { pos: 'DEF', x: 84, y: 73 },
-      { pos: 'MED', x: 36, y: 55 },
-      { pos: 'MED', x: 64, y: 55 },
-      { pos: 'MED', x: 20, y: 36 },
-      { pos: 'MED', x: 50, y: 36 },
-      { pos: 'MED', x: 80, y: 36 },
-      { pos: 'DEL', x: 50, y: 16 },
+      { slot: 'ARQ', label: 'ARQ', linea: 'Arco', pos: 'POR', x: 50, y: 90 },
+      { slot: 'LI', label: 'LI', linea: 'Defensa', pos: 'DEF', x: 16, y: 73 },
+      { slot: 'DFC_IZQ', label: 'DFC Izq', linea: 'Defensa', pos: 'DEF', x: 38, y: 75 },
+      { slot: 'DFC_DER', label: 'DFC Der', linea: 'Defensa', pos: 'DEF', x: 62, y: 75 },
+      { slot: 'LD', label: 'LD', linea: 'Defensa', pos: 'DEF', x: 84, y: 73 },
+      { slot: 'MCD_IZQ', label: 'MCD Izq', linea: 'Mediocampo', pos: 'MED', x: 36, y: 55 },
+      { slot: 'MCD_DER', label: 'MCD Der', linea: 'Mediocampo', pos: 'MED', x: 64, y: 55 },
+      { slot: 'EI', label: 'EI', linea: 'Enganche / Extremos', pos: 'MED', x: 20, y: 36 },
+      { slot: 'MCO', label: 'MCO', linea: 'Enganche / Extremos', pos: 'MED', x: 50, y: 36 },
+      { slot: 'ED', label: 'ED', linea: 'Enganche / Extremos', pos: 'MED', x: 80, y: 36 },
+      { slot: 'DC', label: 'DC', linea: 'Ataque', pos: 'DEL', x: 50, y: 16 },
     ],
   },
 };
+
+const ORDEN_LINEAS_TACTICA = ['Arco', 'Defensa', 'Mediocampo', 'Enganche / Extremos', 'Ataque'];
+
+function obtenerSectoresFormacion(formKey) {
+  const form = FORMACIONES[formKey] || FORMACIONES['4-4-2'];
+  return (form.coords || []).slice().sort((a, b) => {
+    const ia = ORDEN_LINEAS_TACTICA.indexOf(a.linea);
+    const ib = ORDEN_LINEAS_TACTICA.indexOf(b.linea);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+  });
+}
+
+function evaluarAfinidadSector(jugador, sector) {
+  if (!jugador || !sector) {
+    return {
+      clave: 'NATURAL',
+      label: 'Natural',
+      penalizacion: 0,
+      badgeCls: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
+      dotColor: '#34d399',
+    };
+  }
+  const posJug = String(jugador.posicion || '').toUpperCase();
+  const posSec = String(sector.pos || '').toUpperCase();
+  const slotId = String(sector.slot || '').toUpperCase();
+  if (posSec === 'POR' || posJug === 'POR') {
+    if (posSec === posJug) {
+      return {
+        clave: 'NATURAL',
+        label: 'Natural',
+        penalizacion: 0,
+        badgeCls: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
+        dotColor: '#34d399',
+      };
+    }
+    return {
+      clave: 'FUERA',
+      label: 'Fuera de puesto',
+      penalizacion: posSec === 'POR' ? 6.5 : 6.0,
+      badgeCls: 'bg-rose-500/15 border-rose-500/40 text-rose-300',
+      dotColor: '#f87171',
+    };
+  }
+  if (posJug === posSec) {
+    return {
+      clave: 'NATURAL',
+      label: 'Natural',
+      penalizacion: 0,
+      badgeCls: 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300',
+      dotColor: '#34d399',
+    };
+  }
+  // Extremos / Enganche: transición suave entre MED y DEL
+  const esExtremoOEnganche = slotId === 'EI' || slotId === 'ED' || slotId === 'MCO';
+  const parMedDel = (posJug === 'MED' && posSec === 'DEL') || (posJug === 'DEL' && posSec === 'MED');
+  if (esExtremoOEnganche && parMedDel) {
+    return {
+      clave: 'ADAPTADO',
+      label: 'Adaptado',
+      penalizacion: 0.5,
+      badgeCls: 'bg-sky-500/15 border-sky-500/35 text-sky-300',
+      dotColor: '#38bdf8',
+    };
+  }
+  const ordenLinea = { DEF: 1, MED: 2, DEL: 3 };
+  const dist = Math.abs((ordenLinea[posJug] || 2) - (ordenLinea[posSec] || 2));
+  if (dist === 1) {
+    return {
+      clave: 'ADAPTADO',
+      label: 'Adaptado',
+      penalizacion: 1.4,
+      badgeCls: 'bg-sky-500/15 border-sky-500/35 text-sky-300',
+      dotColor: '#38bdf8',
+    };
+  }
+  return {
+    clave: 'FUERA',
+    label: 'Fuera de puesto',
+    penalizacion: 3.4,
+    badgeCls: 'bg-rose-500/15 border-rose-500/40 text-rose-300',
+    dotColor: '#f87171',
+  };
+}
+
+function obtenerMapaSectoresClub(clubId, sala = state.sala) {
+  if (!clubId) return {};
+  const raw = sala?.config_competiciones?.alineacion_sectores?.[clubId];
+  return raw && typeof raw === 'object' ? { ...raw } : {};
+}
+
+function resolverAsignacionSectoresTitulares(titulares, formKey, mapaGuardado = {}) {
+  const sectores = obtenerSectoresFormacion(formKey);
+  const validSlots = new Set(sectores.map((s) => s.slot));
+  const titLista = Array.isArray(titulares) ? titulares.slice(0, 11) : [];
+  const porSlot = {};
+  const porJugador = {};
+  const usados = new Set();
+
+  // 1. Respetar asignaciones guardadas válidas
+  for (const j of titLista) {
+    const slotGuardado = mapaGuardado && mapaGuardado[j.id] ? String(mapaGuardado[j.id]) : '';
+    if (slotGuardado && validSlots.has(slotGuardado) && !porSlot[slotGuardado]) {
+      porSlot[slotGuardado] = j;
+      porJugador[j.id] = slotGuardado;
+      usados.add(j.id);
+    }
+  }
+
+  // 2. Completar sectores vacíos con titulares aún sin asignar (primero coincidencia exacta de línea)
+  const libres = titLista.filter((j) => !usados.has(j.id));
+  for (const sec of sectores) {
+    if (porSlot[sec.slot]) continue;
+    const idxMatch = libres.findIndex((j) => j.posicion === sec.pos);
+    if (idxMatch !== -1) {
+      const jug = libres.splice(idxMatch, 1)[0];
+      porSlot[sec.slot] = jug;
+      porJugador[jug.id] = sec.slot;
+      usados.add(jug.id);
+    }
+  }
+  // 3. Asignar remanentes a los casilleros libres restantes
+  for (const sec of sectores) {
+    if (porSlot[sec.slot]) continue;
+    if (libres.length === 0) break;
+    const jug = libres.shift();
+    porSlot[sec.slot] = jug;
+    porJugador[jug.id] = sec.slot;
+    usados.add(jug.id);
+  }
+
+  const mapaNormalizado = {};
+  for (const j of titLista) {
+    if (porJugador[j.id]) mapaNormalizado[j.id] = porJugador[j.id];
+  }
+  return { sectores, porSlot, porJugador, mapaNormalizado };
+}
+
 
 const ESTILOS_JUEGO = {
   DEFENSIVO: {
@@ -5912,6 +6049,7 @@ const state = {
   preTemporadaSubtab: 'tabla',
   preTemporadaOpcionVistaId: null,
   tacticaSeleccionadoId: null,
+  tacticaSectorSelId: null,
   plantillaSubtab: 'equipo',
   plantillaFiltroGrupo: 'TODOS',
   plantillaGruposAbiertos: { TITULAR: true, CONVOCADO: true, RESERVA: true },
@@ -24173,12 +24311,30 @@ function calcularPoderLineasParaLista(
   const estilo = ESTILOS_JUEGO[estiloKey] || ESTILOS_JUEGO.EQUILIBRADO;
   const baseNorm = (listaBase || []).map(normalizarAtributosJugador);
 
+  const mapaSectoresClub =
+    club?.id && state.sala?.config_competiciones?.alineacion_sectores?.[club.id]
+      ? obtenerMapaSectoresClub(club.id, state.sala)
+      : null;
+  const penalizacionSectorPorJugador = new Map();
+  if (mapaSectoresClub && Object.keys(mapaSectoresClub).length > 0) {
+    const asigSec = resolverAsignacionSectoresTitulares(baseNorm, formKey, mapaSectoresClub);
+    asigSec.sectores.forEach((sec) => {
+      const jugSec = asigSec.porSlot[sec.slot];
+      if (!jugSec) return;
+      const af = evaluarAfinidadSector(jugSec, sec);
+      if (af.penalizacion > 0) {
+        penalizacionSectorPorJugador.set(jugSec.id, af.penalizacion);
+      }
+    });
+  }
+
   const mediaEfectiva = (j) => {
     const modFatigaVirtud = Array.isArray(j.virtudes) && j.virtudes.includes('MOTOR_INCANSABLE') ? 0.25 : 1.0;
     const fresco = j._entroMin ? 0.9 : -fatigaPenalty * (j.edad >= 31 ? 1.2 : 0.85) * modFatigaVirtud;
     const bonoPers = j.personalidad === 'COMPETITIVO' ? 0.35 : j.personalidad === 'PROFESIONAL' ? 0.2 : 0;
     const penNervios = jovenesNerviososPen > 0 && Number(j.edad || 24) <= 22 ? jovenesNerviososPen : 0;
-    return j.media + (j.forma - 3) * 1.35 + (j.animo - 3) * 1.1 + fresco + bonoPers - penNervios;
+    const penSector = penalizacionSectorPorJugador.get(j.id) || 0;
+    return j.media + (j.forma - 3) * 1.35 + (j.animo - 3) * 1.1 + fresco + bonoPers - penNervios - penSector;
   };
 
   const avgEfectiva = (lista, fallback = avgFallback) =>
@@ -35086,8 +35242,140 @@ async function intercambiarTitularSuplente(jugadorId) {
       console.error('Error al intercambiar jugadores:', err);
       toast(`No se pudo guardar el intercambio: ${err?.message || 'reintentá'}`, 'error');
     }
+  } else if (grupoOtro === 'TITULAR' && grupoJug === 'TITULAR') {
+    await intercambiarTitularesEntreSectores(otro.id, jug.id);
   } else {
     state.tacticaSeleccionadoId = jug.id;
+    renderTactica();
+  }
+}
+
+async function guardarAlineacionSectoresClub(clubId, nextMapa) {
+  if (!state.sala?.id || !clubId) return false;
+  const prevCfg = state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object'
+    ? state.sala.config_competiciones
+    : {};
+  const prevMap = prevCfg.alineacion_sectores && typeof prevCfg.alineacion_sectores === 'object'
+    ? { ...prevCfg.alineacion_sectores }
+    : {};
+  const nextCfg = {
+    ...prevCfg,
+    alineacion_sectores: {
+      ...prevMap,
+      [clubId]: { ...(nextMapa || {}) },
+    },
+  };
+  state.sala.config_competiciones = nextCfg;
+  try {
+    await db.actualizarPorId('salas', state.sala.id, { config_competiciones: nextCfg });
+    return true;
+  } catch (err) {
+    state.sala.config_competiciones = prevCfg;
+    console.error('Error al guardar alineacion_sectores:', err);
+    toast(`No se pudo guardar el sector táctico: ${err?.message || 'reintentá'}`, 'error');
+    renderTactica();
+    return false;
+  }
+}
+
+async function intercambiarTitularesEntreSectores(jugAId, jugBId) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  if (!club || !jugAId || !jugBId || jugAId === jugBId) return false;
+  const { convDefaultSet } = obtenerContextoGruposPlantel(club);
+  const titulares = state.jugadores
+    .filter((j) => j.club_id === club.id && !j.retirado && obtenerGrupoPlantelJugador(j, club, convDefaultSet) === 'TITULAR')
+    .slice(0, 11);
+  const formKey = FORMACIONES[club.tactica] ? club.tactica : '4-4-2';
+  const asig = resolverAsignacionSectoresTitulares(titulares, formKey, obtenerMapaSectoresClub(club.id, state.sala));
+  const slotA = asig.porJugador[jugAId];
+  const slotB = asig.porJugador[jugBId];
+  if (!slotA || !slotB) return false;
+  const nextMapa = { ...asig.mapaNormalizado, [jugAId]: slotB, [jugBId]: slotA };
+  const secA = asig.sectores.find((s) => s.slot === slotB);
+  const secB = asig.sectores.find((s) => s.slot === slotA);
+  const jugA = titulares.find((j) => j.id === jugAId);
+  const jugB = titulares.find((j) => j.id === jugBId);
+  state.tacticaSeleccionadoId = null;
+  state.tacticaSectorSelId = null;
+  const ok = await guardarAlineacionSectoresClub(club.id, nextMapa);
+  renderTactica();
+  if (ok) {
+    toast(`${jugA?.nombre || 'Titular'} → ${secA?.label || slotB} · ${jugB?.nombre || 'Titular'} → ${secB?.label || slotA}`);
+  }
+  return ok;
+}
+
+async function asignarSectorATitular(jugadorId, sectorDestinoId) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  if (!club || !jugadorId || !sectorDestinoId) return false;
+  const { convDefaultSet } = obtenerContextoGruposPlantel(club);
+  const titulares = state.jugadores
+    .filter((j) => j.club_id === club.id && !j.retirado && obtenerGrupoPlantelJugador(j, club, convDefaultSet) === 'TITULAR')
+    .slice(0, 11);
+  const formKey = FORMACIONES[club.tactica] ? club.tactica : '4-4-2';
+  const asig = resolverAsignacionSectoresTitulares(titulares, formKey, obtenerMapaSectoresClub(club.id, state.sala));
+  const secDest = asig.sectores.find((s) => s.slot === sectorDestinoId);
+  if (!secDest) return false;
+  const slotActual = asig.porJugador[jugadorId];
+  if (slotActual === sectorDestinoId) return true;
+  const ocupante = asig.porSlot[sectorDestinoId] || null;
+  const nextMapa = { ...asig.mapaNormalizado, [jugadorId]: sectorDestinoId };
+  if (ocupante && ocupante.id !== jugadorId && slotActual) {
+    nextMapa[ocupante.id] = slotActual;
+  }
+  const jug = titulares.find((j) => j.id === jugadorId);
+  state.tacticaSeleccionadoId = null;
+  state.tacticaSectorSelId = null;
+  const ok = await guardarAlineacionSectoresClub(club.id, nextMapa);
+  renderTactica();
+  if (ok) {
+    toast(
+      ocupante && ocupante.id !== jugadorId
+        ? `${jug?.nombre || 'Titular'} ↔ ${ocupante.nombre} (${secDest.label})`
+        : `${jug?.nombre || 'Titular'} → ${secDest.label}`
+    );
+  }
+  return ok;
+}
+
+async function manejarToqueSectorTactico(sectorId) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  if (!club || !sectorId) return;
+  const { convDefaultSet } = obtenerContextoGruposPlantel(club);
+  const titulares = state.jugadores
+    .filter((j) => j.club_id === club.id && !j.retirado && obtenerGrupoPlantelJugador(j, club, convDefaultSet) === 'TITULAR')
+    .slice(0, 11);
+  const formKey = FORMACIONES[club.tactica] ? club.tactica : '4-4-2';
+  const asig = resolverAsignacionSectoresTitulares(titulares, formKey, obtenerMapaSectoresClub(club.id, state.sala));
+  const ocupante = asig.porSlot[sectorId] || null;
+
+  // Si hay un titular seleccionado, intercambiar directo (ocupado o libre)
+  if (state.tacticaSeleccionadoId) {
+    const selTitular = titulares.find((j) => j.id === state.tacticaSeleccionadoId);
+    if (selTitular) {
+      if (ocupante && ocupante.id === selTitular.id) {
+        state.tacticaSeleccionadoId = null;
+        state.tacticaSectorSelId = null;
+        renderTactica();
+        return;
+      }
+      await asignarSectorATitular(selTitular.id, sectorId);
+      return;
+    }
+    // Si había alguien de Suplentes/Reserva seleccionado y el sector tiene un titular, intercambiar grupos
+    if (ocupante) {
+      await intercambiarTitularSuplente(ocupante.id);
+      return;
+    }
+  }
+
+  // Si no había selección: seleccionar ocupante del sector tocado
+  if (ocupante) {
+    state.tacticaSeleccionadoId = ocupante.id;
+    state.tacticaSectorSelId = sectorId;
+    renderTactica();
+  } else {
+    state.tacticaSectorSelId = null;
     renderTactica();
   }
 }
@@ -40546,18 +40834,29 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
   const suplentes = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'CONVOCADO');
   const reserva = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'RESERVA');
 
-  // Asignar los 11 titulares a las 11 coordenadas de la formación respetando posiciones
-  const disponibles = titulares.slice(0, 11);
-  const nodosCancha = form.coords.map((coord) => {
-    let idx = disponibles.findIndex((j) => j.posicion === coord.pos);
-    if (idx === -1) idx = 0;
-    const jugador = disponibles.length > 0 ? disponibles.splice(idx, 1)[0] : null;
-    return { coord, jugador };
+  // Asignar los 11 titulares a los 11 sectores tácticos de la formación respetando salas.config_competiciones.alineacion_sectores
+  const mapaSectoresGuardado = obtenerMapaSectoresClub(club.id, state.sala);
+  const asigSectores = resolverAsignacionSectoresTitulares(titulares.slice(0, 11), bal.formKey, mapaSectoresGuardado);
+  const sectoresOrdenados = asigSectores.sectores;
+  const sectorPorSlot = new Map(sectoresOrdenados.map((s) => [s.slot, s]));
+  const nodosCancha = sectoresOrdenados.map((coord) => {
+    const jugador = asigSectores.porSlot[coord.slot] || null;
+    const afinidad = jugador ? evaluarAfinidadSector(jugador, coord) : null;
+    return { coord, jugador, afinidad };
   });
+
+  const lineasAgrupadas = ORDEN_LINEAS_TACTICA
+    .map((lineaNombre) => ({
+      linea: lineaNombre,
+      items: sectoresOrdenados.filter((s) => s.linea === lineaNombre),
+    }))
+    .filter((g) => g.items.length > 0);
 
   const selId = state.tacticaSeleccionadoId;
   const jugSel = jugadoresClub.find((j) => j.id === selId);
   const grupoSel = jugSel ? grupoJugadorMap.get(jugSel.id) || 'RESERVA' : null;
+  const slotJugSel = jugSel ? asigSectores.porJugador[jugSel.id] || null : null;
+  const secJugSel = slotJugSel ? sectorPorSlot.get(slotJugSel) : null;
 
   const colorPrim = club.colores?.camiseta?.primario || '#10b981';
   const colorSec = club.colores?.camiseta?.secundario || '#ffffff';
@@ -40610,6 +40909,22 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
     const destinos = destinosDirectosPorGrupo[grupo] || [];
     const edadTxt = Number(j.edad || 0) > 0 ? `${Math.round(Number(j.edad))}a` : '—';
     const isSelFila = j.id === selId;
+    const slotActual = esTitular ? asigSectores.porJugador[j.id] || '' : '';
+    const sectorActual = slotActual ? sectorPorSlot.get(slotActual) || null : null;
+    const afSector = sectorActual ? evaluarAfinidadSector(j, sectorActual) : null;
+    const opcionesSelectSector = esTitular
+      ? lineasAgrupadas
+          .map(
+            (lg) => `<optgroup label="${esc(lg.linea)}">${lg.items
+              .map((sec) => {
+                const occ = asigSectores.porSlot[sec.slot];
+                const suf = occ && occ.id !== j.id ? ` (${occ.nombre.split(' ').slice(-1)[0]})` : occ && occ.id === j.id ? ' (Actual)' : ' (Libre)';
+                return `<option value="${esc(sec.slot)}" ${sec.slot === slotActual ? 'selected' : ''}>${esc(sec.label)}${esc(suf)}</option>`;
+              })
+              .join('')}</optgroup>`
+          )
+          .join('')
+      : '';
     return `
       <div class="rounded-xl border ${
         isSelFila
@@ -40622,7 +40937,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
           <button
             type="button"
             data-tac-jug="${esc(j.id)}"
-            title="Tocá dos jugadores de distintos grupos para intercambiarlos"
+            title="${esTitular ? 'Tocá para seleccionar y luego tocá otro sector para intercambiar' : 'Tocá dos jugadores de distintos grupos para intercambiarlos'}"
             class="btn-tac-swap flex-1 min-h-[44px] px-1.5 py-1 rounded-lg hover:bg-white/5 flex items-center justify-between gap-2 text-left transition-colors min-w-0"
           >
             <div class="min-w-0">
@@ -40633,6 +40948,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
                 <span class="font-mono text-[11px] text-slate-400 shrink-0 tabular-nums">${edadTxt}</span>
               </div>
               <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-9 mt-0.5 text-[10px] tabular-nums">
+                ${sectorActual && afSector ? `<span class="px-1.5 py-0.2 rounded border text-[9px] font-semibold ${afSector.badgeCls}">${esc(sectorActual.label)} · ${esc(afSector.label)}</span>` : ''}
                 <span title="Forma física: ${esc(fArrow.etiqueta)}" class="font-mono font-bold ${fArrow.color}">F${fArrow.simbolo}</span>
                 <span title="Estado de ánimo: ${esc(aArrow.etiqueta)}" class="font-mono font-bold ${aArrow.color}">A${aArrow.simbolo}</span>
                 ${lesTac ? `<span class="font-semibold text-rose-400">Lesión ${lesTac.fechas}f</span>` : ''}
@@ -40651,6 +40967,16 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
             Ficha
           </button>
         </div>
+        ${
+          esTitular
+            ? `<div class="flex items-center gap-1.5">
+                <label class="text-[10px] text-slate-400 shrink-0 font-semibold">Sector:</label>
+                <select data-tac-jug="${esc(j.id)}" class="sel-tac-sector flex-1 min-w-0 min-h-[36px] px-2 rounded-lg bg-canvas border border-white/15 text-[11px] font-semibold text-white">
+                  ${opcionesSelectSector}
+                </select>
+              </div>`
+            : ''
+        }
         <div class="grid grid-cols-2 gap-1.5">
           ${destinos
             .map(
@@ -40906,26 +41232,28 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
               </svg>
 
               ${nodosCancha
-                .map(({ coord, jugador }) => {
+                .map(({ coord, jugador, afinidad }) => {
                   const isSel = jugador && jugador.id === selId;
                   const esCapNodo = Boolean(jugador && (jugador.es_capitan || (capTacId && jugador.id === capTacId)));
-                  const apellido = jugador ? jugador.nombre.split(' ').slice(-1)[0] : 'Vacío';
-                  const desajustado = jugador && jugador.posicion !== coord.pos;
+                  const apellido = jugador ? jugador.nombre.split(' ').slice(-1)[0] : 'Libre';
+                  const bordeAfinidad = afinidad ? afinidad.dotColor : 'rgba(255,255,255,0.45)';
                   return `
                     <button
+                      type="button"
+                      data-tac-sector="${esc(coord.slot)}"
                       data-tac-jug="${esc(jugador?.id || '')}"
                       style="left: ${coord.x}%; top: ${coord.y}%; transform: translate(-50%, -50%);"
-                      class="btn-tac-swap absolute flex flex-col items-center gap-0.5 min-w-[48px] min-h-[48px] justify-center focus:outline-none"
+                      class="btn-tac-sector absolute flex flex-col items-center gap-0.5 min-w-[52px] min-h-[52px] justify-center focus:outline-none"
                     >
                       <span
-                        style="background-color: ${coord.pos === 'POR' ? '#f59e0b' : colorPrim}; border-color: ${isSel ? '#34d399' : colorSec}; color: ${coord.pos === 'POR' ? '#111827' : '#ffffff'};"
+                        style="background-color: ${coord.pos === 'POR' ? '#f59e0b' : colorPrim}; border-color: ${isSel ? '#34d399' : afinidad && afinidad.clave !== 'NATURAL' ? bordeAfinidad : colorSec}; color: ${coord.pos === 'POR' ? '#111827' : '#ffffff'};"
                         class="relative w-9 h-9 rounded-full border-2 flex items-center justify-center font-mono text-xs font-bold shadow-lg ${isSel ? 'ring-4 ring-emerald-400/60 scale-110' : ''} transition-transform"
                       >
                         ${jugador ? jugador.media : '--'}
                         ${esCapNodo ? '<span class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-black flex items-center justify-center shadow">C</span>' : ''}
                       </span>
-                      <span class="px-1.5 py-0.5 rounded bg-canvas/90 text-[10px] font-semibold ${desajustado ? 'text-amber-300' : 'text-white'} whitespace-nowrap max-w-[74px] truncate shadow">
-                        ${esc(apellido)}
+                      <span class="px-1.5 py-0.5 rounded bg-canvas/90 text-[10px] font-semibold ${afinidad?.clave === 'FUERA' ? 'text-rose-300' : afinidad?.clave === 'ADAPTADO' ? 'text-sky-300' : 'text-white'} whitespace-nowrap max-w-[78px] truncate shadow">
+                        ${esc(coord.label)} · ${esc(apellido)}
                       </span>
                     </button>`;
                 })
@@ -40934,18 +41262,65 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
           </div>
         </section>
 
-        <!-- Columna Derecha: Asignación en 3 bloques (Titulares, Suplentes, Reserva) -->
+        <!-- Columna Derecha: Sectores de la Estrategia y Asignación en 3 bloques (Titulares, Suplentes, Reserva) -->
         <section class="lg:col-span-6 space-y-4">
           ${
             jugSel
               ? `<div class="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-500/40 flex items-center justify-between gap-2 text-xs">
                   <span class="text-emerald-200">
-                    Seleccionado: <strong>${esc(jugSel.nombre)}</strong> (${esc(etiquetaCortaGrupoPlantel(grupoSel))}). Tocá otro jugador de otro grupo para intercambiarlos.
+                    Seleccionado: <strong>${esc(jugSel.nombre)}</strong> (${esc(etiquetaCortaGrupoPlantel(grupoSel))}${secJugSel ? ` · ${esc(secJugSel.label)}` : ''}). ${grupoSel === 'TITULAR' ? 'Tocá otro sector de la estrategia o un titular para intercambiar.' : 'Tocá otro jugador de otro grupo para intercambiarlos.'}
                   </span>
                   <button id="btn-cancelar-sel-tac" type="button" class="px-2.5 py-1 rounded-lg bg-panel text-slate-200 shrink-0">Cancelar</button>
                 </div>`
-              : `<p class="text-[11px] text-slate-400 px-1">Mové en un toque con los botones directos o tocá dos jugadores de distintos grupos para intercambiarlos.</p>`
+              : `<p class="text-[11px] text-slate-400 px-1">Tocá un casillero o titular y luego otro sector (ocupado o libre) para intercambiar al instante, o usá el selector rápido de cada fila.</p>`
           }
+
+          <div class="p-4 rounded-2xl bg-surface border border-emerald-500/25 space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <h3 class="text-sm font-bold text-emerald-400">Sectores de la Estrategia · ${esc(bal.formKey)}</h3>
+              <span class="font-mono text-[11px] text-slate-400">11 casilleros</span>
+            </div>
+            <div class="space-y-2.5">
+              ${lineasAgrupadas
+                .map(
+                  (lg) => `
+                  <div class="space-y-1.5">
+                    <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">${esc(lg.linea)}</p>
+                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                      ${lg.items
+                        .map((sec) => {
+                          const occ = asigSectores.porSlot[sec.slot] || null;
+                          const af = occ ? evaluarAfinidadSector(occ, sec) : null;
+                          const esSelSec = Boolean(occ && occ.id === selId);
+                          return `
+                            <button
+                              type="button"
+                              data-tac-sector="${esc(sec.slot)}"
+                              class="btn-tac-sector min-h-[54px] p-2 rounded-xl border text-left transition-colors flex flex-col justify-between gap-1 ${
+                                esSelSec
+                                  ? 'bg-emerald-500/20 border-emerald-400 ring-1 ring-emerald-400/50'
+                                  : occ
+                                  ? 'bg-canvas/75 border-white/10 hover:border-emerald-400/50'
+                                  : 'bg-canvas/40 border-dashed border-white/15 hover:border-emerald-400/50'
+                              }"
+                            >
+                              <div class="flex items-center justify-between gap-1">
+                                <span class="font-mono text-[11px] font-bold text-emerald-300">${esc(sec.label)}</span>
+                                ${occ ? `<span class="font-mono text-[11px] font-bold text-white tabular-nums">${occ.media}</span>` : `<span class="text-[10px] text-slate-500">Libre</span>`}
+                              </div>
+                              <div class="min-w-0">
+                                <p class="text-xs font-medium ${occ ? 'text-slate-100' : 'text-slate-500'} truncate">${occ ? esc(occ.nombre) : 'Sin asignar'}</p>
+                                ${af ? `<span class="inline-block mt-0.5 px-1.5 py-0.2 rounded border text-[9px] font-semibold ${af.badgeCls}">${esc(af.label)}</span>` : ''}
+                              </div>
+                            </button>`;
+                        })
+                        .join('')}
+                    </div>
+                  </div>`
+                )
+                .join('')}
+            </div>
+          </div>
 
           <div class="p-4 rounded-2xl bg-surface border border-emerald-500/25 space-y-2.5">
             <div class="flex items-center justify-between">
@@ -41073,6 +41448,22 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
   document.querySelectorAll('.btn-tac-swap').forEach((b) => {
     b.onclick = () => {
       if (b.dataset.tacJug) intercambiarTitularSuplente(b.dataset.tacJug);
+    };
+  });
+
+  document.querySelectorAll('.btn-tac-sector').forEach((b) => {
+    b.onclick = () => {
+      const slotId = b.dataset.tacSector;
+      if (slotId) manejarToqueSectorTactico(slotId);
+    };
+  });
+
+  document.querySelectorAll('.sel-tac-sector').forEach((sel) => {
+    sel.onchange = (e) => {
+      e.stopPropagation();
+      const jugId = sel.dataset.tacJug;
+      const slotDestino = sel.value;
+      if (jugId && slotDestino) asignarSectorATitular(jugId, slotDestino);
     };
   });
 
