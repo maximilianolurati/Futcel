@@ -1063,6 +1063,60 @@ export function diasRestantesContratoVirtual(
   return Math.max(0, Math.round(anios * 365));
 }
 
+export function filtrarPayloadJugadorReal<T extends Record<string, unknown>>(
+  cambiosRaw: T,
+  filaOriginal?: Record<string, unknown> | null,
+  columnasReales?: Iterable<string> | null
+): Partial<T> {
+  const realesSet = columnasReales ? new Set(columnasReales) : null;
+  const filaSet = filaOriginal && typeof filaOriginal === 'object' ? new Set(Object.keys(filaOriginal)) : null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(cambiosRaw || {})) {
+    if (k === '_salaScope' || k === '_permitirLimpiarCesionCoprop' || v === undefined) continue;
+    if (k === 'atributos') {
+      const enReales = Boolean(realesSet && realesSet.size > 0 && realesSet.has('atributos'));
+      const enFila = Boolean(filaSet && filaSet.has('atributos'));
+      if (!enReales && !enFila) continue;
+    }
+    if (realesSet && realesSet.size > 0 && !realesSet.has(k)) continue;
+    if (!realesSet && filaSet && k !== 'id' && !filaSet.has(k)) continue;
+    out[k] = v;
+  }
+  return out as Partial<T>;
+}
+
+export function obtenerInfoVencimientoContrato(
+  jugador: { contrato_vence_en?: string | null; anios_contrato?: number | null; atributos?: Record<string, unknown> | null },
+  fechaVirtualISO = '2026-04-15'
+): { fechaVenceIso: string; fechaLabel: string; dias: number; restanteTxt: string; enUltimos6Meses: boolean } {
+  const baseIso = /^\d{4}-\d{2}-\d{2}/.test(String(fechaVirtualISO || '')) ? String(fechaVirtualISO).slice(0, 10) : '2026-04-15';
+  const rawVence =
+    jugador?.contrato_vence_en ||
+    (typeof jugador?.atributos?.contrato_vence_en === 'string' ? jugador.atributos.contrato_vence_en : null);
+  const aniosNum = Math.max(0, Number(jugador?.atributos?.anios_contrato_exacto ?? jugador?.anios_contrato ?? 2));
+  const fechaVenceIso = rawVence && /^\d{4}-\d{2}-\d{2}/.test(rawVence)
+    ? rawVence.slice(0, 10)
+    : calcularFechaVenceContratoISO(aniosNum, baseIso);
+  const m = fechaVenceIso.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const fechaLabel = m ? `${m[3]}/${m[2]}/${m[1]}` : fechaVenceIso;
+  const dias = diasRestantesContratoVirtual({ ...jugador, contrato_vence_en: fechaVenceIso }, baseIso);
+  const aniosRest = Math.floor(dias / 365);
+  const mesesRest = Math.floor((dias % 365) / 30);
+  let restanteTxt = '';
+  if (dias <= 0) {
+    restanteTxt = 'Vencido';
+  } else if (aniosRest > 0 && mesesRest > 0) {
+    restanteTxt = `${aniosRest} ${aniosRest === 1 ? 'año' : 'años'} y ${mesesRest} ${mesesRest === 1 ? 'mes' : 'meses'}`;
+  } else if (aniosRest > 0) {
+    restanteTxt = `${aniosRest} ${aniosRest === 1 ? 'año' : 'años'}`;
+  } else if (mesesRest > 0) {
+    restanteTxt = `${mesesRest} ${mesesRest === 1 ? 'mes' : 'meses'}`;
+  } else {
+    restanteTxt = `${dias} ${dias === 1 ? 'día' : 'días'}`;
+  }
+  return { fechaVenceIso, fechaLabel, dias, restanteTxt, enUltimos6Meses: dias <= 180 };
+}
+
 export function detectarAvalExCompanero(
   objetivo: { id?: string; club_id?: string | null; club_origen?: string | null; vinculos_jugadores?: Record<string, number> | null; atributos?: Record<string, unknown> | null },
   plantelActual: Array<{ id: string; nombre: string; club_origen?: string | null; vinculos_jugadores?: Record<string, number> | null; atributos?: Record<string, unknown> | null }>
@@ -2915,13 +2969,15 @@ export function FichaClasicaPartido({
           <div className="space-y-1.5 text-left">
             {resumen.golesL.map((g, i) => (
               <p key={`gl-${i}`} className="text-[11px] sm:text-xs text-slate-100 leading-snug tabular-nums">
-                {formatearGolFicha(g)}
+                <span data-jugador-nombre={g.jugador || ''} className="cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">
+                  {formatearGolFicha(g)}
+                </span>
               </p>
             ))}
             {resumen.tarjetasL.map((t, i) => (
               <div key={`tl-${i}`} className="flex items-center gap-1.5 text-[11px] text-slate-300 tabular-nums">
                 <span className={`inline-block w-2 h-2.5 rounded-[2px] shrink-0 ${t.tarjeta === 'ROJA' ? 'bg-rose-500' : 'bg-amber-400'}`} />
-                <span>
+                <span data-jugador-nombre={t.jugador || ''} className="cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">
                   {t.jugador || 'Jugador'} {Number(t.min || 0)}&apos;
                 </span>
               </div>
@@ -2930,7 +2986,9 @@ export function FichaClasicaPartido({
               <div className="pt-0.5 border-t border-white/5 space-y-0.5">
                 {resumen.cambiosL.map((c, i) => (
                   <p key={`cl-${i}`} className="text-[10.5px] text-slate-400 leading-snug tabular-nums">
-                    {Number(c.min || 0)}&apos; Sale {c.sale || '-'} → Entra {c.entra || '-'}
+                    {Number(c.min || 0)}&apos; Sale{' '}
+                    <span data-jugador-nombre={c.sale || ''} className="cursor-pointer hover:text-emerald-300">{c.sale || '-'}</span> → Entra{' '}
+                    <span data-jugador-nombre={c.entra || ''} className="cursor-pointer hover:text-emerald-300">{c.entra || '-'}</span>
                   </p>
                 ))}
               </div>
@@ -2943,12 +3001,14 @@ export function FichaClasicaPartido({
           <div className="space-y-1.5 text-right border-l border-white/10 pl-3 sm:pl-5">
             {resumen.golesV.map((g, i) => (
               <p key={`gv-${i}`} className="text-[11px] sm:text-xs text-slate-100 leading-snug tabular-nums">
-                {formatearGolFicha(g)}
+                <span data-jugador-nombre={g.jugador || ''} className="cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">
+                  {formatearGolFicha(g)}
+                </span>
               </p>
             ))}
             {resumen.tarjetasV.map((t, i) => (
               <div key={`tv-${i}`} className="flex items-center justify-end gap-1.5 text-[11px] text-slate-300 tabular-nums">
-                <span>
+                <span data-jugador-nombre={t.jugador || ''} className="cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">
                   {t.jugador || 'Jugador'} {Number(t.min || 0)}&apos;
                 </span>
                 <span className={`inline-block w-2 h-2.5 rounded-[2px] shrink-0 ${t.tarjeta === 'ROJA' ? 'bg-rose-500' : 'bg-amber-400'}`} />
@@ -2958,7 +3018,9 @@ export function FichaClasicaPartido({
               <div className="pt-0.5 border-t border-white/5 space-y-0.5">
                 {resumen.cambiosV.map((c, i) => (
                   <p key={`cv-${i}`} className="text-[10.5px] text-slate-400 leading-snug tabular-nums">
-                    {Number(c.min || 0)}&apos; Sale {c.sale || '-'} → Entra {c.entra || '-'}
+                    {Number(c.min || 0)}&apos; Sale{' '}
+                    <span data-jugador-nombre={c.sale || ''} className="cursor-pointer hover:text-emerald-300">{c.sale || '-'}</span> → Entra{' '}
+                    <span data-jugador-nombre={c.entra || ''} className="cursor-pointer hover:text-emerald-300">{c.entra || '-'}</span>
                   </p>
                 ))}
               </div>
@@ -3054,7 +3116,10 @@ export function FichaClasicaPartido({
               <div className="min-w-0">
                 <p className="text-[10px] uppercase tracking-wider text-amber-300 font-semibold">Jugador del partido (MVP)</p>
                 <p className="font-semibold text-white truncate">
-                  {resumen.mvp.nombre} <span className="text-slate-400 font-normal">({resumen.mvp.pos || 'MED'})</span>
+                  <span data-jugador-nombre={resumen.mvp.nombre || ''} className="cursor-pointer hover:text-emerald-300 underline decoration-white/20 underline-offset-2">
+                    {resumen.mvp.nombre}
+                  </span>{' '}
+                  <span className="text-slate-400 font-normal">({resumen.mvp.pos || 'MED'})</span>
                 </p>
               </div>
               <span className="font-mono text-base font-bold text-amber-300 tabular-nums shrink-0">
@@ -3087,7 +3152,7 @@ export function FichaClasicaPartido({
                   const nota = j.nota ?? resumen.notasL.get(j.nombre || '');
                   return (
                     <div key={`fl-${i}`} className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                      <span className="truncate text-slate-100">
+                      <span data-jugador-nombre={j.nombre || ''} className="truncate text-slate-100 cursor-pointer hover:text-emerald-300">
                         <span className="text-[9px] font-mono text-slate-400 mr-1.5">{j.pos || 'MED'}</span>
                         {j.nombre}
                       </span>
@@ -3099,7 +3164,7 @@ export function FichaClasicaPartido({
                   <div className="pt-1 mt-1 border-t border-white/5 space-y-0.5">
                     {resumen.cambiosL.map((c, i) => (
                       <div key={`fcl-${i}`} className="flex items-center justify-between gap-2 text-[10.5px] text-slate-400 tabular-nums">
-                        <span className="truncate">↑ {c.entra || '-'}</span>
+                        <span data-jugador-nombre={c.entra || ''} className="truncate cursor-pointer hover:text-emerald-300">↑ {c.entra || '-'}</span>
                         <span className="font-mono shrink-0">{Number(c.min || 0)}&apos;</span>
                       </div>
                     ))}
@@ -3115,7 +3180,7 @@ export function FichaClasicaPartido({
                   const nota = j.nota ?? resumen.notasV.get(j.nombre || '');
                   return (
                     <div key={`fv-${i}`} className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-                      <span className="truncate text-slate-100">
+                      <span data-jugador-nombre={j.nombre || ''} className="truncate text-slate-100 cursor-pointer hover:text-emerald-300">
                         <span className="text-[9px] font-mono text-slate-400 mr-1.5">{j.pos || 'MED'}</span>
                         {j.nombre}
                       </span>
@@ -3127,7 +3192,7 @@ export function FichaClasicaPartido({
                   <div className="pt-1 mt-1 border-t border-white/5 space-y-0.5">
                     {resumen.cambiosV.map((c, i) => (
                       <div key={`fcv-${i}`} className="flex items-center justify-between gap-2 text-[10.5px] text-slate-400 tabular-nums">
-                        <span className="truncate">↑ {c.entra || '-'}</span>
+                        <span data-jugador-nombre={c.entra || ''} className="truncate cursor-pointer hover:text-emerald-300">↑ {c.entra || '-'}</span>
                         <span className="font-mono shrink-0">{Number(c.min || 0)}&apos;</span>
                       </div>
                     ))}
@@ -4178,6 +4243,41 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
       data-enviando-oferta={enviandoOferta ? 'true' : 'false'}
       data-inicio-subtab={inicioSubtab}
       className="hidden"
+      onClickCapture={(e) => {
+        const target = e.target instanceof Element ? e.target.closest('[data-jugador-id], [data-jugador-nombre]') : null;
+        if (!target) return;
+        const jId = target.getAttribute('data-jugador-id') || '';
+        const jNom = target.getAttribute('data-jugador-nombre') || '';
+        if (!jId && !jNom) return;
+        const claveNom = normalizarNombreJugadorClave(jNom);
+        const pool = [
+          ...plantelConGrupoMemo,
+          ...(Array.isArray(inicioDatos?.mercado_lista) ? inicioDatos.mercado_lista : []),
+        ];
+        let encontrado: unknown =
+          (jId ? pool.find((x) => String(x?.id || '') === String(jId)) : null) ||
+          (claveNom ? pool.find((x) => normalizarNombreJugadorClave(x?.nombre) === claveNom) : null);
+        if (!encontrado && ofertaEmergente) {
+          const coincideOferta =
+            (jId && String(ofertaEmergente.jugador_id || '') === String(jId)) ||
+            (claveNom && normalizarNombreJugadorClave(ofertaEmergente.jugador_nombre) === claveNom);
+          if (coincideOferta) {
+            encontrado = {
+              id: ofertaEmergente.jugador_id || `oferta-${ofertaEmergente.id}`,
+              nombre: ofertaEmergente.jugador_nombre,
+              posicion: ofertaEmergente.jugador_posicion,
+              edad: ofertaEmergente.jugador_edad,
+              media: ofertaEmergente.jugador_media,
+              club_nombre: ofertaEmergente.es_venta
+                ? inicioDatos?.club_nombre || ''
+                : ofertaEmergente.club_contraparte_nombre || '',
+            };
+          }
+        }
+        if (!encontrado) return;
+        e.stopPropagation();
+        setFichaActiva(normalizarJugadorBlindado(encontrado as Record<string, unknown>));
+      }}
     >
       <header className="h-14 flex items-center justify-between px-4">
         <div className="min-w-0">
@@ -4415,7 +4515,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                       (inicioDatos?.prestamos_salientes || []).map((pr) => (
                         <div key={pr.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-black/25 px-3 py-2 text-xs">
                           <div>
-                            <p className="font-semibold text-white">{pr.jugador_nombre}</p>
+                            <p data-jugador-id={pr.jugador_id} data-jugador-nombre={pr.jugador_nombre} className="font-semibold text-white cursor-pointer hover:text-emerald-300">{pr.jugador_nombre}</p>
                             <p className="text-[11px] text-slate-400">En: {pr.club_receptor_nombre} · Retorno: {pr.retorno_fecha}</p>
                             <p className="text-[10px] text-amber-300">
                               {pr.opcion_compra_monto && pr.opcion_compra_monto > 0
@@ -4438,7 +4538,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                         const rc = pr.resumen_cesion;
                         return (
                           <div key={`prog-${pr.id}`} className="rounded-lg bg-black/25 px-3 py-2 text-xs space-y-1">
-                            <p className="font-semibold text-white">{pr.jugador_nombre} · <span className="text-sky-300">{pr.club_receptor_nombre}</span></p>
+                            <p className="font-semibold text-white"><span data-jugador-id={pr.jugador_id} data-jugador-nombre={pr.jugador_nombre} className="cursor-pointer hover:text-emerald-300">{pr.jugador_nombre}</span> · <span className="text-sky-300">{pr.club_receptor_nombre}</span></p>
                             <p className="font-mono text-[11px] text-slate-300">
                               {rc?.pj || 0} PJ · {rc?.minutos || 0}&apos; · {rc?.goles || 0}G/{rc?.asistencias || 0}A · Nota {Number(rc?.nota_media || 6.5).toFixed(1)} · XP +{Number(pr.xp_prestamo_acumulada || 0).toFixed(2)}
                             </p>
@@ -4618,7 +4718,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                                           <span className={`font-mono text-xs font-bold w-8 shrink-0 ${bloque.key === 'TITULAR' ? 'text-emerald-400' : bloque.key === 'CONVOCADO' ? 'text-sky-300' : 'text-slate-400'}`}>
                                             {j.posicion}
                                           </span>
-                                          <span className="text-sm font-semibold text-white truncate">{j.nombre}</span>
+                                          <span data-jugador-id={j.id} data-jugador-nombre={j.nombre} className="text-sm font-semibold text-white truncate cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">{j.nombre}</span>
                                           <span className="font-mono text-[11px] text-slate-400 shrink-0 tabular-nums">{j.edad}a</span>
                                         </div>
                                         <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-9 mt-0.5 text-[10px] tabular-nums">
@@ -4739,7 +4839,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                                 return (
                                   <div key={j.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
                                     <div className="min-w-0">
-                                      <p className="font-semibold text-white truncate">{j.posicion} · {j.nombre} · {j.edad}a · MED {j.media}</p>
+                                      <p className="font-semibold text-white truncate">{j.posicion} · <span data-jugador-id={j.id} data-jugador-nombre={j.nombre} className="cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">{j.nombre}</span> · {j.edad}a · MED {j.media}</p>
                                       {ins.cesionTexto ? <span className="mr-1.5 inline-block text-[10px] text-sky-300">{ins.cesionTexto}</span> : null}
                                       {ins.copropiedadTexto ? <span className="inline-block text-[10px] text-amber-300">{ins.copropiedadTexto}</span> : null}
                                     </div>
@@ -5007,7 +5107,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                   ) : (
                     torneosEstadisticasMemo.map((est, idx) => (
                       <div key={`${est?.clubId || 'c'}-${est?.nombre || 'j'}-${idx}`} className="flex items-center justify-between border-b border-white/5 py-1.5">
-                        <span className="text-white truncate">{idx + 1}. {est?.nombre || 'Jugador'}</span>
+                        <span data-jugador-nombre={est?.nombre || ''} className="text-white truncate cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">{idx + 1}. {est?.nombre || 'Jugador'}</span>
                         <span className="font-mono text-emerald-300">{est?.goles ?? 0}G · {est?.asistencias ?? 0}A</span>
                       </div>
                     ))
@@ -5063,6 +5163,20 @@ export default function App({ perfil, inicioDatos, onRecargarDatos }: AuthGatePr
                 </div>
                 <button type="button" onClick={() => setFichaActiva(null)} className="rounded-lg bg-white/10 px-2.5 py-1 text-slate-200">✕</button>
               </div>
+              {(() => {
+                const infoContrato = obtenerInfoVencimientoContrato(fichaActiva, calFechaIsoKey || '2026-04-15');
+                return (
+                  <div className="rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] space-y-0.5 tabular-nums">
+                    <p className="font-semibold text-slate-200">
+                      Contrato hasta: <span className="font-mono text-emerald-300">{infoContrato.fechaLabel}</span>
+                    </p>
+                    <p className={infoContrato.enUltimos6Meses ? 'font-semibold text-amber-300' : 'text-slate-400'}>
+                      Faltan: {infoContrato.restanteTxt}
+                      {infoContrato.enUltimos6Meses ? ' · Últimos 6 meses: habilitado para precontrato libre' : ''}
+                    </p>
+                  </div>
+                );
+              })()}
               {fichaActiva.es_respaldo ? (
                 <p className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-3 py-2 text-[11px] text-emerald-200">
                   Traspaso acordado · Llegada: {fichaActiva.fecha_llegada || 'Próxima ventana'} · {Number(fichaActiva.monto_acordado || 0) > 0 ? `$${Number(fichaActiva.monto_acordado || 0).toLocaleString('es-AR')}` : 'Libre ($0)'} ({fichaActiva.porcentaje_adquirido || 100}% pase)
@@ -5523,6 +5637,7 @@ export interface OfertaEmergenteCardData {
   ultimo_emisor_club_id?: string | null;
   club_contraparte_nombre: string;
   club_contraparte_escudo_url?: string | null;
+  jugador_id?: string | null;
   jugador_nombre: string;
   jugador_posicion: string;
   jugador_edad: number;
@@ -5644,7 +5759,7 @@ export function ModalOfertaEmergente({
         <div className="rounded-2xl border border-white/10 bg-black/30 p-3.5 space-y-2">
           <div className="flex items-center justify-between gap-2">
             <div className="min-w-0">
-              <p className="truncate text-lg font-bold text-white">{oferta.jugador_nombre}</p>
+              <p data-jugador-id={oferta.jugador_id || undefined} data-jugador-nombre={oferta.jugador_nombre} className="truncate text-lg font-bold text-white cursor-pointer hover:text-emerald-300 underline decoration-white/20 underline-offset-2">{oferta.jugador_nombre}</p>
               <p className="text-xs text-slate-300">
                 {oferta.jugador_posicion} · {oferta.jugador_edad} años ·{' '}
                 <strong className="text-emerald-300">MED {oferta.jugador_media}</strong>
