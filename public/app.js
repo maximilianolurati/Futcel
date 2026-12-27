@@ -4503,7 +4503,7 @@ async function upsertOfertaIdempotente(
       const colsMkt = _columnasRealesPorTabla.get(tablaReal);
       let q = sbClient
         .from(tablaReal)
-        .select('*')
+        .select('id,estado,jornada_creada,jugador_id,codigo_externo_jugador,club_ofertante_id,clave_idempotencia,condiciones,detalle')
         .eq('sala_id', payloadNorm.sala_id)
         .eq('club_ofertante_id', payloadNorm.club_ofertante_id);
       if (targetJugId && (!colsMkt || colsMkt.size === 0 || colsMkt.has('jugador_id'))) {
@@ -8707,6 +8707,60 @@ const TABLAS_SALA_SCOPED = new Set([
   'chat_liga',
 ]);
 const SALAS_LISTA_SELECT = 'id,codigo,nombre,temporada_actual,jornada_actual,fase_estado,created_at,creador_token:config_competiciones->>creador_token';
+const AUTO_REFRESH_MIN_INTERVAL_MS = 60000;
+const SALAS_SELECT_COMPLETO = 'id,codigo,nombre,fase_estado,temporada_actual,jornada_actual,created_at,config_competiciones';
+const COMPETICIONES_SELECT_MIN = 'id,sala_id,nombre,codigo_externo,tipo,formato,pais,orden,campeon_club_id,fase_actual';
+const CLUBES_SELECT_MIN = 'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,dt_nombre,dt_estrellas,dt_estilo,dt_personalidad,dt_plan_cambios,directiva_presidente,estadio_config,patrocinio,opinion_aficion,armonia_vestuario,moral_hinchada,listo_siguiente_jornada,reputacion,nivel_base,clasico_rival_id,color_primario,color_secundario,escudo_url,codigo_externo,ciudad';
+const JUGADORES_SELECT_MIN = 'id,sala_id,club_id,nombre,posicion,edad,media,potencial,valor,salario,anios_contrato,clausula_rescision,titular,en_mercado,retirado,dorsal,minutos_temporada,pedir_continuidad,rol_tactico,es_capitan,personalidad,forma,animo,velocidad,altura,tecnica,nacionalidad,es_canterano,afecto_hinchada,virtudes,max_ranuras_virtud,cuota_minutos,atributos,historial_carrera';
+// Sin 'cronica' ni 'relatos' en la descarga masiva: se piden bajo demanda al abrir el resumen de un partido concreto.
+const PARTIDOS_SELECT_MIN = 'id,sala_id,competicion_id,temporada,jornada,fase,grupo,local_id,visitante_id,goles_local,goles_visitante,penales_local,penales_visitante,jugado,fecha_programada';
+const PARTICIPANTES_SELECT_MIN = 'id,competicion_id,club_id,grupo,pj,pg,pe,pp,gf,gc,puntos,eliminado';
+const HISTORIAL_TEMPORADAS_SELECT_MIN = 'id,sala_id,temporada,resumen,created_at';
+const MOVIMIENTOS_SELECT_MIN = 'id,sala_id,club_id,temporada,tipo,concepto,monto,created_at';
+const ENTRENADORES_SELECT_MIN = 'id,sala_id,club_id,nombre,estrellas,estilo_preferido,personalidad,nacionalidad,edad,estado';
+const OFERTAS_SELECT_MIN = 'id,sala_id,jugador_id,jugador_nombre,club_origen_id,club_ofertante_id,monto_oferta,contraoferta_monto,estado,tipo_objetivo,mensaje,created_at,clave_idempotencia,condiciones,detalle';
+const CHAT_LIGA_SELECT_MIN = 'id,sala_id,club_id,autor_token,autor_nombre,club_nombre,mensaje,tipo,created_at';
+
+function construirSelectSeguro(tabla, selectBase, { excluir = [] } = {}) {
+  const exclSet = new Set((excluir || []).map((x) => String(x).trim()));
+  const bloqSet = _columnasBloqueadasPorTabla.get(tabla);
+  const realesSet = _columnasRealesPorTabla.get(tabla);
+  const baseCols = String(selectBase || '')
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean);
+  const filtradas = baseCols.filter((c) => {
+    if (exclSet.has(c)) return false;
+    if (bloqSet && bloqSet.has(c)) return false;
+    if (realesSet && realesSet.size > 0 && !realesSet.has(c)) return false;
+    return true;
+  });
+  return (filtradas.length > 0 ? filtradas : ['id']).join(',');
+}
+
+async function ejecutarSelectConFallbackColumnas(tabla, selectBase, ejecutarFn, { excluir = [], maxReintentos = 8 } = {}) {
+  let actualCols = construirSelectSeguro(tabla, selectBase, { excluir })
+    .split(',')
+    .map((c) => c.trim())
+    .filter(Boolean);
+  for (let intento = 0; intento < maxReintentos; intento += 1) {
+    const selStr = actualCols.join(',');
+    const res = await ejecutarFn(selStr);
+    if (!res?.error) return res;
+    const code = String(res.error.code || '');
+    if (code === '42703' || code === 'PGRST204') {
+      const colBad = extraerColumnaFaltanteErrorSupabase(res.error);
+      if (colBad && actualCols.includes(colBad)) {
+        if (!_columnasBloqueadasPorTabla.has(tabla)) _columnasBloqueadasPorTabla.set(tabla, new Set());
+        _columnasBloqueadasPorTabla.get(tabla).add(colBad);
+        actualCols = actualCols.filter((c) => c !== colBad);
+        if (actualCols.length > 0) continue;
+      }
+    }
+    return res;
+  }
+  return { data: null, error: null };
+}
 
 const db = {
   async listarSalas() {
@@ -8722,12 +8776,28 @@ const db = {
   async buscarSalaPorCodigo(codigo) {
     const clean = codigo.trim().toUpperCase();
     if (USAR_SUPABASE) {
-      const { data, error } = await sbClient.from('salas').select('*').eq('codigo', clean).maybeSingle();
+      const { data, error } = await ejecutarSelectConFallbackColumnas('salas', SALAS_SELECT_COMPLETO, (sel) =>
+        sbClient.from('salas').select(sel).eq('codigo', clean).maybeSingle()
+      );
       if (error) throw error;
       return data;
     }
     await hidratarLocalDB();
     return leerLocalDB().salas.find((s) => s.codigo === clean) || null;
+  },
+
+  async cargarCronicaPartido(partidoId, salaId = null) {
+    if (!partidoId) return [];
+    if (USAR_SUPABASE) {
+      let q = sbClient.from('partidos').select('id,cronica').eq('id', partidoId);
+      if (salaId) q = q.eq('sala_id', salaId);
+      const { data, error } = await conTimeoutRed(q.maybeSingle(), 15000);
+      if (error) throw error;
+      return Array.isArray(data?.cronica) ? data.cronica : [];
+    }
+    await hidratarLocalDB();
+    const row = (leerLocalDB().partidos || []).find((p) => p.id === partidoId);
+    return Array.isArray(row?.cronica) ? row.cronica : [];
   },
 
   async cargarMundoCompleto(salaId) {
@@ -8764,96 +8834,111 @@ const db = {
         return { data: acumulado, error: null };
       };
 
-      // Etapa 1: sala actual (una sola fila)
-      const { data: sala, error: e1 } = await sbClient
-        .from('salas')
-        .select('id,codigo,nombre,fase_estado,temporada_actual,jornada_actual,created_at,config_competiciones')
-        .eq('id', salaId)
-        .single();
-      let salaFinal = sala;
-      let errSala = e1;
-      if (errSala && (errSala.code === 'PGRST204' || errSala.code === '42703')) {
-        const retrySala = await sbClient.from('salas').select('*').eq('id', salaId).single();
-        salaFinal = retrySala.data;
-        errSala = retrySala.error;
-      }
+      // Etapa 1: sala actual con columnas explícitas (sin select('*'))
+      const { data: salaFinal, error: errSala } = await ejecutarSelectConFallbackColumnas('salas', SALAS_SELECT_COMPLETO, (sel) =>
+        sbClient.from('salas').select(sel).eq('id', salaId).single()
+      );
       if (errSala) throw errSala;
       registrarColumnasRealesTabla('salas', salaFinal);
 
-      // Etapa 2: competiciones y clubes sin count: 'exact' para evitar scans pesados
-      const { data: competicionesRaw, error: e2 } = await cargarPaginadoSupabase(
-        () =>
-          sbClient
-            .from('competiciones')
-            .select('*')
-            .eq('sala_id', salaId)
-            .order('orden', { ascending: true })
-            .order('id', { ascending: true }),
-        { pageSize: 200, minPageSize: 50 }
+      // Etapa 2: competiciones y clubes con columnas explícitas
+      const { data: competicionesRaw, error: e2 } = await ejecutarSelectConFallbackColumnas(
+        'competiciones',
+        COMPETICIONES_SELECT_MIN,
+        (sel) =>
+          cargarPaginadoSupabase(
+            () =>
+              sbClient
+                .from('competiciones')
+                .select(sel)
+                .eq('sala_id', salaId)
+                .order('orden', { ascending: true })
+                .order('id', { ascending: true }),
+            { pageSize: 200, minPageSize: 50 }
+          )
       );
       if (e2) throw e2;
       registrarColumnasRealesTabla('competiciones', competicionesRaw);
 
-      const { data: clubesRaw, error: e3 } = await cargarPaginadoSupabase(
-        () =>
-          sbClient
-            .from('clubes')
-            .select('*')
-            .eq('sala_id', salaId)
-            .order('nombre', { ascending: true })
-            .order('id', { ascending: true }),
-        { pageSize: 300, minPageSize: 75 }
+      const { data: clubesRaw, error: e3 } = await ejecutarSelectConFallbackColumnas(
+        'clubes',
+        CLUBES_SELECT_MIN,
+        (sel) =>
+          cargarPaginadoSupabase(
+            () =>
+              sbClient
+                .from('clubes')
+                .select(sel)
+                .eq('sala_id', salaId)
+                .order('nombre', { ascending: true })
+                .order('id', { ascending: true }),
+            { pageSize: 300, minPageSize: 75 }
+          )
       );
       if (e3) throw e3;
       registrarColumnasRealesTabla('clubes', clubesRaw);
 
-      // Etapa 3: jugadores paginados secuencialmente (sin competir por CPU con partidos)
-      const { data: jugadores, error: e4 } = await cargarPaginadoSupabase(
-        () =>
-          sbClient
-            .from('jugadores')
-            .select('*')
-            .eq('sala_id', salaId)
-            .eq('retirado', false)
-            .order('id', { ascending: true }),
-        { pageSize: 500, minPageSize: 120 }
+      // Etapa 3: jugadores paginados con columnas explícitas
+      const { data: jugadores, error: e4 } = await ejecutarSelectConFallbackColumnas(
+        'jugadores',
+        JUGADORES_SELECT_MIN,
+        (sel) =>
+          cargarPaginadoSupabase(
+            () =>
+              sbClient
+                .from('jugadores')
+                .select(sel)
+                .eq('sala_id', salaId)
+                .eq('retirado', false)
+                .order('id', { ascending: true }),
+            { pageSize: 500, minPageSize: 120 }
+          )
       );
       if (e4) throw e4;
       registrarColumnasRealesTabla('jugadores', jugadores);
 
-      // Etapa 4: partidos paginados en lotes chicos (tolerante a statement_timeout 57014)
-      const { data: partidosRaw, error: e5 } = await cargarPaginadoSupabase(
-        () =>
-          sbClient
-            .from('partidos')
-            .select('*')
-            .eq('sala_id', salaId)
-            .order('jornada', { ascending: true })
-            .order('id', { ascending: true }),
-        { pageSize: 250, minPageSize: 60 }
+      // Etapa 4: partidos SIN cronica ni relatos (se cargan bajo demanda al abrir un resumen concreto)
+      const { data: partidosRaw, error: e5 } = await ejecutarSelectConFallbackColumnas(
+        'partidos',
+        PARTIDOS_SELECT_MIN,
+        (sel) =>
+          cargarPaginadoSupabase(
+            () =>
+              sbClient
+                .from('partidos')
+                .select(sel)
+                .eq('sala_id', salaId)
+                .order('jornada', { ascending: true })
+                .order('id', { ascending: true }),
+            { pageSize: 400, minPageSize: 100 }
+          ),
+        { excluir: ['cronica', 'relatos'] }
       );
       if (e5) throw e5;
       registrarColumnasRealesTabla('partidos', partidosRaw);
 
-      // Etapa 5: tablas livianas en paralelo (con catch individual para no romper la sala)
+      // Etapa 5: tablas livianas con columnas explícitas
       const [resHist, resMov, resEnt, resPart] = await Promise.all([
-        sbClient.from('historial_temporadas').select('*').eq('sala_id', salaId).order('temporada', { ascending: false }).limit(30),
-        sbClient
-          .from('movimientos_financieros')
-          .select('*')
-          .eq('sala_id', salaId)
-          .order('created_at', { ascending: false })
-          .limit(200),
-        sbClient.from('entrenadores').select('*').eq('sala_id', salaId).order('estrellas', { ascending: false }).limit(200),
+        ejecutarSelectConFallbackColumnas('historial_temporadas', HISTORIAL_TEMPORADAS_SELECT_MIN, (sel) =>
+          sbClient.from('historial_temporadas').select(sel).eq('sala_id', salaId).order('temporada', { ascending: false }).limit(30)
+        ),
+        ejecutarSelectConFallbackColumnas('movimientos_financieros', MOVIMIENTOS_SELECT_MIN, (sel) =>
+          sbClient.from('movimientos_financieros').select(sel).eq('sala_id', salaId).order('created_at', { ascending: false }).limit(150)
+        ),
+        ejecutarSelectConFallbackColumnas('entrenadores', ENTRENADORES_SELECT_MIN, (sel) =>
+          sbClient.from('entrenadores').select(sel).eq('sala_id', salaId).order('estrellas', { ascending: false }).limit(150)
+        ),
         (competicionesRaw || []).length > 0
-          ? cargarPaginadoSupabase(
-              () =>
-                sbClient
-                  .from('participantes_competicion')
-                  .select('*')
-                  .in('competicion_id', (competicionesRaw || []).map((c) => c.id))
-                  .order('id', { ascending: true }),
-              { pageSize: 500, minPageSize: 150 }
+          ? ejecutarSelectConFallbackColumnas('participantes_competicion', PARTICIPANTES_SELECT_MIN, (sel) =>
+              cargarPaginadoSupabase(
+                () =>
+                  sbClient
+                    .from('participantes_competicion')
+                    .select(sel)
+                    .in('competicion_id', (competicionesRaw || []).map((c) => c.id))
+                    .order('id', { ascending: true }),
+                { pageSize: 500, minPageSize: 150 }
+              )
             )
           : Promise.resolve({ data: [], error: null }),
         cargarBaseDatosExterna().catch(() => null),
@@ -8873,24 +8958,18 @@ const db = {
 
       let ofertas_mercado = [];
       try {
-        const { data: oMkt, error: eMkt } = await sbClient
-          .from('ofertas_mercado')
-          .select('*')
-          .eq('sala_id', salaId)
-          .order('created_at', { ascending: false })
-          .limit(200);
+        const { data: oMkt, error: eMkt } = await ejecutarSelectConFallbackColumnas('ofertas_mercado', OFERTAS_SELECT_MIN, (sel) =>
+          sbClient.from('ofertas_mercado').select(sel).eq('sala_id', salaId).order('created_at', { ascending: false }).limit(150)
+        );
         if (!eMkt) {
           tablaOfertasRemota = 'ofertas_mercado';
           ofertas_mercado = oMkt || [];
           registrarColumnasRealesTabla('ofertas_mercado', ofertas_mercado);
         } else if (esErrorTablaInexistente(eMkt)) {
           tablaOfertasRemota = 'ofertas_fichajes';
-          const { data: oFic } = await sbClient
-            .from('ofertas_fichajes')
-            .select('*')
-            .eq('sala_id', salaId)
-            .order('created_at', { ascending: false })
-            .limit(200);
+          const { data: oFic } = await ejecutarSelectConFallbackColumnas('ofertas_fichajes', OFERTAS_SELECT_MIN, (sel) =>
+            sbClient.from('ofertas_fichajes').select(sel).eq('sala_id', salaId).order('created_at', { ascending: false }).limit(150)
+          );
           ofertas_mercado = oFic || [];
           registrarColumnasRealesTabla('ofertas_fichajes', ofertas_mercado);
         }
@@ -8912,12 +8991,9 @@ const db = {
 
       let chat_liga = [];
       try {
-        const { data: chatData, error: eChat } = await sbClient
-          .from('chat_liga')
-          .select('*')
-          .eq('sala_id', salaId)
-          .order('created_at', { ascending: false })
-          .limit(80);
+        const { data: chatData, error: eChat } = await ejecutarSelectConFallbackColumnas('chat_liga', CHAT_LIGA_SELECT_MIN, (sel) =>
+          sbClient.from('chat_liga').select(sel).eq('sala_id', salaId).order('created_at', { ascending: false }).limit(60)
+        );
         if (!eChat && Array.isArray(chatData)) {
           chat_liga = chatData.slice().reverse();
         }
@@ -9057,9 +9133,12 @@ const db = {
     return rows;
   },
 
-  async actualizarPorId(tabla, id, cambios, salaIdScope = null, condicionesExtra = null) {
+  async actualizarPorId(tabla, id, cambios, salaIdScope = null, condicionesExtra = null, opciones = null) {
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     const tieneCond = condicionesExtra && typeof condicionesExtra === 'object' && Object.keys(condicionesExtra).length > 0;
+    const usarMinimal =
+      opciones?.returning === 'minimal' ||
+      (opciones?.returning !== 'representation' && tablaReal === 'salas');
     const prevJugMem = tablaReal === 'jugadores' ? (state.jugadores || []).find((x) => x.id === id) || null : null;
     const prevClubMem = tablaReal === 'clubes' ? (state.clubes || []).find((x) => x.id === id) || null : null;
     const cambiosProtegidos =
@@ -9101,16 +9180,17 @@ const db = {
       }
       const scopeId = TABLAS_SALA_SCOPED.has(tablaReal) ? (salaIdScope || cambiosProtegidos?.sala_id || state.sala?.id || null) : null;
       const buildQ = (payload) => {
-        let q = sbClient.from(tablaReal).update(payload).eq('id', id);
+        // returning: 'minimal' en PATCH de rutina (reloj, presencia, avanzando_lock_hasta) para no devolver la fila entera
+        let q = sbClient.from(tablaReal).update(payload, { returning: usarMinimal ? 'minimal' : 'representation' }).eq('id', id);
         if (scopeId) q = q.eq('sala_id', scopeId);
         if (tieneCond) {
           for (const [col, val] of Object.entries(condicionesExtra)) {
             if (val === null) q = q.is(col, null);
             else q = q.eq(col, val);
           }
-          return q.select().maybeSingle();
+          return usarMinimal ? q.select('id').maybeSingle() : q.select().maybeSingle();
         }
-        return q.select().single();
+        return usarMinimal ? q : q.select().single();
       };
       let { data, error } = await buildQ(cambiosIni);
       if (error && esErrorHttpNoReintentable(error)) {
@@ -17245,6 +17325,7 @@ function obtenerClavePresenciaUsuario() {
 
 async function registrarPresenciaUsuarioAdminLigera(salaId, { forzar = false } = {}) {
   if (!salaId || !state.sala || state.sala.id !== salaId) return false;
+  if (!forzar && typeof document !== 'undefined' && document.hidden) return false;
   const uid = obtenerClavePresenciaUsuario();
   if (!uid) return false;
   const ahoraMs = Date.now();
@@ -17920,10 +18001,11 @@ function formatearRestanteHorario(horarioIso) {
 }
 
 async function verificarInicioAutomaticoFecha() {
+  if (typeof document !== 'undefined' && document.hidden) return;
   if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.autoSimEnCurso || state.jornadaEnCursoLock || state.avanceEnCursoLock) return;
   const ahoraMs = Date.now();
-  // Enfriamiento mínimo de 5000 ms entre evaluaciones automáticas del reloj para evitar re-disparos en bucle
-  if (ahoraMs - Number(state.ultimaEvalRelojAutoTs || 0) < 5000) return;
+  // Enfriamiento mínimo de 60000 ms entre evaluaciones automáticas del reloj para ahorrar Egress y evitar bucles
+  if (ahoraMs - Number(state.ultimaEvalRelojAutoTs || 0) < AUTO_REFRESH_MIN_INTERVAL_MS) return;
   state.ultimaEvalRelojAutoTs = ahoraMs;
   if (estaAvanceBloqueadoRemoto(state.sala)) return;
   if (isTransmisionEnVivoActiva(state.sala)) return;
@@ -18011,6 +18093,8 @@ function iniciarRelojSala() {
   }
   if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
   state.relojSalaTimerId = setInterval(() => {
+    // Pausar completamente el polling/evaluación automática cuando la pestaña está oculta
+    if (typeof document !== 'undefined' && document.hidden) return;
     if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
     const ahoraTick = Date.now();
     const calRaw = state.sala?.config_competiciones?.calendario;
@@ -18042,7 +18126,7 @@ function iniciarRelojSala() {
     const tsTick = proximoTickIso ? Date.parse(proximoTickIso) : NaN;
     if (
       !pausadoInact &&
-      ahoraTick - Number(state.ultimaEvalRelojAutoTs || 0) >= 5000 &&
+      ahoraTick - Number(state.ultimaEvalRelojAutoTs || 0) >= AUTO_REFRESH_MIN_INTERVAL_MS &&
       !estaEnPausaNocturnaAR(ahoraTick) &&
       ((horarioIso && Number.isFinite(tsHorario) && ahoraTick >= tsHorario) ||
         (Number.isFinite(tsTick) && ahoraTick >= tsTick))
@@ -23924,13 +24008,27 @@ async function iniciarLigaDesdeLobby() {
   }
 }
 
-async function abrirSala(salaId, { desdeRealtime = false } = {}) {
+async function abrirSala(salaId, { desdeRealtime = false, forzar = false } = {}) {
   if (!puedeEntrarAlJuego()) {
     renderizarTodo();
     return;
   }
-  if (desdeRealtime && Date.now() - Number(state.calActividadSelfWriteTs || 0) < 2500) {
-    return;
+  const ahoraAbrirMs = Date.now();
+  if (desdeRealtime && !forzar) {
+    if (typeof document !== 'undefined' && document.hidden) {
+      state.recargaSalaPendienteVisible = true;
+      return;
+    }
+    if (ahoraAbrirMs - Number(state.calActividadSelfWriteTs || 0) < 2500) {
+      return;
+    }
+    if (
+      state.sala?.id === salaId &&
+      Number(state.ultimaCargaSalaMs || 0) > 0 &&
+      ahoraAbrirMs - Number(state.ultimaCargaSalaMs || 0) < AUTO_REFRESH_MIN_INTERVAL_MS
+    ) {
+      return;
+    }
   }
   quitarSalaOcultaLocal(salaId);
   invalidarCacheCalculosPerf();
@@ -23939,6 +24037,8 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
   let packBase = null;
   try {
     mundoRaw = await db.cargarMundoCompleto(salaId);
+    state.ultimaCargaSalaMs = Date.now();
+    state.recargaSalaPendienteVisible = false;
     [catalogo, packBase] = await Promise.all([
       cargarCatalogoMundial().catch(() => null),
       cargarBaseDatosExterna().catch(() => null),
@@ -24416,12 +24516,22 @@ function suscribirRealtimeSala(salaId) {
   const recargarSalaActiva = () => {
     if (state.sala?.id !== salaId) return;
     if (estaVivoEnPantallaActivo()) return;
+    if (typeof document !== 'undefined' && document.hidden) {
+      state.recargaSalaPendienteVisible = true;
+      return;
+    }
     if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
     realtimeDebounceTimer = setTimeout(() => {
-      if (state.sala?.id === salaId && !state.autoSimEnCurso && !estaVivoEnPantallaActivo()) {
-        abrirSala(salaId, { desdeRealtime: true });
+      if (state.sala?.id !== salaId || state.autoSimEnCurso || estaVivoEnPantallaActivo()) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        state.recargaSalaPendienteVisible = true;
+        return;
       }
-    }, 350);
+      if (Date.now() - Number(state.ultimaCargaSalaMs || 0) < AUTO_REFRESH_MIN_INTERVAL_MS) {
+        return;
+      }
+      abrirSala(salaId, { desdeRealtime: true });
+    }, 2500);
   };
   const presenceKey = String(state.miClubId || MANAGER_TOKEN || uuid());
   const ch = sbClient.channel(`sala_${salaId}`, {
@@ -24477,7 +24587,7 @@ async function salirDeSala(salaId) {
     if (USAR_SUPABASE) {
       const { data } = await sbClient
         .from('clubes')
-        .select('*')
+        .select('id,sala_id,nombre,manager_token,manager_nombre,es_humano')
         .eq('sala_id', salaId)
         .eq('manager_token', MANAGER_TOKEN)
         .maybeSingle();
@@ -40888,6 +40998,36 @@ function abrirModalCronicaPartido(partidoId) {
     toast('El partido sigue en vivo hasta el minuto 90.', 'info');
     return;
   }
+  // Carga bajo demanda de cronica/relatos únicamente cuando el usuario abre el resumen de este partido
+  if (
+    USAR_SUPABASE &&
+    m.jugado &&
+    !m._cronicaCargada &&
+    (!Array.isArray(m.cronica) || m.cronica.length === 0)
+  ) {
+    if (m._cronicaCargando) return;
+    m._cronicaCargando = true;
+    mostrarModal(`
+      <div class="p-6 text-center space-y-2 text-xs text-slate-300">
+        <p class="font-semibold text-white">Cargando resumen del partido...</p>
+        <p class="text-slate-400">Descargando únicamente los eventos de este cruce.</p>
+      </div>
+    `);
+    db.cargarCronicaPartido(m.id, m.sala_id || state.sala?.id || null)
+      .then((cron) => {
+        m.cronica = Array.isArray(cron) ? cron : [];
+        m._cronicaCargada = true;
+        m._cronicaCargando = false;
+        abrirModalCronicaPartido(partidoId);
+      })
+      .catch(() => {
+        m._cronicaCargada = true;
+        m._cronicaCargando = false;
+        m.cronica = [];
+        abrirModalCronicaPartido(partidoId);
+      });
+    return;
+  }
   const loc = state.clubes.find((c) => c.id === m.local_id);
   const vis = state.clubes.find((c) => c.id === m.visitante_id);
   const comp = state.competiciones.find((c) => c.id === m.competicion_id);
@@ -50482,15 +50622,21 @@ document.addEventListener('DOMContentLoaded', async () => {
     }
   });
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state.sala?.id && puedeEntrarAlJuego()) {
-      registrarPresenciaUsuarioAdminLigera(state.sala.id).catch(() => {});
+  const manejarRetornoVisible = () => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!state.sala?.id || !puedeEntrarAlJuego()) return;
+    registrarPresenciaUsuarioAdminLigera(state.sala.id).catch(() => {});
+    const pasoMinimo = Date.now() - Number(state.ultimaCargaSalaMs || 0) >= AUTO_REFRESH_MIN_INTERVAL_MS;
+    if (state.recargaSalaPendienteVisible && pasoMinimo && !estaVivoEnPantallaActivo() && !state.autoSimEnCurso) {
+      state.recargaSalaPendienteVisible = false;
+      abrirSala(state.sala.id, { desdeRealtime: true }).catch(() => {});
     }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') manejarRetornoVisible();
   });
   window.addEventListener('focus', () => {
-    if (state.sala?.id && puedeEntrarAlJuego()) {
-      registrarPresenciaUsuarioAdminLigera(state.sala.id).catch(() => {});
-    }
+    manejarRetornoVisible();
   });
 
   await Promise.all([hidratarLocalDB(), inicializarAuth()]);
