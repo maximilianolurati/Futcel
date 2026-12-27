@@ -2756,6 +2756,26 @@ export function compactarConfigCompeticiones(
   return cfg;
 }
 
+export const AUTO_REFRESH_MIN_INTERVAL_MS = 60000;
+export const SALAS_SELECT_COMPLETO =
+  'id,codigo,nombre,fase_estado,temporada_actual,jornada_actual,created_at,config_competiciones';
+export const CLUBES_SELECT_MIN =
+  'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,directiva_presidente,estadio_config,patrocinio,opinion_aficion,listo_siguiente_jornada,reputacion';
+export const JUGADORES_SELECT_MIN =
+  'id,sala_id,club_id,nombre,posicion,edad,media,potencial,valor,salario,anios_contrato,clausula_rescision,titular,en_mercado,retirado,dorsal,minutos_temporada,atributos';
+export const PARTIDOS_SELECT_MIN =
+  'id,sala_id,competicion_id,temporada,jornada,fase,grupo,local_id,visitante_id,goles_local,goles_visitante,penales_local,penales_visitante,jugado,fecha_programada';
+
+export function debeEjecutarRefrescoAutomatico(
+  ultimaCargaMs: number,
+  ahoraMs = Date.now(),
+  pestanaOculta = typeof document !== 'undefined' ? document.hidden : false
+): boolean {
+  if (pestanaOculta) return false;
+  if (!Number.isFinite(ultimaCargaMs) || ultimaCargaMs <= 0) return true;
+  return ahoraMs - ultimaCargaMs >= AUTO_REFRESH_MIN_INTERVAL_MS;
+}
+
 export async function ejecutarAvanceUnaJornadaSegura(params: {
   salaId: string;
   jornadaActual: number;
@@ -2771,6 +2791,7 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
     id: string;
     jornadaActualEsperada: number;
     cambios: Record<string, unknown>;
+    returning?: 'minimal' | 'representation';
   }) => Promise<SupabaseUpdateQueryResult>;
   simularUnicaJornada: (siguienteJornada: number) => Promise<PartidoVivoItem[]>;
 }): Promise<{
@@ -2878,6 +2899,7 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
       id: salaId,
       jornadaActualEsperada: jornadaActual,
       cambios: { config_competiciones: cfgLock },
+      returning: 'minimal',
     });
   } catch (err) {
     const esErr500 = esErrorTimeoutO500Salas(err);
@@ -2961,6 +2983,7 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
       await actualizarSalaCondicional({
         id: salaId,
         jornadaActualEsperada: jornadaActual,
+        returning: 'minimal',
         cambios: {
           config_competiciones: compactarConfigCompeticiones(
             {
@@ -4178,11 +4201,20 @@ export function RelojCalendarioRegresivo({
       setTexto('Pausado');
       return;
     }
-    setTexto(formatearRestanteSegundos(proximoTickIso));
-    const id = window.setInterval(() => {
+    const actualizar = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       setTexto(formatearRestanteSegundos(proximoTickIso));
-    }, 1000);
-    return () => window.clearInterval(id);
+    };
+    actualizar();
+    const id = window.setInterval(actualizar, 1000);
+    const onVis = () => {
+      if (typeof document !== 'undefined' && !document.hidden) actualizar();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   }, [proximoTickIso, pausado]);
 
   return <strong className="font-mono text-slate-200 tabular-nums">{texto}</strong>;
