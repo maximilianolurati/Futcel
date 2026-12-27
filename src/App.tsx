@@ -650,6 +650,7 @@ export interface JugadorPlantelResumen {
   incentivos_contrato?: IncentivosContrato | null;
   incumplimientos_rol_seguidos?: number | null;
   atributos?: Record<string, unknown> | null;
+  historial_carrera?: Array<[number, string, number, number, number]> | null;
   _permitirLimpiarCesionCoprop?: boolean;
 }
 
@@ -1630,11 +1631,23 @@ export interface TransmisionVivoConfig {
   sponsor_nombre?: string | null;
   temporada: number;
   jornada: number;
+  minuto?: number;
   minuto_inicial?: number;
   inicio_ms: number;
   iniciada_en_ms?: number;
   duracion_ms: number;
   partido_ids?: string[];
+  marcadores?: Array<{
+    id: string;
+    local_id?: string | null;
+    visitante_id?: string | null;
+    local_nombre?: string | null;
+    visitante_nombre?: string | null;
+    goles_local?: number;
+    goles_visitante?: number;
+    jugado?: boolean;
+    es_humano?: boolean;
+  }>;
   pretemporada_partidos?: Array<{ id: string }>;
 }
 
@@ -2127,6 +2140,622 @@ export function seleccionarIndicePartidoVivo(
   return 0;
 }
 
+export const SALAS_LOCK_TTL_MS = 20000;
+export const SALAS_RETRY_COOLDOWN_MS = 10000;
+export const MAX_ULTIMOS_EVENTOS_CFG = 25;
+export const MAX_IDEMPOTENCIA_OFERTAS_CFG = 40;
+export const MAX_LESIONES_POR_JUGADOR_CFG = 3;
+
+export function esLockAvanceExpirado(lockIso?: string | null, ahoraMs = Date.now()): boolean {
+  if (!lockIso) return false;
+  const ts = Date.parse(lockIso);
+  if (!Number.isFinite(ts)) return true;
+  if (ahoraMs >= ts) return true;
+  return ts - ahoraMs > SALAS_LOCK_TTL_MS;
+}
+
+export function esErrorTimeoutO500Salas(err: unknown): boolean {
+  if (!err) return false;
+  const rec = typeof err === 'object' ? (err as Record<string, unknown>) : {};
+  const status = Number(rec.status ?? rec.statusCode ?? 0);
+  const code = String(rec.code ?? '').toUpperCase();
+  const msg = String(rec.message ?? rec.details ?? err ?? '').toLowerCase();
+  return (
+    status >= 500 ||
+    code === '57014' ||
+    code === '500' ||
+    msg.includes('timeout') ||
+    msg.includes('57014') ||
+    msg.includes('internal server error') ||
+    msg.includes('statement timeout') ||
+    msg.includes('failed to fetch')
+  );
+}
+
+export function construirTransmisionVivoLiviana(
+  tvRaw: unknown,
+  clubesHumanosIds?: ReadonlySet<string> | string[] | null
+): TransmisionVivoConfig | null {
+  if (!tvRaw || typeof tvRaw !== 'object') return null;
+  const tv = tvRaw as Record<string, unknown>;
+  const humSet =
+    clubesHumanosIds instanceof Set
+      ? clubesHumanosIds
+      : Array.isArray(clubesHumanosIds)
+      ? new Set(clubesHumanosIds.map(String))
+      : null;
+
+  const esHumano = (p: Record<string, unknown>): boolean => {
+    if (p.es_humano === true || p.es_humano_local === true || p.es_humano_visitante === true) return true;
+    if (!humSet || humSet.size === 0) return true;
+    const loc = String(p.local_id ?? p.club_local_id ?? '');
+    const vis = String(p.visitante_id ?? p.club_visitante_id ?? '');
+    return (Boolean(loc) && humSet.has(loc)) || (Boolean(vis) && humSet.has(vis));
+  };
+
+  const listaRaw = Array.isArray(tv.pretemporada_partidos)
+    ? tv.pretemporada_partidos
+    : Array.isArray(tv.partidos)
+    ? tv.partidos
+    : Array.isArray(tv.marcadores)
+    ? tv.marcadores
+    : [];
+
+  const marcadores = listaRaw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object') && esHumano(item as Record<string, unknown>))
+    .slice(0, 12)
+    .map((p) => ({
+      id: String(p.id ?? ''),
+      local_id: (p.local_id ?? p.club_local_id ?? null) as string | null,
+      visitante_id: (p.visitante_id ?? p.club_visitante_id ?? null) as string | null,
+      local_nombre: (p.local_nombre ?? null) as string | null,
+      visitante_nombre: (p.visitante_nombre ?? null) as string | null,
+      goles_local: Number(p.goles_local ?? 0),
+      goles_visitante: Number(p.goles_visitante ?? 0),
+      jugado: Boolean(p.jugado),
+      es_humano: true,
+    }));
+
+  const partidoIds =
+    marcadores.length > 0
+      ? marcadores.map((m) => m.id).filter(Boolean)
+      : Array.isArray(tv.partido_ids)
+      ? tv.partido_ids.map(String).filter(Boolean).slice(0, 12)
+      : [];
+
+  const out: TransmisionVivoConfig = {
+    id: String(tv.id ?? ''),
+    activa: tv.activa !== false,
+    es_pretemporada: Boolean(tv.es_pretemporada),
+    ...(tv.es_mini_pretemporada ? { es_mini_pretemporada: true } : {}),
+    temporada: Number(tv.temporada ?? 1),
+    jornada: Number(tv.jornada ?? 1),
+    ...(tv.sponsor_nombre ? { sponsor_nombre: String(tv.sponsor_nombre).slice(0, 60) } : {}),
+    minuto: Number(tv.minuto ?? tv.minuto_inicial ?? 0),
+    minuto_inicial: Number(tv.minuto_inicial ?? 0),
+    inicio_ms: Number(tv.inicio_ms ?? tv.iniciada_en_ms ?? 0),
+    iniciada_en_ms: Number(tv.iniciada_en_ms ?? tv.inicio_ms ?? 0),
+    duracion_ms: Math.max(0, Number(tv.duracion_ms ?? 90000)),
+    partido_ids: partidoIds,
+    marcadores,
+  };
+  if (out.es_pretemporada && marcadores.length > 0) {
+    out.pretemporada_partidos = marcadores;
+  }
+  return out;
+}
+
+export type TuplaRecordHistorico = [string, number];
+export type TuplaHistorialPrimera = [string, number, number, number];
+export type TuplaHistorialCarrera = [number, string, number, number, number];
+
+export interface PodioArgentinoCompacto {
+  temporada: number;
+  competicion: string;
+  campeon: string;
+  subcampeon: string;
+  tercero: string;
+  goleador: string;
+  mvp: string;
+}
+
+export interface RecordCortoSalonFama {
+  valor: number;
+  detalle: string;
+}
+
+export interface SalonFamaCompacto {
+  version: 2;
+  podios_argentinos: PodioArgentinoCompacto[];
+  historial_puntos_primera: Record<string, TuplaHistorialPrimera[]>;
+  records_historicos: {
+    goles: TuplaRecordHistorico[];
+    asistencias: TuplaRecordHistorico[];
+    presencias: TuplaRecordHistorico[];
+  };
+  records_competicion: {
+    max_goles_partido: RecordCortoSalonFama | null;
+    max_goleada: RecordCortoSalonFama | null;
+    max_puntos_temp: RecordCortoSalonFama | null;
+    max_goleador_temp: RecordCortoSalonFama | null;
+  };
+}
+
+const MAX_RECORDS_HISTORICOS_TOP = 10;
+const MAX_PODIOS_ARGENTINOS_SF = 120;
+
+export function compactarTop10TuplasRecord(lista: unknown): TuplaRecordHistorico[] {
+  const mapa = new Map<string, TuplaRecordHistorico>();
+  if (Array.isArray(lista)) {
+    for (const item of lista) {
+      let nombre = '';
+      let valor = 0;
+      if (Array.isArray(item)) {
+        nombre = String(item[0] ?? '').trim();
+        valor = Math.max(0, Number(item[1] ?? 0));
+      } else if (item && typeof item === 'object') {
+        const o = item as Record<string, unknown>;
+        nombre = String(o.nombre ?? o.jugador ?? '').trim();
+        valor = Math.max(0, Number(o.valor ?? o.goles ?? o.asistencias ?? o.presencias ?? o.partidos ?? 0));
+      }
+      if (!nombre || !Number.isFinite(valor) || valor <= 0) continue;
+      const k = nombre.toLowerCase();
+      const prev = mapa.get(k);
+      if (!prev || valor > prev[1]) {
+        mapa.set(k, [nombre.slice(0, 60), Math.round(valor)]);
+      }
+    }
+  }
+  return Array.from(mapa.values())
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, MAX_RECORDS_HISTORICOS_TOP);
+}
+
+export function normalizarPodioArgentino(raw: unknown): PodioArgentinoCompacto | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const o = raw as Record<string, unknown>;
+  const temporada = Number(o.temporada ?? 0);
+  const competicion = String(o.competicion ?? o.comp ?? '').trim().slice(0, 64);
+  if (!temporada || !competicion) return null;
+  let goleador = '';
+  if (o.goleador && typeof o.goleador === 'object') {
+    const g = o.goleador as Record<string, unknown>;
+    const gNom = String(g.nombre ?? '').trim();
+    const gCnt = Number(g.goles ?? g.valor ?? 0);
+    goleador = gNom ? (gCnt > 0 ? `${gNom} (${gCnt})` : gNom) : '';
+  } else {
+    goleador = String(o.goleador ?? '').trim().slice(0, 72);
+  }
+  let mvp = '';
+  if (o.mvp && typeof o.mvp === 'object') {
+    mvp = String((o.mvp as Record<string, unknown>).nombre ?? '').trim().slice(0, 64);
+  } else {
+    mvp = String(o.mvp ?? '').trim().slice(0, 64);
+  }
+  return {
+    temporada,
+    competicion,
+    campeon: String(o.campeon ?? o.club ?? '').trim().slice(0, 64),
+    subcampeon: String(o.subcampeon ?? '').trim().slice(0, 64),
+    tercero: String(o.tercero ?? '').trim().slice(0, 64),
+    goleador,
+    mvp,
+  };
+}
+
+export function deduplicarPodiosArgentinos(lista: unknown[]): PodioArgentinoCompacto[] {
+  const porClave = new Map<string, PodioArgentinoCompacto>();
+  for (const raw of lista) {
+    const p = normalizarPodioArgentino(raw);
+    if (!p) continue;
+    const clave = `${p.temporada}::${p.competicion.toLowerCase()}`;
+    const prev = porClave.get(clave);
+    if (!prev) {
+      porClave.set(clave, p);
+    } else {
+      porClave.set(clave, {
+        temporada: p.temporada,
+        competicion: p.competicion,
+        campeon: p.campeon || prev.campeon,
+        subcampeon: p.subcampeon || prev.subcampeon,
+        tercero: p.tercero || prev.tercero,
+        goleador: p.goleador || prev.goleador,
+        mvp: p.mvp || prev.mvp,
+      });
+    }
+  }
+  return Array.from(porClave.values())
+    .sort((a, b) => b.temporada - a.temporada || a.competicion.localeCompare(b.competicion))
+    .slice(0, MAX_PODIOS_ARGENTINOS_SF);
+}
+
+export function normalizarTuplasHistorialPrimera(rawMap: unknown): Record<string, TuplaHistorialPrimera[]> {
+  const out: Record<string, TuplaHistorialPrimera[]> = {};
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return out;
+  for (const [tempKey, arr] of Object.entries(rawMap as Record<string, unknown>)) {
+    const tempNum = Number(tempKey);
+    if (!Number.isFinite(tempNum) || tempNum <= 0 || !Array.isArray(arr)) continue;
+    const porClub = new Map<string, TuplaHistorialPrimera>();
+    for (const row of arr) {
+      let nom = '';
+      let pts = 0;
+      let pj = 0;
+      let dg = 0;
+      if (Array.isArray(row)) {
+        nom = String(row[0] ?? '').trim();
+        pts = Number(row[1] ?? 0);
+        pj = Number(row[2] ?? 0);
+        dg = Number(row[3] ?? 0);
+      } else if (row && typeof row === 'object') {
+        const o = row as Record<string, unknown>;
+        nom = String(o.nombre ?? o.club_nombre ?? o.club ?? '').trim();
+        pts = Number(o.pts ?? o.puntos ?? 0);
+        pj = Number(o.pj ?? 0);
+        dg = Number(o.dg ?? (Number(o.gf ?? 0) - Number(o.gc ?? 0)));
+      }
+      if (!nom) continue;
+      porClub.set(nom.toLowerCase(), [
+        nom.slice(0, 56),
+        Math.round(Number.isFinite(pts) ? pts : 0),
+        Math.max(0, Math.round(Number.isFinite(pj) ? pj : 0)),
+        Math.round(Number.isFinite(dg) ? dg : 0),
+      ]);
+    }
+    if (porClub.size > 0) {
+      out[String(Math.round(tempNum))] = Array.from(porClub.values()).sort(
+        (a, b) => b[1] - a[1] || b[3] - a[3] || a[0].localeCompare(b[0])
+      );
+    }
+  }
+  return out;
+}
+
+export function calcularAcumuladoHistorialPrimera(
+  histMap: unknown
+): Array<{ nombre: string; pts: number; pj: number; dg: number; temporadas: number }> {
+  const norm = normalizarTuplasHistorialPrimera(histMap);
+  const acum = new Map<string, { nombre: string; pts: number; pj: number; dg: number; temporadas: number }>();
+  for (const filas of Object.values(norm)) {
+    for (const [nom, pts, pj, dg] of filas) {
+      const k = nom.toLowerCase();
+      const prev = acum.get(k) || { nombre: nom, pts: 0, pj: 0, dg: 0, temporadas: 0 };
+      prev.pts += Number(pts || 0);
+      prev.pj += Number(pj || 0);
+      prev.dg += Number(dg || 0);
+      prev.temporadas += 1;
+      acum.set(k, prev);
+    }
+  }
+  return Array.from(acum.values()).sort((a, b) => b.pts - a.pts || b.dg - a.dg || a.nombre.localeCompare(b.nombre));
+}
+
+export function normalizarYMigrarSalonFamaCompacto(rawSf: unknown): SalonFamaCompacto {
+  const raw = rawSf && typeof rawSf === 'object' ? (rawSf as Record<string, unknown>) : {};
+  const podiosSeed: unknown[] = Array.isArray(raw.podios_argentinos) ? [...raw.podios_argentinos] : [];
+  const rawRec =
+    raw.records_competicion && typeof raw.records_competicion === 'object'
+      ? (raw.records_competicion as Record<string, unknown>)
+      : {};
+  if (Array.isArray(rawRec.campeones_historicos)) {
+    for (const ch of rawRec.campeones_historicos) {
+      if (!ch || typeof ch !== 'object') continue;
+      const c = ch as Record<string, unknown>;
+      podiosSeed.push({
+        temporada: c.temporada,
+        competicion: c.competicion,
+        campeon: c.campeon ?? c.club ?? '',
+        subcampeon: c.subcampeon ?? '',
+        tercero: c.tercero ?? '',
+        goleador: c.goleador ?? '',
+        mvp: c.mvp ?? '',
+      });
+    }
+  }
+  if (Array.isArray(rawRec.mvps_historicos)) {
+    for (const mv of rawRec.mvps_historicos) {
+      if (!mv || typeof mv !== 'object') continue;
+      const m = mv as Record<string, unknown>;
+      podiosSeed.push({
+        temporada: m.temporada,
+        competicion: m.competicion,
+        campeon: '',
+        subcampeon: '',
+        tercero: '',
+        goleador: '',
+        mvp: m.nombre ?? m.mvp ?? '',
+      });
+    }
+  }
+
+  const rawRecHist =
+    raw.records_historicos && typeof raw.records_historicos === 'object'
+      ? (raw.records_historicos as Record<string, unknown>)
+      : {};
+  const golesSeed: unknown[] = Array.isArray(rawRecHist.goles) ? [...rawRecHist.goles] : [];
+  const asistSeed: unknown[] = Array.isArray(rawRecHist.asistencias) ? [...rawRecHist.asistencias] : [];
+  const presSeed: unknown[] = Array.isArray(rawRecHist.presencias) ? [...rawRecHist.presencias] : [];
+  if (raw.leyendas_club && typeof raw.leyendas_club === 'object') {
+    const jugAcum = new Map<string, { nombre: string; g: number; a: number; p: number }>();
+    for (const clubData of Object.values(raw.leyendas_club as Record<string, unknown>)) {
+      if (!clubData || typeof clubData !== 'object') continue;
+      const js = (clubData as Record<string, unknown>).jugadores;
+      if (!js || typeof js !== 'object') continue;
+      for (const [k, jRaw] of Object.entries(js as Record<string, unknown>)) {
+        if (!jRaw || typeof jRaw !== 'object') continue;
+        const jObj = jRaw as Record<string, unknown>;
+        const nombre = String(jObj.nombre ?? '').trim();
+        if (!nombre) continue;
+        const key = String(jObj.id ?? nombre.toLowerCase() ?? k);
+        const prev = jugAcum.get(key) || { nombre, g: 0, a: 0, p: 0 };
+        prev.g += Math.max(0, Number(jObj.goles ?? 0));
+        prev.a += Math.max(0, Number(jObj.asistencias ?? 0));
+        prev.p += Math.max(0, Number(jObj.partidos ?? 0));
+        jugAcum.set(key, prev);
+      }
+    }
+    for (const acc of jugAcum.values()) {
+      if (acc.g > 0) golesSeed.push([acc.nombre, acc.g]);
+      if (acc.a > 0) asistSeed.push([acc.nombre, acc.a]);
+      if (acc.p > 0) presSeed.push([acc.nombre, acc.p]);
+    }
+  }
+
+  const limpiarRec = (rec: unknown): RecordCortoSalonFama | null => {
+    if (!rec || typeof rec !== 'object') return null;
+    const r = rec as Record<string, unknown>;
+    const val = Number(r.valor ?? r.goles ?? r.puntos ?? r.dif ?? 0);
+    const det = String(r.detalle ?? r.partido ?? r.club ?? r.jugador ?? '').trim().slice(0, 120);
+    if (!det && !val) return null;
+    return { valor: Number.isFinite(val) ? val : 0, detalle: det };
+  };
+
+  return {
+    version: 2,
+    podios_argentinos: deduplicarPodiosArgentinos(podiosSeed),
+    historial_puntos_primera: normalizarTuplasHistorialPrimera(raw.historial_puntos_primera),
+    records_historicos: {
+      goles: compactarTop10TuplasRecord(golesSeed),
+      asistencias: compactarTop10TuplasRecord(asistSeed),
+      presencias: compactarTop10TuplasRecord(presSeed),
+    },
+    records_competicion: {
+      max_goles_partido: limpiarRec(rawRec.max_goles_partido),
+      max_goleada: limpiarRec(rawRec.max_goleada),
+      max_puntos_temp: limpiarRec(rawRec.max_puntos_temp),
+      max_goleador_temp: limpiarRec(rawRec.max_goleador_temp),
+    },
+  };
+}
+
+function compactarPartidoCortoTs(pRaw: unknown): Record<string, unknown> | null {
+  if (!pRaw || typeof pRaw !== 'object') return null;
+  const p = pRaw as Record<string, unknown>;
+  const out: Record<string, unknown> = {
+    id: String(p.id ?? ''),
+    ...(p.jornada != null ? { jornada: Number(p.jornada) } : {}),
+    ...(p.fase ? { fase: String(p.fase).slice(0, 24) } : {}),
+    ...(p.grupo ? { grupo: String(p.grupo).slice(0, 8) } : {}),
+    local_id: p.local_id ?? p.club_local_id ?? null,
+    visitante_id: p.visitante_id ?? p.club_visitante_id ?? null,
+    local_nombre: String(p.local_nombre ?? p.local ?? '').slice(0, 48),
+    visitante_nombre: String(p.visitante_nombre ?? p.visitante ?? '').slice(0, 48),
+    goles_local: Number(p.goles_local ?? 0),
+    goles_visitante: Number(p.goles_visitante ?? 0),
+    jugado: Boolean(p.jugado),
+  };
+  if (p.penales_local != null) out.penales_local = Number(p.penales_local);
+  if (p.penales_visitante != null) out.penales_visitante = Number(p.penales_visitante);
+  if (p.marcador != null) out.marcador = String(p.marcador).slice(0, 20);
+  return out;
+}
+
+export function compactarPretemporadaTorneos(rawMap: unknown): Record<string, Record<string, unknown>> {
+  if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+  const limpiarTorneo = (tRaw: unknown): Record<string, unknown> | null => {
+    if (!tRaw || typeof tRaw !== 'object') return null;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(tRaw as Record<string, unknown>)) {
+      if (
+        k === 'cronica' ||
+        k === 'relatos' ||
+        k === 'eventos' ||
+        k === 'estadisticas_detalle' ||
+        k === 'mapa_calor' ||
+        k === 'planteles' ||
+        k === 'jugadores'
+      ) {
+        continue;
+      }
+      if (k === 'partidos' && Array.isArray(v)) {
+        out.partidos = v.map(compactarPartidoCortoTs).filter(Boolean);
+      } else if (k === 'equipos' && Array.isArray(v)) {
+        out.equipos = v.map((eqRaw) => {
+          if (!eqRaw || typeof eqRaw !== 'object') return eqRaw;
+          const eq = eqRaw as Record<string, unknown>;
+          return {
+            id: eq.id ?? null,
+            nombre: String(eq.nombre ?? '').slice(0, 48),
+            ...(eq.pais ? { pais: String(eq.pais).slice(0, 24) } : {}),
+            ...(eq.es_humano != null ? { es_humano: Boolean(eq.es_humano) } : {}),
+            ...(eq.grupo ? { grupo: String(eq.grupo).slice(0, 8) } : {}),
+            ...(eq.pj != null ? { pj: Number(eq.pj) } : {}),
+            ...(eq.pg != null ? { pg: Number(eq.pg) } : {}),
+            ...(eq.pe != null ? { pe: Number(eq.pe) } : {}),
+            ...(eq.pp != null ? { pp: Number(eq.pp) } : {}),
+            ...(eq.gf != null ? { gf: Number(eq.gf) } : {}),
+            ...(eq.gc != null ? { gc: Number(eq.gc) } : {}),
+            ...(eq.pts != null ? { pts: Number(eq.pts) } : {}),
+          };
+        });
+      } else if (k === 'llave' && v && typeof v === 'object') {
+        const llaveLimpia: Record<string, unknown> = {};
+        for (const [lk, lv] of Object.entries(v as Record<string, unknown>)) {
+          if (lk === 'cronica' || lk === 'relatos') continue;
+          llaveLimpia[lk] = Array.isArray(lv)
+            ? lv.map((it) => (it && typeof it === 'object' ? compactarPartidoCortoTs(it) || it : it))
+            : lv;
+        }
+        out.llave = llaveLimpia;
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+  const outMap: Record<string, Record<string, unknown>> = {};
+  for (const [tempKey, mapaTemp] of Object.entries(rawMap as Record<string, unknown>)) {
+    if (!mapaTemp || typeof mapaTemp !== 'object') continue;
+    const tClean: Record<string, unknown> = {};
+    for (const [tid, tObj] of Object.entries(mapaTemp as Record<string, unknown>)) {
+      const c = limpiarTorneo(tObj);
+      if (c) tClean[tid] = c;
+    }
+    outMap[tempKey] = tClean;
+  }
+  return outMap;
+}
+
+export function compactarUltimaFechaFifa(raw: unknown): Record<string, unknown> | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const out: Record<string, unknown> = {
+    temporada: Number(r.temporada ?? 1),
+    jornada: Number(r.jornada ?? 1),
+    ...(r.fecha ? { fecha: String(r.fecha).slice(0, 32) } : {}),
+    totalConvocados: Number(r.totalConvocados ?? 0),
+  };
+  if (r.porClub && typeof r.porClub === 'object' && !Array.isArray(r.porClub)) {
+    const porClubLimpio: Record<string, number> = {};
+    for (const [cid, val] of Object.entries(r.porClub as Record<string, unknown>)) {
+      if (typeof val === 'number') {
+        porClubLimpio[cid] = Math.max(0, Math.round(val));
+      } else if (Array.isArray(val)) {
+        porClubLimpio[cid] = val.length;
+      } else if (val && typeof val === 'object') {
+        const vo = val as Record<string, unknown>;
+        const cant = Number(vo.cantidad ?? vo.total ?? (Array.isArray(vo.jugadores) ? vo.jugadores.length : 0));
+        if (cant > 0) porClubLimpio[cid] = Math.round(cant);
+      }
+    }
+    out.porClub = porClubLimpio;
+  }
+  if (Array.isArray(r.marcadores)) {
+    out.marcadores = r.marcadores.map(compactarPartidoCortoTs).filter(Boolean).slice(0, 24);
+  } else if (Array.isArray(r.partidos)) {
+    out.marcadores = r.partidos.map(compactarPartidoCortoTs).filter(Boolean).slice(0, 24);
+  }
+  return out;
+}
+
+export function normalizarHistorialCarreraJugador(j: Partial<JugadorPlantelResumen> | null | undefined): TuplaHistorialCarrera[] {
+  const atr = j?.atributos && typeof j.atributos === 'object' ? (j.atributos as Record<string, unknown>) : null;
+  const raw = Array.isArray(j?.historial_carrera)
+    ? j.historial_carrera
+    : Array.isArray(atr?.historial_carrera)
+    ? (atr.historial_carrera as unknown[])
+    : [];
+  const porTemp = new Map<number, TuplaHistorialCarrera>();
+  for (const row of raw) {
+    if (Array.isArray(row)) {
+      const temp = Number(row[0] ?? 0);
+      if (!temp) continue;
+      porTemp.set(temp, [
+        temp,
+        String(row[1] ?? 'Libre').trim().slice(0, 48),
+        Math.max(0, Math.round(Number(row[2] ?? 0))),
+        Math.max(0, Math.round(Number(row[3] ?? 0))),
+        Math.max(0, Math.round(Number(row[4] ?? 0))),
+      ]);
+    } else if (row && typeof row === 'object') {
+      const o = row as Record<string, unknown>;
+      const temp = Number(o.temporada ?? o.temp ?? 0);
+      if (!temp) continue;
+      porTemp.set(temp, [
+        temp,
+        String(o.club ?? o.club_nombre ?? 'Libre').trim().slice(0, 48),
+        Math.max(0, Math.round(Number(o.pj ?? o.partidos ?? 0))),
+        Math.max(0, Math.round(Number(o.goles ?? o.g ?? 0))),
+        Math.max(0, Math.round(Number(o.asistencias ?? o.asist ?? o.a ?? 0))),
+      ]);
+    }
+  }
+  return Array.from(porTemp.values()).sort((a, b) => a[0] - b[0]);
+}
+
+export function calcularTotalCarreraJugador(
+  filas: TuplaHistorialCarrera[]
+): { pj: number; goles: number; asistencias: number } {
+  return filas.reduce(
+    (acc, r) => ({
+      pj: acc.pj + Number(r[2] || 0),
+      goles: acc.goles + Number(r[3] || 0),
+      asistencias: acc.asistencias + Number(r[4] || 0),
+    }),
+    { pj: 0, goles: 0, asistencias: 0 }
+  );
+}
+
+export function compactarConfigCompeticiones(
+  cfgRaw?: Record<string, unknown> | null,
+  temporadaActual = 1,
+  clubesHumanosIds?: ReadonlySet<string> | string[] | null
+): Record<string, unknown> {
+  if (!cfgRaw || typeof cfgRaw !== 'object') return {};
+  const cfg: Record<string, unknown> = { ...cfgRaw };
+  const tempAct = Number(temporadaActual || 1);
+
+  if (Array.isArray(cfg.ultimos_eventos)) {
+    cfg.ultimos_eventos = cfg.ultimos_eventos.slice(0, MAX_ULTIMOS_EVENTOS_CFG);
+  }
+  if (cfg.idempotencia_ofertas && typeof cfg.idempotencia_ofertas === 'object' && !Array.isArray(cfg.idempotencia_ofertas)) {
+    const entries = Object.entries(cfg.idempotencia_ofertas as Record<string, unknown>);
+    if (entries.length > MAX_IDEMPOTENCIA_OFERTAS_CFG) {
+      cfg.idempotencia_ofertas = Object.fromEntries(entries.slice(-MAX_IDEMPOTENCIA_OFERTAS_CFG));
+    }
+  }
+  if (
+    cfg.historial_lesiones_jugadores &&
+    typeof cfg.historial_lesiones_jugadores === 'object' &&
+    !Array.isArray(cfg.historial_lesiones_jugadores)
+  ) {
+    const limpio: Record<string, unknown[]> = {};
+    for (const [jid, lista] of Object.entries(cfg.historial_lesiones_jugadores as Record<string, unknown>)) {
+      if (Array.isArray(lista) && lista.length > 0) {
+        limpio[jid] = lista.slice(-MAX_LESIONES_POR_JUGADOR_CFG);
+      }
+    }
+    cfg.historial_lesiones_jugadores = limpio;
+  }
+  if (Array.isArray(cfg.cierres_duelos)) {
+    cfg.cierres_duelos = cfg.cierres_duelos
+      .filter((d) => {
+        if (!d || typeof d !== 'object') return false;
+        const t = (d as Record<string, unknown>).temporada;
+        return t == null || Number(t) === tempAct;
+      })
+      .slice(-40);
+  }
+  if (cfg.vivo_actual && typeof cfg.vivo_actual === 'object') {
+    cfg.vivo_actual = construirTransmisionVivoLiviana(cfg.vivo_actual, clubesHumanosIds);
+  }
+  if (cfg.transmision_vivo && typeof cfg.transmision_vivo === 'object') {
+    cfg.transmision_vivo = construirTransmisionVivoLiviana(cfg.transmision_vivo, clubesHumanosIds);
+  }
+  if (cfg.salon_fama && typeof cfg.salon_fama === 'object') {
+    cfg.salon_fama = normalizarYMigrarSalonFamaCompacto(cfg.salon_fama);
+  }
+  if (cfg.pretemporada_torneos && typeof cfg.pretemporada_torneos === 'object') {
+    cfg.pretemporada_torneos = compactarPretemporadaTorneos(cfg.pretemporada_torneos);
+  }
+  if (cfg.mini_pretemporada_torneos && typeof cfg.mini_pretemporada_torneos === 'object') {
+    cfg.mini_pretemporada_torneos = compactarPretemporadaTorneos(cfg.mini_pretemporada_torneos);
+  }
+  if (cfg.ultima_fecha_fifa && typeof cfg.ultima_fecha_fifa === 'object') {
+    cfg.ultima_fecha_fifa = compactarUltimaFechaFifa(cfg.ultima_fecha_fifa);
+  }
+  return cfg;
+}
+
 export async function ejecutarAvanceUnaJornadaSegura(params: {
   salaId: string;
   jornadaActual: number;
@@ -2137,6 +2766,7 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
   temporada?: number;
   esManual?: boolean;
   enPausaNocturna?: boolean;
+  cooldownHastaMs?: number;
   actualizarSalaCondicional: (payload: {
     id: string;
     jornadaActualEsperada: number;
@@ -2147,10 +2777,11 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
   ok: boolean;
   motivo?: string;
   siguienteJornada?: number;
-  vivoActual?: TransmisionVivoConfig;
+  vivoActual?: TransmisionVivoConfig | null;
   partidosSimulados?: PartidoVivoItem[];
   candadoLimpio?: boolean;
   vivoLimpio?: boolean;
+  reintentarEnMs?: number;
 }> {
   const {
     salaId,
@@ -2161,9 +2792,20 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
     temporada = 1,
     esManual = false,
     enPausaNocturna = false,
+    cooldownHastaMs = 0,
     actualizarSalaCondicional,
     simularUnicaJornada,
   } = params;
+
+  const ahoraInicio = Date.now();
+  if (cooldownHastaMs > ahoraInicio) {
+    const esperaMs = cooldownHastaMs - ahoraInicio;
+    return {
+      ok: false,
+      reintentarEnMs: esperaMs,
+      motivo: `Esperá ${Math.ceil(esperaMs / 1000)} s antes de reintentar tras el último error del servidor.`,
+    };
+  }
 
   // La pausa nocturna automática (22:00–08:00 GMT-3) solo frena el disparo automático, nunca un inicio manual.
   if (!esManual && enPausaNocturna) {
@@ -2173,14 +2815,13 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
     };
   }
 
-  const cfg = configActual && typeof configActual === 'object' ? { ...configActual } : {};
+  const cfg = compactarConfigCompeticiones(configActual, temporada);
   let candadoLimpio = false;
   let vivoLimpio = false;
 
   const lockPrevIso = typeof cfg.avanzando_lock_hasta === 'string' ? cfg.avanzando_lock_hasta : '';
   if (lockPrevIso) {
-    const lockPrevTs = Date.parse(lockPrevIso);
-    if (!Number.isFinite(lockPrevTs) || Date.now() > lockPrevTs) {
+    if (esLockAvanceExpirado(lockPrevIso, ahoraInicio)) {
       cfg.avanzando_lock_hasta = null;
       candadoLimpio = true;
     } else {
@@ -2214,59 +2855,81 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
   const ahoraMs = Date.now();
   const intervaloSafe = Math.max(15, Math.min(120, Math.round(Number(intervaloMin || 120))));
   const proximoTickFuturoIso = new Date(ahoraMs + intervaloSafe * 60000).toISOString();
-  const lockHastaIso = new Date(ahoraMs + 60000).toISOString();
+  const lockHastaIso = new Date(ahoraMs + SALAS_LOCK_TTL_MS).toISOString();
 
   const calPrev = cfg.calendario && typeof cfg.calendario === 'object' ? (cfg.calendario as Record<string, unknown>) : {};
-  const cfgLock = {
-    ...cfg,
-    avanzando_lock_hasta: lockHastaIso,
-    calendario: {
-      ...calPrev,
-      intervalo_min: intervaloSafe,
-      proximo_tick_en: proximoTickFuturoIso,
+  const cfgLock = compactarConfigCompeticiones(
+    {
+      ...cfg,
+      avanzando_lock_hasta: lockHastaIso,
+      calendario: {
+        ...calPrev,
+        intervalo_min: intervaloSafe,
+        proximo_tick_en: proximoTickFuturoIso,
+      },
     },
-  };
+    temporada
+  );
 
-  // Paso 1: mover proximo_tick_en al futuro desde Date.now() y tomar candado de 60s exigiendo jornada_actual === jornadaActual
-  const lockRes = await actualizarSalaCondicional({
-    id: salaId,
-    jornadaActualEsperada: jornadaActual,
-    cambios: { config_competiciones: cfgLock },
-  });
+  // Paso 1: tomar candado de 20s exigiendo jornada_actual === jornadaActual
+  let lockRes: SupabaseUpdateQueryResult | null = null;
+  try {
+    lockRes = await actualizarSalaCondicional({
+      id: salaId,
+      jornadaActualEsperada: jornadaActual,
+      cambios: { config_competiciones: cfgLock },
+    });
+  } catch (err) {
+    const esErr500 = esErrorTimeoutO500Salas(err);
+    return {
+      ok: false,
+      reintentarEnMs: esErr500 ? SALAS_RETRY_COOLDOWN_MS : undefined,
+      motivo: 'No se pudo bloquear la jornada por error o demora del servidor. Reintentá en 10 segundos.',
+    };
+  }
   if (lockRes?.error || !lockRes?.data) {
-    return { ok: false, motivo: 'No se pudo bloquear la jornada (posible avance concurrente).' };
+    const esErr500 = esErrorTimeoutO500Salas(lockRes?.error);
+    return {
+      ok: false,
+      reintentarEnMs: esErr500 ? SALAS_RETRY_COOLDOWN_MS : undefined,
+      motivo: esErr500
+        ? 'El servidor respondió 500 o timeout al bloquear la sala. Reintentá en 10 segundos.'
+        : 'No se pudo bloquear la jornada (posible avance concurrente).',
+    };
   }
 
   let actualizacionFinalOk = false;
+  let falloServidor = false;
   try {
     // Paso 2: simular exactamente esa única jornada
     const partidosSimulados = await simularUnicaJornada(siguienteJornada);
     const nowVivo = Date.now();
-    const idsPartidos = Array.isArray(partidosSimulados)
-      ? partidosSimulados.map((p) => String(p?.id ?? '')).filter(Boolean)
-      : [];
-    const vivoActual: TransmisionVivoConfig = {
+    const vivoActual = construirTransmisionVivoLiviana({
       id: `${esPretemporada ? 'pre' : 'ofi'}_T${temporada}_J${jornadaActual}_${nowVivo}`,
       activa: true,
       es_pretemporada: esPretemporada,
       temporada,
       jornada: jornadaActual,
+      minuto: 0,
       minuto_inicial: 0,
       inicio_ms: nowVivo,
       iniciada_en_ms: nowVivo,
       duracion_ms: 90000,
-      partido_ids: idsPartidos,
-    };
+      partidos: partidosSimulados,
+    });
 
-    const cfgFinal = {
-      ...cfgLock,
-      avanzando_lock_hasta: null,
-      horario_proxima_fecha: null,
-      vivo_actual: vivoActual,
-      transmision_vivo: vivoActual,
-    };
+    const cfgFinal = compactarConfigCompeticiones(
+      {
+        ...cfgLock,
+        avanzando_lock_hasta: null,
+        horario_proxima_fecha: null,
+        vivo_actual: vivoActual,
+        transmision_vivo: vivoActual,
+      },
+      temporada
+    );
 
-    // UNA sola escritura: jornada_actual + config_competiciones.vivo_actual + liberación de candado
+    // UNA sola escritura: jornada_actual + config_competiciones liviana + liberación de candado
     const finalRes = await actualizarSalaCondicional({
       id: salaId,
       jornadaActualEsperada: jornadaActual,
@@ -2277,20 +2940,37 @@ export async function ejecutarAvanceUnaJornadaSegura(params: {
     });
     if (!finalRes?.error) {
       actualizacionFinalOk = true;
+      return { ok: true, siguienteJornada, vivoActual, partidosSimulados, candadoLimpio, vivoLimpio };
     }
-
-    return { ok: true, siguienteJornada, vivoActual, partidosSimulados, candadoLimpio, vivoLimpio };
+    falloServidor = esErrorTimeoutO500Salas(finalRes.error);
+    return {
+      ok: false,
+      reintentarEnMs: falloServidor ? SALAS_RETRY_COOLDOWN_MS : undefined,
+      motivo: 'Error al guardar la jornada en la sala. El candado fue liberado; reintentá en 10 segundos.',
+    };
+  } catch (err) {
+    falloServidor = esErrorTimeoutO500Salas(err);
+    return {
+      ok: false,
+      reintentarEnMs: falloServidor ? SALAS_RETRY_COOLDOWN_MS : undefined,
+      motivo: 'Se interrumpió la simulación por error o timeout. Reintentá en 10 segundos.',
+    };
   } finally {
-    // Solo liberar el candado si la escritura única final NO ocurrió (nunca pisar vivo_actual tras guardarlo).
+    // Liberar siempre candado y transmision_vivo/vivo_actual si la escritura final falló.
     if (!actualizacionFinalOk) {
       await actualizarSalaCondicional({
         id: salaId,
         jornadaActualEsperada: jornadaActual,
         cambios: {
-          config_competiciones: {
-            ...cfgLock,
-            avanzando_lock_hasta: null,
-          },
+          config_competiciones: compactarConfigCompeticiones(
+            {
+              ...cfgLock,
+              avanzando_lock_hasta: null,
+              transmision_vivo: null,
+              vivo_actual: null,
+            },
+            temporada
+          ),
         },
       }).catch(() => {});
     }
@@ -3876,6 +4556,8 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
   const [compSubTab, setCompSubTab] = useState<'tabla' | 'fixture' | 'estadisticas' | 'salon_fama'>('tabla');
+  const [hallSubTab, setHallSubTab] = useState<'podios' | 'historial_primera' | 'records'>('podios');
+  const [histPrimeraTempSel, setHistPrimeraTempSel] = useState<string>('ACUMULADO');
   const [competicionActivaId, setCompeticionActivaId] = useState<string>('');
   const [inicioSubtab, setInicioSubtab] = useState<'resumen' | 'pretemporada_vivo' | 'correos_dt'>('resumen');
   const [toastPresencia, setToastPresencia] = useState<string | null>(null);
@@ -4025,16 +4707,43 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
     return estadisticasTorneoMemo;
   }, [tab, compSubTab, competicionSeleccionadaMemo, estadisticasTorneoMemo]);
 
-  const torneosSalonFamaMemo = useMemo(() => {
-    if (tab !== 'competiciones' || compSubTab !== 'salon_fama' || !competicionSeleccionadaMemo) return [];
-    const cierres = Array.isArray(inicioDatos?.cierres_competiciones) ? inicioDatos.cierres_competiciones : [];
-    const targetId = competicionSeleccionadaMemo.id;
-    const filtrados = cierres.filter((c) => {
-      const cId = String(c?.competicion_id || c?.competicion_nombre || '').trim().toLowerCase();
-      return !cId || cId === targetId;
-    });
-    return filtrados.slice().sort((a, b) => Number(b?.temporada || 0) - Number(a?.temporada || 0));
-  }, [tab, compSubTab, competicionSeleccionadaMemo, inicioDatos?.cierres_competiciones]);
+  const salonFamaCompactoMemo = useMemo(() => {
+    if (tab !== 'competiciones' || compSubTab !== 'salon_fama') return null;
+    const rawSf = (inicioDatos?.config_competiciones as Record<string, unknown> | null | undefined)?.salon_fama;
+    return normalizarYMigrarSalonFamaCompacto(rawSf);
+  }, [tab, compSubTab, inicioDatos?.config_competiciones]);
+
+  const temporadasHistorialPrimeraMemo = useMemo(() => {
+    if (!salonFamaCompactoMemo) return [];
+    return Object.keys(salonFamaCompactoMemo.historial_puntos_primera)
+      .map(Number)
+      .filter((n) => Number.isFinite(n) && n > 0)
+      .sort((a, b) => b - a);
+  }, [salonFamaCompactoMemo]);
+
+  const acumuladoHistorialPrimeraMemo = useMemo(() => {
+    if (!salonFamaCompactoMemo) return [];
+    return calcularAcumuladoHistorialPrimera(salonFamaCompactoMemo.historial_puntos_primera);
+  }, [salonFamaCompactoMemo]);
+
+  const filasHistorialPrimeraMemo = useMemo(() => {
+    if (!salonFamaCompactoMemo) return [];
+    if (histPrimeraTempSel === 'ACUMULADO' || !salonFamaCompactoMemo.historial_puntos_primera[histPrimeraTempSel]) {
+      return acumuladoHistorialPrimeraMemo;
+    }
+    return salonFamaCompactoMemo.historial_puntos_primera[histPrimeraTempSel].map(([nombre, pts, pj, dg]) => ({
+      nombre,
+      pts,
+      pj,
+      dg,
+      temporadas: 1,
+    }));
+  }, [salonFamaCompactoMemo, histPrimeraTempSel, acumuladoHistorialPrimeraMemo]);
+
+  const carreraFichaMemo = useMemo(() => {
+    const filas = normalizarHistorialCarreraJugador(fichaActiva);
+    return { filas, total: calcularTotalCarreraJugador(filas) };
+  }, [fichaActiva]);
 
   const plantelConGrupoMemo = useMemo(() => {
     const base = Array.isArray(inicioDatos?.plantel_lista) ? inicioDatos.plantel_lista : [];
@@ -5572,19 +6281,132 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                   )}
                 </div>
               ) : (
-                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-1.5 text-xs">
-                  <p className="font-bold text-amber-300">
-                    Salón de la Fama · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
-                  </p>
-                  {torneosSalonFamaMemo.length === 0 ? (
-                    <p className="text-slate-400">Aún no hay cierres históricos registrados para esta competición.</p>
-                  ) : (
-                    torneosSalonFamaMemo.map((cierre, idx) => (
-                      <div key={`${cierre?.competicion_id || 'h'}-${cierre?.temporada || idx}-${idx}`} className="flex items-center justify-between border-b border-white/5 py-1.5">
-                        <span className="text-white truncate">T{cierre?.temporada ?? '-'} · {cierre?.campeon_nombre || 'Campeón'}</span>
-                        <span className="font-mono text-amber-300">{cierre?.competicion_nombre || ''}</span>
+                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-bold text-amber-300">Salón de la Fama</p>
+                    <div className="grid grid-cols-3 gap-1 rounded-lg bg-black/25 p-1">
+                      {([
+                        { k: 'podios', lbl: 'Podios' },
+                        { k: 'historial_primera', lbl: 'Historial Primera' },
+                        { k: 'records', lbl: 'Récords' },
+                      ] as const).map((hs) => (
+                        <button
+                          key={hs.k}
+                          type="button"
+                          onClick={() => startTransition(() => setHallSubTab(hs.k))}
+                          className={`min-h-[32px] rounded-md px-2 text-[11px] font-semibold transition-colors ${
+                            hallSubTab === hs.k ? 'bg-amber-500 text-slate-950 font-bold' : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {hs.lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {hallSubTab === 'podios' ? (
+                    <div className="space-y-1.5">
+                      {(salonFamaCompactoMemo?.podios_argentinos || []).length === 0 ? (
+                        <p className="text-slate-400">Aún no hay podios argentinos registrados.</p>
+                      ) : (
+                        (salonFamaCompactoMemo?.podios_argentinos || []).map((p, idx) => (
+                          <div key={`${p.temporada}-${p.competicion}-${idx}`} className="border-b border-white/5 py-1.5 space-y-0.5 tabular-nums">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-white truncate">
+                                <strong className="text-amber-300">T{p.temporada}</strong> · {p.competicion}
+                              </span>
+                              <span className="font-bold text-emerald-300 shrink-0">{p.campeon || '—'}</span>
+                            </div>
+                            <p className="text-[11px] text-slate-400">
+                              {p.subcampeon ? `Sub: ${p.subcampeon}` : ''}
+                              {p.tercero ? ` · 3°: ${p.tercero}` : ''}
+                              {p.goleador ? ` · Gol: ${p.goleador}` : ''}
+                              {p.mvp ? ` · MVP: ${p.mvp}` : ''}
+                            </p>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  ) : hallSubTab === 'historial_primera' ? (
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-slate-300 font-semibold">Temporada</span>
+                        <select
+                          aria-label="Seleccionar temporada de Historial Primera"
+                          value={histPrimeraTempSel}
+                          onChange={(e) => setHistPrimeraTempSel(e.target.value)}
+                          className="min-h-[34px] rounded-lg border border-white/15 bg-black/30 px-2.5 text-xs text-white"
+                        >
+                          <option value="ACUMULADO">Acumulado histórico</option>
+                          {temporadasHistorialPrimeraMemo.map((t) => (
+                            <option key={t} value={String(t)}>
+                              T{t}
+                            </option>
+                          ))}
+                        </select>
                       </div>
-                    ))
+                      {filasHistorialPrimeraMemo.length === 0 ? (
+                        <p className="text-slate-400">Sin cierres de tabla anual de Primera División todavía.</p>
+                      ) : (
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left tabular-nums">
+                            <thead>
+                              <tr className="border-b border-white/10 text-slate-400">
+                                <th className="py-1 pr-2">#</th>
+                                <th className="py-1 pr-2">Club</th>
+                                <th className="py-1 px-1.5 text-right">Pts</th>
+                                <th className="py-1 px-1.5 text-right">PJ</th>
+                                <th className="py-1 px-1.5 text-right">DG</th>
+                                {histPrimeraTempSel === 'ACUMULADO' ? (
+                                  <th className="py-1 pl-1.5 text-right">Temp.</th>
+                                ) : null}
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-white/5 text-white">
+                              {filasHistorialPrimeraMemo.map((r, idx) => (
+                                <tr key={r.nombre}>
+                                  <td className="py-1 pr-2 font-mono text-amber-300">{idx + 1}</td>
+                                  <td className="py-1 pr-2 truncate max-w-[160px]">{r.nombre}</td>
+                                  <td className="py-1 px-1.5 text-right font-mono font-bold text-emerald-300">{r.pts}</td>
+                                  <td className="py-1 px-1.5 text-right font-mono text-slate-300">{r.pj}</td>
+                                  <td className={`py-1 px-1.5 text-right font-mono ${r.dg >= 0 ? 'text-sky-300' : 'text-rose-300'}`}>
+                                    {r.dg >= 0 ? '+' : ''}
+                                    {r.dg}
+                                  </td>
+                                  {histPrimeraTempSel === 'ACUMULADO' ? (
+                                    <td className="py-1 pl-1.5 text-right font-mono text-slate-400">{r.temporadas}</td>
+                                  ) : null}
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 tabular-nums">
+                      {([
+                        { titulo: 'Top 10 Goles', items: salonFamaCompactoMemo?.records_historicos.goles || [], color: 'text-emerald-400' },
+                        { titulo: 'Top 10 Asistencias', items: salonFamaCompactoMemo?.records_historicos.asistencias || [], color: 'text-sky-300' },
+                        { titulo: 'Top 10 Presencias', items: salonFamaCompactoMemo?.records_historicos.presencias || [], color: 'text-amber-300' },
+                      ] as const).map((blq) => (
+                        <div key={blq.titulo} className="rounded-lg border border-white/10 bg-black/20 p-2.5 space-y-1">
+                          <p className={`font-bold ${blq.color}`}>{blq.titulo}</p>
+                          {blq.items.length === 0 ? (
+                            <p className="text-slate-400">Sin registros aún.</p>
+                          ) : (
+                            blq.items.map(([nom, val], idx) => (
+                              <div key={`${blq.titulo}-${nom}-${idx}`} className="flex items-center justify-between gap-2 border-b border-white/5 py-1">
+                                <span data-jugador-nombre={nom} className="text-white truncate cursor-pointer hover:text-emerald-300">
+                                  {idx + 1}. {nom}
+                                </span>
+                                <span className={`font-mono font-bold ${blq.color}`}>{val}</span>
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      ))}
+                    </div>
                   )}
                 </div>
               )}
@@ -5635,6 +6457,45 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                   </div>
                 );
               })()}
+              {carreraFichaMemo.filas.length > 0 ? (
+                <div className="rounded-xl border border-white/10 bg-black/25 p-3 space-y-1.5 tabular-nums">
+                  <p className="text-[11px] font-bold text-emerald-300">Carrera</p>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-[11px] text-left">
+                      <thead>
+                        <tr className="border-b border-white/10 text-slate-400">
+                          <th className="py-1 pr-2">Temp.</th>
+                          <th className="py-1 pr-2">Club</th>
+                          <th className="py-1 px-1.5 text-right">PJ</th>
+                          <th className="py-1 px-1.5 text-right">G</th>
+                          <th className="py-1 pl-1.5 text-right">Asist.</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-white/5 text-slate-200">
+                        {carreraFichaMemo.filas.map(([t, clubNom, pj, g, a]) => (
+                          <tr key={`${t}-${clubNom}`}>
+                            <td className="py-1 pr-2 font-mono text-amber-300">T{t}</td>
+                            <td className="py-1 pr-2 truncate max-w-[140px]">{clubNom}</td>
+                            <td className="py-1 px-1.5 text-right font-mono">{pj}</td>
+                            <td className="py-1 px-1.5 text-right font-mono text-emerald-300">{g}</td>
+                            <td className="py-1 pl-1.5 text-right font-mono text-sky-300">{a}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                      <tfoot>
+                        <tr className="border-t border-white/15 font-bold text-white">
+                          <td className="pt-1.5 pr-2" colSpan={2}>
+                            Total carrera
+                          </td>
+                          <td className="pt-1.5 px-1.5 text-right font-mono">{carreraFichaMemo.total.pj}</td>
+                          <td className="pt-1.5 px-1.5 text-right font-mono text-emerald-400">{carreraFichaMemo.total.goles}</td>
+                          <td className="pt-1.5 pl-1.5 text-right font-mono text-sky-300">{carreraFichaMemo.total.asistencias}</td>
+                        </tr>
+                      </tfoot>
+                    </table>
+                  </div>
+                </div>
+              ) : null}
               {fichaActiva.es_respaldo ? (
                 <p className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-3 py-2 text-[11px] text-emerald-200">
                   Traspaso acordado · Llegada: {fichaActiva.fecha_llegada || 'Próxima ventana'} · {Number(fichaActiva.monto_acordado || 0) > 0 ? `$${Number(fichaActiva.monto_acordado || 0).toLocaleString('es-AR')}` : 'Libre ($0)'} ({fichaActiva.porcentaje_adquirido || 100}% pase)
