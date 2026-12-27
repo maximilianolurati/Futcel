@@ -967,6 +967,43 @@ function diasRestantesContratoVirtual(j, sala = state.sala) {
   return Math.max(0, Math.round(anios * 365));
 }
 
+function formatearFechaCortaDMY(iso) {
+  const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) return String(iso || '—');
+  return `${m[3]}/${m[2]}/${m[1]}`;
+}
+
+function obtenerInfoVencimientoContratoFicha(j, sala = state.sala) {
+  const baseIso = obtenerFechaVirtualActualISO(sala);
+  const rawVence = String(j?.contrato_vence_en || j?.atributos?.contrato_vence_en || '').slice(0, 10);
+  const aniosNum = Math.max(0, Number(j?.atributos?.anios_contrato_exacto ?? j?.anios_contrato ?? 2));
+  const fechaVenceIso = /^\d{4}-\d{2}-\d{2}$/.test(rawVence)
+    ? rawVence
+    : calcularFechaVenceContratoISO(aniosNum, baseIso);
+  const dias = Math.max(0, diferenciaDiasYMD(baseIso, fechaVenceIso));
+  const aniosRest = Math.floor(dias / 365);
+  const mesesRest = Math.floor((dias % 365) / 30);
+  let restanteTxt = '';
+  if (dias <= 0) {
+    restanteTxt = 'Vencido';
+  } else if (aniosRest > 0 && mesesRest > 0) {
+    restanteTxt = `${aniosRest} ${aniosRest === 1 ? 'año' : 'años'} y ${mesesRest} ${mesesRest === 1 ? 'mes' : 'meses'}`;
+  } else if (aniosRest > 0) {
+    restanteTxt = `${aniosRest} ${aniosRest === 1 ? 'año' : 'años'}`;
+  } else if (mesesRest > 0) {
+    restanteTxt = `${mesesRest} ${mesesRest === 1 ? 'mes' : 'meses'}`;
+  } else {
+    restanteTxt = `${dias} ${dias === 1 ? 'día' : 'días'}`;
+  }
+  return {
+    fechaVenceIso,
+    fechaLabel: formatearFechaCortaDMY(fechaVenceIso),
+    dias,
+    restanteTxt,
+    enUltimos6Meses: dias <= 180,
+  };
+}
+
 function obtenerAfectoClubesJugador(j) {
   const raw = j?.afecto_clubes && typeof j.afecto_clubes === 'object'
     ? j.afecto_clubes
@@ -8556,80 +8593,142 @@ const db = {
 
   async cargarMundoCompleto(salaId) {
     if (USAR_SUPABASE) {
-      const cargarPaginadoSupabase = async (construirConsulta, pageSize = 1000) => {
+      const esTimeoutDb = (err) => {
+        const code = String(err?.code || '');
+        const msg = `${err?.message || ''} ${err?.details || ''}`;
+        return code === '57014' || /statement timeout|canceling statement/i.test(msg);
+      };
+
+      const cargarPaginadoSupabase = async (construirConsulta, { pageSize = 500, minPageSize = 100, maxPaginas = 60 } = {}) => {
         const acumulado = [];
         let desde = 0;
         let paginas = 0;
-        while (paginas < 50) {
+        let paso = pageSize;
+        let reintentosTimeout = 0;
+        while (paginas < maxPaginas) {
+          const { data, error } = await construirConsulta().range(desde, desde + paso - 1);
+          if (error) {
+            if (esTimeoutDb(error) && paso > minPageSize && reintentosTimeout < 3) {
+              paso = Math.max(minPageSize, Math.floor(paso / 2));
+              reintentosTimeout += 1;
+              continue;
+            }
+            return { data: null, error };
+          }
           paginas += 1;
-          const { data, error, count } = await construirConsulta().range(desde, desde + pageSize - 1);
-          if (error) return { data: null, error };
+          reintentosTimeout = 0;
           if (!Array.isArray(data) || data.length === 0) break;
           acumulado.push(...data);
-          if (data.length < pageSize) break;
-          if (typeof count === 'number' && acumulado.length >= count) break;
+          if (data.length < paso) break;
           desde += data.length;
         }
         return { data: acumulado, error: null };
       };
 
-      const [
-        { data: sala, error: e1 },
-        { data: competicionesRaw, error: e2 },
-        { data: clubesRaw, error: e3 },
-        { data: jugadores, error: e4 },
-        { data: partidosRaw, error: e5 },
-        { data: historial, error: e6 },
-        { data: movimientos, error: e7 },
-        { data: entrenadores, error: e8 },
-      ] = await Promise.all([
-        sbClient.from('salas').select('*').eq('id', salaId).single(),
-        cargarPaginadoSupabase(() =>
+      // Etapa 1: sala actual (una sola fila)
+      const { data: sala, error: e1 } = await sbClient
+        .from('salas')
+        .select('id,codigo,nombre,fase_estado,temporada_actual,jornada_actual,created_at,config_competiciones')
+        .eq('id', salaId)
+        .single();
+      let salaFinal = sala;
+      let errSala = e1;
+      if (errSala && (errSala.code === 'PGRST204' || errSala.code === '42703')) {
+        const retrySala = await sbClient.from('salas').select('*').eq('id', salaId).single();
+        salaFinal = retrySala.data;
+        errSala = retrySala.error;
+      }
+      if (errSala) throw errSala;
+      registrarColumnasRealesTabla('salas', salaFinal);
+
+      // Etapa 2: competiciones y clubes sin count: 'exact' para evitar scans pesados
+      const { data: competicionesRaw, error: e2 } = await cargarPaginadoSupabase(
+        () =>
           sbClient
             .from('competiciones')
-            .select('*', { count: 'exact' })
+            .select('*')
             .eq('sala_id', salaId)
             .order('orden', { ascending: true })
-            .order('id', { ascending: true })
-        ),
-        cargarPaginadoSupabase(() =>
+            .order('id', { ascending: true }),
+        { pageSize: 200, minPageSize: 50 }
+      );
+      if (e2) throw e2;
+      registrarColumnasRealesTabla('competiciones', competicionesRaw);
+
+      const { data: clubesRaw, error: e3 } = await cargarPaginadoSupabase(
+        () =>
           sbClient
             .from('clubes')
-            .select('*', { count: 'exact' })
+            .select('*')
             .eq('sala_id', salaId)
             .order('nombre', { ascending: true })
-            .order('id', { ascending: true })
-        ),
-        cargarPaginadoSupabase(() =>
-          sbClient.from('jugadores').select('*', { count: 'exact' }).eq('sala_id', salaId).eq('retirado', false).order('id', { ascending: true })
-        ),
-        cargarPaginadoSupabase(() =>
+            .order('id', { ascending: true }),
+        { pageSize: 300, minPageSize: 75 }
+      );
+      if (e3) throw e3;
+      registrarColumnasRealesTabla('clubes', clubesRaw);
+
+      // Etapa 3: jugadores paginados secuencialmente (sin competir por CPU con partidos)
+      const { data: jugadores, error: e4 } = await cargarPaginadoSupabase(
+        () =>
+          sbClient
+            .from('jugadores')
+            .select('*')
+            .eq('sala_id', salaId)
+            .eq('retirado', false)
+            .order('id', { ascending: true }),
+        { pageSize: 500, minPageSize: 120 }
+      );
+      if (e4) throw e4;
+      registrarColumnasRealesTabla('jugadores', jugadores);
+
+      // Etapa 4: partidos paginados en lotes chicos (tolerante a statement_timeout 57014)
+      const { data: partidosRaw, error: e5 } = await cargarPaginadoSupabase(
+        () =>
           sbClient
             .from('partidos')
-            .select('*', { count: 'exact' })
+            .select('*')
             .eq('sala_id', salaId)
             .order('jornada', { ascending: true })
-            .order('id', { ascending: true })
-        ),
-        sbClient.from('historial_temporadas').select('*').eq('sala_id', salaId).order('temporada', { ascending: false }),
+            .order('id', { ascending: true }),
+        { pageSize: 250, minPageSize: 60 }
+      );
+      if (e5) throw e5;
+      registrarColumnasRealesTabla('partidos', partidosRaw);
+
+      // Etapa 5: tablas livianas en paralelo (con catch individual para no romper la sala)
+      const [resHist, resMov, resEnt, resPart] = await Promise.all([
+        sbClient.from('historial_temporadas').select('*').eq('sala_id', salaId).order('temporada', { ascending: false }).limit(30),
         sbClient
           .from('movimientos_financieros')
           .select('*')
           .eq('sala_id', salaId)
           .order('created_at', { ascending: false })
-          .limit(300),
-        sbClient.from('entrenadores').select('*').eq('sala_id', salaId).order('estrellas', { ascending: false }),
+          .limit(200),
+        sbClient.from('entrenadores').select('*').eq('sala_id', salaId).order('estrellas', { ascending: false }).limit(200),
+        (competicionesRaw || []).length > 0
+          ? cargarPaginadoSupabase(
+              () =>
+                sbClient
+                  .from('participantes_competicion')
+                  .select('*')
+                  .in('competicion_id', (competicionesRaw || []).map((c) => c.id))
+                  .order('id', { ascending: true }),
+              { pageSize: 500, minPageSize: 150 }
+            )
+          : Promise.resolve({ data: [], error: null }),
         cargarBaseDatosExterna().catch(() => null),
         cargarCatalogoMundial().catch(() => null),
       ]);
-      if (e1 || e2 || e3 || e4 || e5 || e6 || e7 || e8) throw e1 || e2 || e3 || e4 || e5 || e6 || e7 || e8;
+      const historial = resHist?.error ? [] : (resHist?.data || []);
+      const movimientos = resMov?.error ? [] : (resMov?.data || []);
+      const entrenadores = resEnt?.error ? [] : (resEnt?.data || []);
+      const participantesRaw = resPart?.error ? [] : (resPart?.data || []);
+      if (resMov?.error) console.warn('[abrirSala] movimientos_financieros omitidos:', resMov.error?.message || resMov.error);
+      if (resHist?.error) console.warn('[abrirSala] historial_temporadas omitido:', resHist.error?.message || resHist.error);
+      if (resEnt?.error) console.warn('[abrirSala] entrenadores omitidos:', resEnt.error?.message || resEnt.error);
+      if (resPart?.error) console.warn('[abrirSala] participantes_competicion omitidos:', resPart.error?.message || resPart.error);
 
-      // Registrar exactamente las columnas reales devueltas por Supabase antes de cualquier normalización en memoria
-      registrarColumnasRealesTabla('salas', sala);
-      registrarColumnasRealesTabla('competiciones', competicionesRaw);
-      registrarColumnasRealesTabla('clubes', clubesRaw);
-      registrarColumnasRealesTabla('jugadores', jugadores);
-      registrarColumnasRealesTabla('partidos', partidosRaw);
       registrarColumnasRealesTabla('movimientos_financieros', movimientos);
       registrarColumnasRealesTabla('entrenadores', entrenadores);
 
@@ -8639,7 +8738,8 @@ const db = {
           .from('ofertas_mercado')
           .select('*')
           .eq('sala_id', salaId)
-          .order('created_at', { ascending: false });
+          .order('created_at', { ascending: false })
+          .limit(200);
         if (!eMkt) {
           tablaOfertasRemota = 'ofertas_mercado';
           ofertas_mercado = oMkt || [];
@@ -8650,22 +8750,13 @@ const db = {
             .from('ofertas_fichajes')
             .select('*')
             .eq('sala_id', salaId)
-            .order('created_at', { ascending: false });
+            .order('created_at', { ascending: false })
+            .limit(200);
           ofertas_mercado = oFic || [];
           registrarColumnasRealesTabla('ofertas_fichajes', ofertas_mercado);
         }
       } catch {
         ofertas_mercado = [];
-      }
-
-      const compIds = (competicionesRaw || []).map((c) => c.id);
-      let participantesRaw = [];
-      if (compIds.length > 0) {
-        const { data: pData, error: eP } = await cargarPaginadoSupabase(() =>
-          sbClient.from('participantes_competicion').select('*', { count: 'exact' }).in('competicion_id', compIds).order('id', { ascending: true })
-        );
-        if (eP) throw eP;
-        participantesRaw = pData || [];
       }
 
       const dedup = deduplicarCompeticionesYRemapear({
@@ -8695,7 +8786,7 @@ const db = {
         chat_liga = [];
       }
       return {
-        sala,
+        sala: salaFinal,
         competiciones: dedup.competiciones,
         clubes: reparados.clubes,
         participantes: reparados.participantes,
@@ -8780,21 +8871,26 @@ const db = {
       const lote = 250;
       for (let i = 0; i < rows.length; i += lote) {
         const slice = rows.slice(i, i + lote);
+        const esJugadores = tablaReal === 'jugadores';
         let sliceFinal = esOfertas
           ? slice.map((r) => filtrarPayloadOfertaMercadoPorColumnasReales(tablaReal, r).payload)
           : esMovFin
           ? slice.map((r) => filtrarPayloadMovimientoFinancieroPorColumnasReales(r))
+          : esJugadores
+          ? slice.map((r) => filtrarPayloadJugadorPorColumnasReales(null, r, { esInsert: true }))
           : slice;
         let { data, error } = await sbClient.from(tablaReal).insert(sliceFinal).select();
         let intentosCols = 0;
-        while (error && (esOfertas || esMovFin) && intentosCols < 6 && (error.code === 'PGRST204' || error.code === '42703' || Number(error.status || error.statusCode || 0) === 400)) {
+        while (error && (esOfertas || esMovFin || esJugadores) && intentosCols < 6 && (error.code === 'PGRST204' || error.code === '42703' || Number(error.status || error.statusCode || 0) === 400)) {
           const colFalt = extraerColumnaFaltanteErrorSupabase(error);
           if (!colFalt) break;
           registrarErrorPatchUnaVez(tablaReal, 'insert', error, Object.keys(sliceFinal[0] || {}), { bloquearKey: false });
           intentosCols += 1;
           sliceFinal = esOfertas
             ? slice.map((r) => filtrarPayloadOfertaMercadoPorColumnasReales(tablaReal, r).payload)
-            : slice.map((r) => filtrarPayloadMovimientoFinancieroPorColumnasReales(r));
+            : esMovFin
+            ? slice.map((r) => filtrarPayloadMovimientoFinancieroPorColumnasReales(r))
+            : slice.map((r) => filtrarPayloadJugadorPorColumnasReales(null, r, { esInsert: true }));
           const retryCol = await sbClient.from(tablaReal).insert(sliceFinal).select();
           data = retryCol.data;
           error = retryCol.error;
@@ -8807,7 +8903,7 @@ const db = {
         }
         if (error) throw error;
         if (data) {
-          if (esOfertas || esMovFin) registrarColumnasRealesTabla(tablaReal, data);
+          if (esOfertas || esMovFin || esJugadores) registrarColumnasRealesTabla(tablaReal, data);
           resultado.push(...data);
         }
       }
@@ -8843,6 +8939,11 @@ const db = {
         : esMovFin
         ? filtrarPayloadMovimientoFinancieroPorColumnasReales(cambiosProtegidos)
         : cambiosProtegidos;
+      if (tablaReal === 'jugadores') {
+        cambiosIni = filtrarPayloadJugadorPorColumnasReales(prevJugMem, cambiosIni);
+        if (Object.keys(cambiosIni).length === 0) return prevJugMem;
+        if (estaPatchBloqueado('jugadores', id, Object.keys(cambiosIni))) return prevJugMem;
+      }
       if (tablaReal === 'clubes') {
         const filtrado = filtrarPayloadClubPorColumnasReales(prevClubMem, cambiosIni);
         cambiosIni = filtrado.payload;
@@ -8956,6 +9057,11 @@ const db = {
               : esMovFin
               ? filtrarPayloadMovimientoFinancieroPorColumnasReales(cambiosSeg)
               : cambiosSeg;
+            if (tablaReal === 'jugadores') {
+              cambiosIni = filtrarPayloadJugadorPorColumnasReales(jugMemMap?.get(id) || null, cambiosIni);
+              if (Object.keys(cambiosIni).length === 0) return;
+              if (estaPatchBloqueado('jugadores', id, Object.keys(cambiosIni))) return;
+            }
             if (tablaReal === 'clubes') {
               const filtrado = filtrarPayloadClubPorColumnasReales(clubMemMap?.get(id) || null, cambiosIni);
               cambiosIni = filtrado.payload;
@@ -9523,6 +9629,45 @@ function filtrarPayloadClubPorColumnasReales(clubFilaOriginal, cambiosRaw) {
   }
 
   return { payload, extras, hayExtras };
+}
+
+function tablaJugadoresTieneColumnaReal(col, filaOriginal = null) {
+  const tablaColsSet = _columnasRealesPorTabla.get('jugadores');
+  const bloqColsSet = _columnasBloqueadasPorTabla.get('jugadores');
+  if (bloqColsSet && bloqColsSet.has(col)) return false;
+  if (tablaColsSet && tablaColsSet.size > 0) return tablaColsSet.has(col);
+  if (filaOriginal && typeof filaOriginal === 'object') {
+    return Object.prototype.hasOwnProperty.call(filaOriginal, col);
+  }
+  return false;
+}
+
+function filtrarPayloadJugadorPorColumnasReales(filaOriginal, cambiosRaw, { esInsert = false } = {}) {
+  if (!cambiosRaw || typeof cambiosRaw !== 'object') return {};
+  const tablaColsSet = _columnasRealesPorTabla.get('jugadores');
+  const bloqColsSet = _columnasBloqueadasPorTabla.get('jugadores');
+  const hasRow = filaOriginal && typeof filaOriginal === 'object' && Object.keys(filaOriginal).length > 0;
+  const rowKeysSet = hasRow ? new Set(Object.keys(filaOriginal)) : null;
+
+  const out = {};
+  for (const [k, v] of Object.entries(cambiosRaw)) {
+    if (k === '_salaScope' || k === '_permitirLimpiarCesionCoprop' || v === undefined) continue;
+    if (!esInsert && k === 'id') continue;
+    if (bloqColsSet && bloqColsSet.has(k)) continue;
+    // Regla estricta: no enviar 'atributos' si no vino en la fila real ni en el esquema leído de Supabase
+    if (k === 'atributos') {
+      const enEsquema = Boolean(tablaColsSet && tablaColsSet.size > 0 && tablaColsSet.has('atributos'));
+      const enFila = Boolean(rowKeysSet && rowKeysSet.has('atributos'));
+      if (!enEsquema && !enFila) continue;
+    }
+    if (tablaColsSet && tablaColsSet.size > 0) {
+      if (!tablaColsSet.has(k)) continue;
+    } else if (rowKeysSet && !esInsert && !rowKeysSet.has(k)) {
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
 }
 
 function sanitizarCompatibilidadSupabase(tabla, registro) {
@@ -20684,8 +20829,10 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         anios_contrato: clampNum(Number(tr.anios_contrato || 3), 1, 4),
         minutos_temporada: 0,
         clausula_rescision: Math.max(100000, Number(tr.clausula_rescision || calcularClausulaDefecto(jugExistente.valor, jugExistente.media))),
-        atributos: nextAtr,
       };
+      if (tablaJugadoresTieneColumnaReal('atributos', jugExistente)) {
+        updJug.atributos = nextAtr;
+      }
       if (persTr) updJug.personalidad = persTr;
 
       if (!pagoYaProcesado && montoTotalTr > 0) {
@@ -20845,8 +20992,10 @@ async function ejecutarTraspasosVentana(salaId, etiquetaVentana, recargarNotifs 
         max_ranuras_virtud: calcularMaxRanurasVirtud({ id: newId, media: mediaVal, potencial: catJ.potencial || mediaVal }),
         virtudes: Array.isArray(catJ.virtudes) ? catJ.virtudes : [],
         clausula_rescision: Math.max(100000, Number(tr.clausula_rescision || calcularClausulaDefecto(val, mediaVal))),
-        atributos: atrCatBase,
       };
+      if (tablaJugadoresTieneColumnaReal('atributos')) {
+        filaNueva.atributos = atrCatBase;
+      }
       nuevosJug.push(filaNueva);
       registrarJugadorIndice(filaNueva);
       if (!pagoYaProcesado && montoTotalTr > 0) {
@@ -23039,11 +23188,27 @@ async function abrirSala(salaId, { desdeRealtime = false } = {}) {
   }
   quitarSalaOcultaLocal(salaId);
   invalidarCacheCalculosPerf();
-  const [mundoRaw, catalogo, packBase] = await Promise.all([
-    db.cargarMundoCompleto(salaId),
-    cargarCatalogoMundial(),
-    cargarBaseDatosExterna().catch(() => null),
-  ]);
+  let mundoRaw = null;
+  let catalogo = null;
+  let packBase = null;
+  try {
+    mundoRaw = await db.cargarMundoCompleto(salaId);
+    [catalogo, packBase] = await Promise.all([
+      cargarCatalogoMundial().catch(() => null),
+      cargarBaseDatosExterna().catch(() => null),
+    ]);
+  } catch (errAbrir) {
+    console.error('[abrirSala] Error al cargar la sala desde Supabase:', errAbrir);
+    const codeErr = String(errAbrir?.code || '');
+    const esTimeout = codeErr === '57014' || /statement timeout|canceling statement/i.test(String(errAbrir?.message || ''));
+    toast(
+      esTimeout
+        ? 'La base de datos tardó demasiado en responder (timeout 57014). Tocá Sincronizar para reintentar.'
+        : `No se pudo abrir la sala: ${errAbrir?.message || 'reintentá en unos segundos'}`,
+      'error'
+    );
+    return;
+  }
   if (!mundoRaw || !mundoRaw.sala) {
     localStorage.removeItem('pcf2001_sala_id');
     state.sala = null;
@@ -23340,7 +23505,7 @@ function abrirModalOfertaEmergente(oferta) {
       <div class="rounded-2xl bg-canvas/80 border border-white/10 p-3.5 space-y-2">
         <div class="flex items-center justify-between gap-2">
           <div class="min-w-0">
-            <p class="font-display text-xl font-bold text-white truncate">${esc(jug?.nombre || 'Futbolista')}</p>
+            <p class="font-display text-xl font-bold text-white truncate"><span data-jugador-id="${esc(jug?.id || oferta.jugador_id || '')}" data-jugador-nombre="${esc(jug?.nombre || oferta.jugador_nombre || '')}" class="cursor-pointer hover:text-emerald-300 underline decoration-white/20 underline-offset-2">${esc(jug?.nombre || 'Futbolista')}</span></p>
             <p class="text-xs text-slate-300">${esc(jug?.posicion || '—')} · ${Number(jug?.edad || 0)} años · <strong class="text-emerald-300">MED ${Number(jug?.media || 0)}</strong></p>
           </div>
           <div class="text-right shrink-0">
@@ -35317,6 +35482,20 @@ function abrirModalPrecontrato(jugadorId) {
   };
 }
 
+function resolverJugadorPorIdONombre(jugadorId, jugadorNombre) {
+  const lista = Array.isArray(state.jugadores) ? state.jugadores : [];
+  if (jugadorId) {
+    const porId = lista.find((x) => String(x?.id || '') === String(jugadorId));
+    if (porId) return porId;
+  }
+  const clave = normalizarNombreJugadorClave(jugadorNombre);
+  if (clave) {
+    const porNom = lista.find((x) => normalizarNombreJugadorClave(x?.nombre) === clave);
+    if (porNom) return porNom;
+  }
+  return null;
+}
+
 function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = false, volverClubTab = 'info' } = {}) {
   const raw =
     typeof jugadorOrId === 'string'
@@ -35396,13 +35575,14 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
     notaAnimo = 'Muy motivado tras los últimos resultados y su participación.';
   }
 
+  const infoVencFicha = obtenerInfoVencimientoContratoFicha(j, state.sala);
   const contratoLabel = esLibre
     ? 'Agente Libre (0 años)'
     : esPrestamoRecibido
     ? 'Cesión Filial (1 temp.)'
     : esCatalogo
     ? 'Con club internacional'
-    : `${formatearDuracionContrato(j.anios_contrato)}${j.contrato_vence_en ? ` (vence ${j.contrato_vence_en})` : ''}${diasContratoFicha <= 180 ? ' · <6m' : ''}`;
+    : `${formatearDuracionContrato(j.anios_contrato)}`;
 
   const visorClubDestino = esCatalogo ? catClub?.codigo : clubDueno?.id;
   const compRolFicha = evaluarCompatibilidadRolJugador(j, clubDueno?.estilo_juego || 'EQUILIBRADO');
@@ -35948,6 +36128,12 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         <div>
           <p class="text-[11px] text-slate-400">Contrato</p>
           <p class="text-xs font-bold ${j.anios_contrato <= 1 && !esCatalogo ? 'text-amber-300' : 'text-slate-200'} mt-0.5">${esc(contratoLabel)}</p>
+          ${
+            !esLibre && !esCatalogo
+              ? `<p class="text-[10px] text-slate-200 mt-0.5 font-semibold">Contrato hasta: <span class="font-mono text-emerald-300">${esc(infoVencFicha.fechaLabel)}</span></p>
+                 <p class="text-[10px] ${infoVencFicha.enUltimos6Meses ? 'text-amber-300 font-semibold' : 'text-slate-400'}">Faltan: ${esc(infoVencFicha.restanteTxt)}${infoVencFicha.enUltimos6Meses ? ' · Últimos 6 meses: habilitado para precontrato libre' : ''}</p>`
+              : ''
+          }
           ${j.rol_prometido ? `<p class="text-[10px] text-sky-300 mt-0.5">Rol: ${esc(obtenerLabelRolPrometido(j.rol_prometido))}${j.incumplimientos_rol_seguidos > 0 ? ` · ${j.incumplimientos_rol_seguidos}f sin cumplir` : ''}</p>` : ''}
           ${(() => {
             const incF = j.incentivos_contrato;
@@ -39182,7 +39368,7 @@ function renderResumen() {
                       <p class="text-xs text-slate-200 leading-relaxed">${esc(cItem.mensaje || '')}</p>
                       ${
                         cItem.jugador_nombre
-                          ? `<p class="text-[11px] text-slate-400">Jugador: <strong class="text-slate-200">${esc(cItem.jugador_nombre)}</strong> · ${esc(persLabel)}</p>`
+                          ? `<p class="text-[11px] text-slate-400">Jugador: <strong data-jugador-id="${esc(cItem.jugador_id || '')}" data-jugador-nombre="${esc(cItem.jugador_nombre)}" class="text-slate-200 cursor-pointer hover:text-emerald-300 underline decoration-white/20 underline-offset-2">${esc(cItem.jugador_nombre)}</strong> · ${esc(persLabel)}</p>`
                           : ''
                       }
                       ${
@@ -39884,11 +40070,17 @@ function abrirModalCronicaPartido(partidoId) {
   const barFaltas = pctBarra(faltasFinalL, faltasFinalV);
   const barXg = pctBarra(xgL, xgV);
 
+  const spanJugNombre = (nombre, id = '') => {
+    const rawNom = String(nombre || '').trim();
+    if (!rawNom || rawNom === '-' || rawNom === 'Jugador') return esc(nombre || '-');
+    return `<span ${id ? `data-jugador-id="${esc(id)}" ` : ''}data-jugador-nombre="${esc(rawNom)}" class="cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">${esc(rawNom)}</span>`;
+  };
+
   const formatearGolResumen = (ev) => {
     const min = Number(ev.min || 0);
-    const jug = esc(ev.jugador || 'Jugador');
+    const jug = spanJugNombre(ev.jugador || 'Jugador', ev.jugador_id || '');
     if (ev.sub === 'PENAL') return `${min}' Gol ${jug} (pen.)`;
-    if (ev.asistencia) return `${min}' Gol ${jug} (asist. ${esc(ev.asistencia)})`;
+    if (ev.asistencia) return `${min}' Gol ${jug} (asist. ${spanJugNombre(ev.asistencia, ev.asistencia_id || '')})`;
     return `${min}' Gol ${jug}`;
   };
 
@@ -39902,14 +40094,14 @@ function abrirModalCronicaPartido(partidoId) {
       .map((t) => {
         const esRoja = t.tarjeta === 'ROJA';
         const icono = `<span class="inline-block w-2 h-2.5 rounded-[2px] shrink-0 ${esRoja ? 'bg-rose-500' : 'bg-amber-400'}"></span>`;
-        const texto = `<span class="text-[11px] text-slate-300 tabular-nums">${esc(t.jugador || 'Jugador')} ${Number(t.min || 0)}'</span>`;
+        const texto = `<span class="text-[11px] text-slate-300 tabular-nums">${spanJugNombre(t.jugador || 'Jugador', t.jugador_id || '')} ${Number(t.min || 0)}'</span>`;
         return `<div class="flex items-center gap-1.5 ${rowDir}">${alineacion === 'R' ? `${texto}${icono}` : `${icono}${texto}`}</div>`;
       })
       .join('');
     const cambiosHtml = cambios
       .map(
         (c) =>
-          `<p class="text-[10.5px] text-slate-400 leading-snug tabular-nums">${Number(c.min || 0)}' Sale ${esc(c.sale || '-')} → Entra ${esc(c.entra || '-')}</p>`
+          `<p class="text-[10.5px] text-slate-400 leading-snug tabular-nums">${Number(c.min || 0)}' Sale ${spanJugNombre(c.sale || '-', c.sale_id || '')} → Entra ${spanJugNombre(c.entra || '-', c.entra_id || '')}</p>`
       )
       .join('');
     if (!golesHtml && !tarjetasHtml && !cambiosHtml) {
@@ -40072,7 +40264,7 @@ function abrirModalCronicaPartido(partidoId) {
                   ? `<div class="p-2.5 rounded-xl bg-amber-950/25 border border-amber-500/35 ${metaEstadio ? 'col-span-2 sm:col-span-2' : 'col-span-2 sm:col-span-3'} flex items-center justify-between gap-2">
                       <div class="min-w-0">
                         <p class="text-[10px] uppercase tracking-wider text-amber-300 font-semibold">Jugador del partido (MVP)</p>
-                        <p class="font-semibold text-white truncate">${esc(mvp.nombre)} <span class="text-slate-400 font-normal">(${esc(mvp.pos || 'MED')} · ${esc(mvp.club_id === m.local_id ? loc?.nombre : vis?.nombre)})</span></p>
+                        <p class="font-semibold text-white truncate"><span data-jugador-id="${esc(mvp.id || '')}" data-jugador-nombre="${esc(mvp.nombre || '')}" class="cursor-pointer hover:text-emerald-300 underline decoration-white/20 underline-offset-2">${esc(mvp.nombre)}</span> <span class="text-slate-400 font-normal">(${esc(mvp.pos || 'MED')} · ${esc(mvp.club_id === m.local_id ? loc?.nombre : vis?.nombre)})</span></p>
                       </div>
                       <span class="font-mono text-base font-bold text-amber-300 tabular-nums shrink-0">${Number(mvp.nota || 7).toFixed(1)}</span>
                     </div>`
@@ -40132,7 +40324,7 @@ function abrirModalCronicaPartido(partidoId) {
             return `<div class="flex items-center justify-between gap-2 text-[11px] py-0.5 tabular-nums">
               <div class="flex items-center gap-1.5 min-w-0">
                 <span class="text-[9px] font-mono text-slate-400 w-7 shrink-0">${esc(j.pos || 'MED')}</span>
-                <span class="text-slate-100 truncate">${esc(j.nombre)}</span>
+                <span data-jugador-id="${esc(j.id || '')}" data-jugador-nombre="${esc(j.nombre || '')}" class="text-slate-100 truncate cursor-pointer hover:text-emerald-300">${esc(j.nombre)}</span>
               </div>
               ${notaTxt ? `<span class="font-mono text-[10px] text-amber-300 shrink-0">${notaTxt}</span>` : ''}
             </div>`;
@@ -40142,7 +40334,7 @@ function abrirModalCronicaPartido(partidoId) {
           .map(
             (c) =>
               `<div class="flex items-center justify-between gap-2 text-[10.5px] text-slate-400 py-0.5 tabular-nums">
-                <span class="truncate">↑ ${esc(c.entra || '-')}</span>
+                <span class="truncate">↑ ${spanJugNombre(c.entra || '-', c.entra_id || '')}</span>
                 <span class="font-mono shrink-0">${Number(c.min || 0)}'</span>
               </div>`
           )
@@ -40437,7 +40629,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
               <div class="flex items-center gap-1.5 min-w-0">
                 <span class="font-mono text-xs font-bold w-8 shrink-0 ${esTitular ? 'text-emerald-400' : grupo === 'CONVOCADO' ? 'text-sky-300' : 'text-slate-400'}">${j.posicion}</span>
                 ${esCapTac ? '<span title="Capitán" class="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 font-mono text-[10px] font-extrabold leading-none shrink-0">C</span>' : ''}
-                <span class="text-sm font-medium ${esTitular ? 'text-white' : 'text-slate-200'} truncate">${esc(j.nombre)}</span>
+                <span data-jugador-id="${esc(j.id)}" data-jugador-nombre="${esc(j.nombre)}" class="text-sm font-medium ${esTitular ? 'text-white' : 'text-slate-200'} truncate cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">${esc(j.nombre)}</span>
                 <span class="font-mono text-[11px] text-slate-400 shrink-0 tabular-nums">${edadTxt}</span>
               </div>
               <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 pl-9 mt-0.5 text-[10px] tabular-nums">
@@ -42846,7 +43038,7 @@ function renderCompeticiones() {
                     ? `<div class="p-3.5 rounded-xl bg-amber-950/20 border border-amber-500/30 space-y-1.5">
                         <p class="text-xs font-bold text-amber-300">Ídolos Vigentes de ${esc(clubHall?.nombre || 'Club')}</p>
                         <div class="flex flex-wrap gap-3 text-xs text-white tabular-nums">
-                          ${idolosActualesHall.map((idJ) => `<span><strong class="text-amber-200">#${idJ.dorsal || 10}</strong> ${esc(idJ.nombre)} (${idJ.afecto_hinchada} afecto)</span>`).join('')}
+                          ${idolosActualesHall.map((idJ) => `<span data-jugador-id="${esc(idJ.id || '')}" data-jugador-nombre="${esc(idJ.nombre || '')}" class="cursor-pointer hover:text-emerald-300"><strong class="text-amber-200">#${idJ.dorsal || 10}</strong> ${esc(idJ.nombre)} (${idJ.afecto_hinchada} afecto)</span>`).join('')}
                         </div>
                       </div>`
                     : ''
@@ -42863,7 +43055,7 @@ function renderCompeticiones() {
                               .map(
                                 (lj, idx) => `
                               <div class="py-2 flex items-center justify-between gap-2">
-                                <span class="text-white truncate"><strong class="font-mono text-amber-300 mr-1.5">${idx + 1}.</strong>${esc(lj.nombre)} <span class="text-[10px] text-slate-400">${esc(lj.pos)}</span></span>
+                                <span data-jugador-id="${esc(lj.id || '')}" data-jugador-nombre="${esc(lj.nombre || '')}" class="text-white truncate cursor-pointer hover:text-emerald-300"><strong class="font-mono text-amber-300 mr-1.5">${idx + 1}.</strong>${esc(lj.nombre)} <span class="text-[10px] text-slate-400">${esc(lj.pos)}</span></span>
                                 <span class="font-mono text-slate-300 shrink-0">${lj.partidos || 0} PJ · <strong class="text-emerald-400">${lj.goles || 0}G</strong> · ${lj.asistencias || 0}A</span>
                               </div>`
                               )
@@ -43177,7 +43369,7 @@ function renderCompeticiones() {
                         .map((gs, i) => `
                           <div class="py-2 flex items-center justify-between gap-2">
                             <div class="min-w-0">
-                              <p class="font-medium text-white truncate"><strong class="font-mono text-amber-300 mr-1">${i + 1}.</strong>${esc(gs.nombre)}</p>
+                              <p class="font-medium text-white truncate"><strong class="font-mono text-amber-300 mr-1">${i + 1}.</strong><span data-jugador-nombre="${esc(gs.nombre || '')}" class="cursor-pointer hover:text-emerald-300">${esc(gs.nombre)}</span></p>
                               <p class="text-[11px] text-slate-400 truncate">${esc(seleccionPorCodigo(gs.seleccion)?.nombre || gs.seleccion)} · ${esc(gs.ultimo_torneo || 'FIFA')}</p>
                             </div>
                             <span class="font-mono font-bold text-emerald-400 shrink-0">${gs.goles}G</span>
@@ -43448,7 +43640,7 @@ function renderCompeticiones() {
                           <tr class="${esMio ? 'bg-emerald-500/10' : 'hover:bg-panel/60'}">
                             <td class="py-2.5 px-3 font-mono ${i < 3 ? 'text-amber-300 font-bold' : 'text-slate-400'}">${i + 1}</td>
                             <td class="py-2.5 px-2">
-                              <span class="font-medium text-white">${esc(r.nombre)}</span>
+                              <span data-jugador-id="${esc(r.id || '')}" data-jugador-nombre="${esc(r.nombre || '')}" class="font-medium text-white cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">${esc(r.nombre)}</span>
                               <span class="text-[10px] text-slate-400 ml-1">${esc(r.pos)}</span>
                             </td>
                             <td class="py-2.5 px-2">
@@ -43952,7 +44144,7 @@ function renderPlantilla() {
                   ${enCursoMovLista
                     .map(
                       ({ j, ent }) => `<div class="flex items-center justify-between gap-2 text-xs text-slate-300 bg-panel/60 rounded-lg px-3 py-1.5">
-                        <span class="truncate"><strong class="text-white">${esc(j.nombre)}</strong> · ${ent.modo === 'REMOVER' ? 'Quitar' : 'Sumar'} «${esc(MOVIMIENTOS_PREFERIDOS_CATALOGO[ent.clave]?.nombre || '')}»</span>
+                        <span class="truncate"><strong data-jugador-id="${esc(j.id)}" data-jugador-nombre="${esc(j.nombre)}" class="text-white cursor-pointer hover:text-emerald-300">${esc(j.nombre)}</strong> · ${ent.modo === 'REMOVER' ? 'Quitar' : 'Sumar'} «${esc(MOVIMIENTOS_PREFERIDOS_CATALOGO[ent.clave]?.nombre || '')}»</span>
                         <span class="font-mono text-amber-300 shrink-0">${ent.restantes}/${ent.total}f</span>
                       </div>`
                     )
@@ -45765,7 +45957,7 @@ function renderMercado() {
                       <div class="flex items-start justify-between gap-2.5">
                         <div class="min-w-0">
                           <p class="font-semibold text-white truncate">
-                            ${esc(j.nombre)}
+                            <span data-jugador-id="${esc(j.id)}" data-jugador-nombre="${esc(j.nombre)}" class="cursor-pointer hover:text-emerald-300">${esc(j.nombre)}</span>
                             ${crisisMkt.enCrisis ? '<span class="ml-1 text-[10px] text-rose-400 font-bold">· Crisis -50%</span>' : ''}
                           </p>
                           <p class="text-xs text-slate-400 tabular-nums truncate">
@@ -49184,6 +49376,20 @@ document.addEventListener('DOMContentLoaded', async () => {
   document.getElementById('modal-root').onclick = (e) => {
     if (e.target.id === 'modal-root') cerrarModal();
   };
+
+  // Delegación global O(1) para abrir la ficha del jugador desde cualquier vista
+  document.addEventListener('click', (e) => {
+    const target = e.target instanceof Element ? e.target.closest('[data-jugador-id], [data-jugador-nombre]') : null;
+    if (!target) return;
+    const jugId = target.getAttribute('data-jugador-id') || '';
+    const jugNom = target.getAttribute('data-jugador-nombre') || '';
+    if (!jugId && !jugNom) return;
+    const encontrado = resolverJugadorPorIdONombre(jugId, jugNom);
+    if (!encontrado) return;
+    e.preventDefault();
+    e.stopPropagation();
+    abrirModalFichaJugador(encontrado);
+  });
 
   window.addEventListener('storage', (e) => {
     if (e.key !== LOCAL_KEY || USAR_SUPABASE || !state.sala || !puedeEntrarAlJuego()) return;
