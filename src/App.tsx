@@ -2760,7 +2760,7 @@ export const AUTO_REFRESH_MIN_INTERVAL_MS = 60000;
 export const SALAS_SELECT_COMPLETO =
   'id,codigo,nombre,fase_estado,temporada_actual,jornada_actual,created_at,config_competiciones';
 export const CLUBES_SELECT_MIN =
-  'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,directiva_presidente,estadio_config,patrocinio,opinion_aficion,listo_siguiente_jornada,reputacion';
+  'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,directiva_presidente,estadio_config,patrocinio,opinion_aficion,listo_siguiente_jornada,reputacion,escudo_url,escudo_base64,codigo_externo,ciudad';
 export const JUGADORES_SELECT_MIN =
   'id,sala_id,club_id,nombre,posicion,edad,media,potencial,valor,salario,anios_contrato,clausula_rescision,titular,en_mercado,retirado,dorsal,minutos_temporada,atributos';
 export const PARTIDOS_SELECT_MIN =
