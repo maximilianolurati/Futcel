@@ -2776,6 +2776,71 @@ export function debeEjecutarRefrescoAutomatico(
   return ahoraMs - ultimaCargaMs >= AUTO_REFRESH_MIN_INTERVAL_MS;
 }
 
+export function tieneSaldoParaOferta(
+  presupuesto: number,
+  montoOferta: number,
+  prima = 0,
+  ofertasComprometidas: Array<{ monto?: number; prima?: number; estado?: string; incorporado?: boolean }> = []
+): { ok: boolean; comprometido: number; disponible: number; requerido: number } {
+  const comprometido = ofertasComprometidas.reduce((acc, o) => {
+    const est = String(o?.estado || '').toUpperCase();
+    const concretadaPend = est === 'CONCRETADA' && o?.incorporado === false;
+    if (!['PENDIENTE', 'CONTRAOFERTA', 'ACEPTADA'].includes(est) && !concretadaPend) return acc;
+    return acc + Math.max(0, Number(o?.monto || 0)) + Math.max(0, Number(o?.prima || 0));
+  }, 0);
+  const disponible = Math.round(Number(presupuesto || 0) - comprometido);
+  const requerido = Math.max(0, Math.round(Number(montoOferta || 0) + Number(prima || 0)));
+  return { ok: disponible >= requerido, comprometido, disponible, requerido };
+}
+
+export function calcularHorarioHasta22GMT3(
+  diaSemanaIdx: number,
+  ahoraMs = Date.now()
+): { horarioIso: string; intervaloMin: number; diasVirtualesHastaDomingo: number; enPausaNocturna: boolean } {
+  const diaIdx = ((Math.round(Number(diaSemanaIdx || 0)) % 7) + 7) % 7;
+  const diasVirtualesHastaDomingo = diaIdx >= 6 ? 1 : Math.max(1, 6 - diaIdx);
+  const arMs = ahoraMs - 3 * 3600000;
+  const arDate = new Date(arMs);
+  const horaAr = arDate.getUTCHours();
+  const minAr = arDate.getUTCMinutes();
+  if (horaAr >= 22 || horaAr < 8) {
+    const nextAr = new Date(arMs);
+    if (horaAr >= 22) nextAr.setUTCDate(nextAr.getUTCDate() + 1);
+    nextAr.setUTCHours(8, 0, 0, 0);
+    return {
+      horarioIso: new Date(nextAr.getTime() + 3 * 3600000).toISOString(),
+      intervaloMin: 120,
+      diasVirtualesHastaDomingo,
+      enPausaNocturna: true,
+    };
+  }
+  const minRestantes = Math.max(0, (22 * 60) - (horaAr * 60 + minAr));
+  const horasPorDia = (minRestantes / 60) / diasVirtualesHastaDomingo;
+  const intervaloMin = Math.max(5, Math.min(120, Math.round(horasPorDia * 60) || 5));
+  return {
+    horarioIso: new Date(ahoraMs + intervaloMin * 60000).toISOString(),
+    intervaloMin,
+    diasVirtualesHastaDomingo,
+    enPausaNocturna: false,
+  };
+}
+
+export function calcularAsistenciaLocalPartido(params: {
+  capacidad: number;
+  moralHinchada: number;
+  esRivalidad?: boolean;
+  posicionTabla?: number;
+  totalEquipos?: number;
+}): number {
+  const cap = Math.max(1000, Math.round(Number(params.capacidad || 12000)));
+  const moral = Math.max(0, Math.min(100, Number(params.moralHinchada ?? 65)));
+  const total = Math.max(2, Number(params.totalEquipos || 20));
+  const pos = Math.max(1, Math.min(total, Number(params.posicionTabla || Math.ceil(total / 2))));
+  const pctTabla = 1 - (pos - 1) / Math.max(1, total - 1);
+  const factor = Math.max(0.25, Math.min(1, 0.38 + (moral / 100) * 0.36 + pctTabla * 0.16 + (params.esRivalidad ? 0.18 : 0)));
+  return Math.max(200, Math.min(cap, Math.round(cap * factor)));
+}
+
 export async function ejecutarAvanceUnaJornadaSegura(params: {
   salaId: string;
   jornadaActual: number;
