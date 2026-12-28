@@ -6139,8 +6139,14 @@ function esc(valor) {
 }
 
 function escudoSeguro(dataUrl) {
-  if (typeof dataUrl === 'string' && /^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(dataUrl)) {
-    return dataUrl;
+  if (typeof dataUrl !== 'string') return null;
+  const limpio = dataUrl.trim();
+  if (!limpio) return null;
+  if (/^data:image\/(png|jpeg|jpg|webp);base64,[A-Za-z0-9+/=]+$/.test(limpio)) {
+    return limpio;
+  }
+  if (/^https?:\/\/[^\s"'<>]+$/i.test(limpio)) {
+    return esc(limpio);
   }
   return null;
 }
@@ -32846,7 +32852,7 @@ function renderPatronEscudoSVG(diseno, p, s) {
 }
 
 function renderEscudoHTML(club, sizeClass = 'w-8 h-8') {
-  const safeSrc = escudoSeguro(club?.escudo_base64);
+  const safeSrc = escudoSeguro(club?.escudo_base64 || club?.escudo_url);
   if (safeSrc) {
     return `<img src="${safeSrc}" alt="${esc(club?.nombre || 'Escudo')}" class="${sizeClass} object-contain rounded" />`;
   }
@@ -32877,7 +32883,7 @@ function renderEscudoHTML(club, sizeClass = 'w-8 h-8') {
   `;
 }
 
-function generarSVGEquipacion({ camiseta, pantalon, medias, escudoBase64, esArquero = false, diseno = 'lisa' }) {
+function generarSVGEquipacion({ camiseta, pantalon, medias, escudoBase64, escudoUrl, club, esArquero = false, diseno = 'lisa' }) {
   const uid = `${esArquero ? 'gk' : 'pl'}-${++svgCrestSeq}`;
   const p = camiseta.primario || '#10b981';
   const s = camiseta.secundario || '#ffffff';
@@ -32885,7 +32891,7 @@ function generarSVGEquipacion({ camiseta, pantalon, medias, escudoBase64, esArqu
   const pantS = pantalon.secundario || '#ffffff';
   const medP = medias.primario || '#10b981';
   const medS = medias.secundario || '#ffffff';
-  const safeEscudo = escudoSeguro(escudoBase64);
+  const safeEscudo = escudoSeguro(escudoBase64 || escudoUrl || club?.escudo_base64 || club?.escudo_url);
 
   let patronCamiseta = '';
   if (!esArquero && diseno === 'franjas') {
@@ -49915,6 +49921,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
         estadio: club.estadio,
         apodo_hinchada: club.apodo_hinchada,
         escudo_base64: club.escudo_base64,
+        escudo_url: club.escudo_url || null,
         colores: {
           camiseta: { primario: '#10b981', secundario: '#ffffff', diseno: 'franjas', ...club.colores?.camiseta },
           pantalon: { primario: '#111827', secundario: '#ffffff', ...club.colores?.pantalon },
@@ -49956,7 +49963,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
                   camiseta: d.colores.camiseta,
                   pantalon: d.colores.pantalon,
                   medias: d.colores.medias,
-                  escudoBase64: d.escudo_base64,
+                  escudoBase64: d.escudo_base64 || d.escudo_url,
                   esArquero: false,
                   diseno: d.colores.camiseta.diseno,
                 })}
@@ -49969,7 +49976,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
                   camiseta: d.colores.arquero,
                   pantalon: d.colores.arquero,
                   medias: d.colores.arquero,
-                  escudoBase64: d.escudo_base64,
+                  escudoBase64: d.escudo_base64 || d.escudo_url,
                   esArquero: true,
                   diseno: 'lisa',
                 })}
@@ -50182,7 +50189,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
       camiseta: d.colores.camiseta,
       pantalon: d.colores.pantalon,
       medias: d.colores.medias,
-      escudoBase64: d.escudo_base64,
+      escudoBase64: d.escudo_base64 || d.escudo_url,
       esArquero: false,
       diseno: d.colores.camiseta.diseno,
     });
@@ -50190,7 +50197,7 @@ function renderEditorClub(targetSelector = '#club-tab-host') {
       camiseta: d.colores.arquero,
       pantalon: d.colores.arquero,
       medias: d.colores.arquero,
-      escudoBase64: d.escudo_base64,
+      escudoBase64: d.escudo_base64 || d.escudo_url,
       esArquero: true,
       diseno: 'lisa',
     });
