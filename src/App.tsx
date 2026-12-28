@@ -2760,11 +2760,11 @@ export const AUTO_REFRESH_MIN_INTERVAL_MS = 60000;
 export const SALAS_SELECT_COMPLETO =
   'id,codigo,nombre,fase_estado,temporada_actual,jornada_actual,created_at,config_competiciones';
 export const CLUBES_SELECT_MIN =
-  'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,directiva_presidente,estadio_config,patrocinio,opinion_aficion,listo_siguiente_jornada,reputacion,escudo_url,escudo_base64,codigo_externo,ciudad';
+  'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,directiva_presidente,estadio,estadio_config,apodo_hinchada,patrocinio,opinion_aficion,listo_siguiente_jornada,reputacion,colores,color_primario,color_secundario,color_camiseta,camiseta_color_primario,camiseta_color_secundario,escudo_url,escudo_base64,codigo_externo,ciudad';
 export const JUGADORES_SELECT_MIN =
-  'id,sala_id,club_id,nombre,posicion,edad,media,potencial,valor,salario,anios_contrato,clausula_rescision,titular,en_mercado,retirado,dorsal,minutos_temporada,atributos';
+  'id,sala_id,club_id,nombre,posicion,edad,media,potencial,valor,salario,anios_contrato,clausula_rescision,titular,en_mercado,retirado,dorsal,minutos_temporada,atributos,goles_temporada,asistencias_temporada,amarillas_temporada,rojas_temporada,goles,asistencias,amarillas,rojas,tarjetas_amarillas,tarjetas_rojas';
 export const PARTIDOS_SELECT_MIN =
-  'id,sala_id,competicion_id,temporada,jornada,fase,grupo,local_id,visitante_id,goles_local,goles_visitante,penales_local,penales_visitante,jugado,fecha_programada';
+  'id,sala_id,competicion_id,temporada,jornada,fase,grupo,local_id,visitante_id,goles_local,goles_visitante,penales_local,penales_visitante,jugado,fecha_programada,resumen_estadisticas';
 
 export function debeEjecutarRefrescoAutomatico(
   ultimaCargaMs: number,
