@@ -543,6 +543,73 @@ export function calcularInformeDT(
 }
 
 export type GrupoPlantel = 'TITULAR' | 'CONVOCADO' | 'RESERVA';
+export type GrupoPlantelAtributo = 'TITULAR' | 'SUPLENTE' | 'RESERVA';
+export type CondicionCambioDT = 'SIEMPRE' | 'GANANDO' | 'EMPATANDO' | 'PERDIENDO';
+export type CriterioSaleCambioDT = 'JUGADOR' | 'CANSADO' | 'POR' | 'DEF' | 'MED' | 'DEL';
+export interface ReglaCambioDT {
+  minuto: number;
+  sale_jugador_id?: string | null;
+  criterio_sale?: CriterioSaleCambioDT | null;
+  entra_jugador_id?: string | null;
+  condicion: CondicionCambioDT;
+}
+export interface PlanCambiosDTConfig {
+  estilo?: 'CONSERVADOR' | 'AGRESIVO' | 'CUIDAR_TITULARES';
+  max_cambios: 3 | 4 | 5;
+  max_ventanas: 1 | 2 | 3;
+  reglas: ReglaCambioDT[];
+}
+
+export function grupoPlantelAAtributo(g: GrupoPlantel): GrupoPlantelAtributo {
+  return g === 'TITULAR' ? 'TITULAR' : g === 'CONVOCADO' ? 'SUPLENTE' : 'RESERVA';
+}
+
+export function normalizarPlanCambiosDtTs(raw: unknown): PlanCambiosDTConfig {
+  const estilosValidos = ['CONSERVADOR', 'AGRESIVO', 'CUIDAR_TITULARES'] as const;
+  const condValidas: CondicionCambioDT[] = ['SIEMPRE', 'GANANDO', 'EMPATANDO', 'PERDIENDO'];
+  const critValidos: CriterioSaleCambioDT[] = ['JUGADOR', 'CANSADO', 'POR', 'DEF', 'MED', 'DEL'];
+  if (typeof raw === 'string') {
+    const e = estilosValidos.includes(raw.toUpperCase() as typeof estilosValidos[number])
+      ? (raw.toUpperCase() as typeof estilosValidos[number])
+      : 'CONSERVADOR';
+    return { estilo: e, max_cambios: 5, max_ventanas: 3, reglas: [] };
+  }
+  let obj: Record<string, unknown> = {};
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  const estRaw = String(obj.estilo || obj.plan || 'CONSERVADOR').toUpperCase();
+  const estilo = estilosValidos.includes(estRaw as typeof estilosValidos[number])
+    ? (estRaw as typeof estilosValidos[number])
+    : 'CONSERVADOR';
+  const mcRaw = Math.round(Number(obj.max_cambios ?? 5));
+  const max_cambios = (mcRaw >= 3 && mcRaw <= 5 ? mcRaw : 5) as 3 | 4 | 5;
+  const mvRaw = Math.round(Number(obj.max_ventanas ?? 3));
+  const max_ventanas = (mvRaw >= 1 && mvRaw <= 3 ? mvRaw : 3) as 1 | 2 | 3;
+  const reglasRaw = Array.isArray(obj.reglas) ? obj.reglas : [];
+  const reglas: ReglaCambioDT[] = reglasRaw
+    .slice(0, 5)
+    .filter((r) => r && typeof r === 'object')
+    .map((r) => {
+      const rr = r as Record<string, unknown>;
+      const minuto = Math.max(1, Math.min(90, Math.round(Number(rr.minuto || 60))));
+      const condRaw = String(rr.condicion || 'SIEMPRE').toUpperCase() as CondicionCambioDT;
+      const condicion: CondicionCambioDT = condValidas.includes(condRaw) ? condRaw : 'SIEMPRE';
+      const saleId = rr.sale_jugador_id ? String(rr.sale_jugador_id) : '';
+      const critRaw = String(rr.criterio_sale || (saleId ? 'JUGADOR' : 'CANSADO')).toUpperCase() as CriterioSaleCambioDT;
+      const criterio_sale: CriterioSaleCambioDT = critValidos.includes(critRaw) ? critRaw : (saleId ? 'JUGADOR' : 'CANSADO');
+      const entra_jugador_id = rr.entra_jugador_id ? String(rr.entra_jugador_id) : '';
+      return {
+        minuto,
+        sale_jugador_id: criterio_sale === 'JUGADOR' ? saleId : '',
+        criterio_sale,
+        entra_jugador_id,
+        condicion,
+      };
+    });
+  return { estilo, max_cambios, max_ventanas, reglas };
+}
+
 export type PlantelFiltroGrupo = 'TODOS' | GrupoPlantel;
 export const CUPO_TITULARES_MAX = 11;
 export const CUPO_CONVOCADOS_BANCO = 9;
@@ -640,6 +707,7 @@ export interface JugadorPlantelResumen {
   valor?: number;
   titular?: boolean;
   grupo_plantel?: GrupoPlantel | null;
+  orden_banco?: number | null;
   club_id?: string | null;
   club_nombre?: string | null;
   club_origen?: string | null;
@@ -692,12 +760,23 @@ export function normalizarJugadorBlindado<T extends Record<string, unknown>>(raw
   const pctNum = pctRaw !== null && pctRaw !== undefined && Number.isFinite(Number(pctRaw))
     ? Math.max(0, Math.min(100, Math.round(Number(pctRaw))))
     : null;
-  const gRaw = String(raw.grupo_plantel ?? attrs.grupo_plantel ?? '').toUpperCase();
+  // Prioridad estricta a jugador.atributos.grupo_plantel (TITULAR | SUPLENTE | RESERVA)
+  const gAtrRaw = String(attrs.grupo_plantel ?? '').toUpperCase();
+  const gRaw = gAtrRaw || String(raw.grupo_plantel ?? '').toUpperCase();
   const grupoPlantel: GrupoPlantel | null =
-    gRaw === 'TITULAR' || gRaw === 'CONVOCADO' || gRaw === 'RESERVA'
-      ? (gRaw as GrupoPlantel)
+    gRaw === 'TITULAR'
+      ? 'TITULAR'
+      : gRaw === 'SUPLENTE' || gRaw === 'CONVOCADO'
+      ? 'CONVOCADO'
+      : gRaw === 'RESERVA'
+      ? 'RESERVA'
       : raw.titular
       ? 'TITULAR'
+      : null;
+  const ordenRaw = raw.orden_banco ?? attrs.orden_banco ?? null;
+  const ordenBanco =
+    ordenRaw !== null && ordenRaw !== undefined && Number.isFinite(Number(ordenRaw))
+      ? Math.max(1, Math.round(Number(ordenRaw)))
       : null;
   return {
     ...raw,
@@ -720,6 +799,7 @@ export function normalizarJugadorBlindado<T extends Record<string, unknown>>(raw
         : null,
     xp_prestamo_acumulada: Math.max(0, Number(raw.xp_prestamo_acumulada ?? attrs.xp_prestamo_acumulada ?? 0)),
     grupo_plantel: grupoPlantel,
+    orden_banco: ordenBanco,
   } as T & JugadorPlantelResumen;
 }
 
@@ -1752,6 +1832,8 @@ export interface ResumenInicioDatos {
   noticias?: ResumenInicioEvento[] | null;
   eventos?: ResumenInicioEvento[] | null;
   tactica?: string | null;
+  dt_plan_cambios?: PlanCambiosDTConfig | string | null;
+  simulando_fecha?: boolean | null;
   config_competiciones?: {
     alineacion_sectores?: Record<string, Record<string, string>>;
     [key: string]: unknown;
@@ -1770,6 +1852,10 @@ export interface AuthGateProps {
   inicioDatos?: ResumenInicioDatos | null;
   onRecargarDatos?: () => void;
   onGuardarAlineacionSectores?: (clubId: string, mapa: Record<string, string>) => void | Promise<void>;
+  onGuardarGrupoJugador?: (
+    cambios: Array<{ id: string; titular: boolean; grupo_plantel: GrupoPlantelAtributo; orden_banco: number | null }>
+  ) => void | Promise<void>;
+  onGuardarPlanCambiosDt?: (plan: PlanCambiosDTConfig) => void | Promise<void>;
 }
 
 export type LineaTacticaNombre = 'Arco' | 'Defensa' | 'Mediocampo' | 'Enganche / Extremos' | 'Ataque';
@@ -5059,7 +5145,14 @@ export function PanelInicioSeguro({
   );
 }
 
-export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAlineacionSectores }: AuthGateProps) {
+export default function App({
+  perfil,
+  inicioDatos,
+  onRecargarDatos,
+  onGuardarAlineacionSectores,
+  onGuardarGrupoJugador,
+  onGuardarPlanCambiosDt,
+}: AuthGateProps) {
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
   const [compSubTab, setCompSubTab] = useState<'tabla' | 'fixture' | 'estadisticas' | 'salon_fama'>('tabla');
@@ -5077,6 +5170,11 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
   const [plantelSubtab, setPlantelSubtab] = useState<PlantelSubtab>('equipo');
   const [plantelFiltroGrupo, setPlantelFiltroGrupo] = useState<PlantelFiltroGrupo>('TODOS');
   const [gruposPlantelLocal, setGruposPlantelLocal] = useState<Record<string, GrupoPlantel>>({});
+  const [ordenBancoLocal, setOrdenBancoLocal] = useState<Record<string, number>>({});
+  const [planCambiosLocal, setPlanCambiosLocal] = useState<PlanCambiosDTConfig>(() =>
+    normalizarPlanCambiosDtTs(inicioDatos?.dt_plan_cambios)
+  );
+  const [avisoPlanCambios, setAvisoPlanCambios] = useState<string | null>(null);
   const [gruposPlantelAbiertos, setGruposPlantelAbiertos] = useState<Record<GrupoPlantel, boolean>>({
     TITULAR: true,
     CONVOCADO: true,
@@ -5316,23 +5414,32 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
   const plantelConGrupoMemo = useMemo(() => {
     const base = Array.isArray(inicioDatos?.plantel_lista) ? inicioDatos.plantel_lista : [];
     const norm = base.map((raw) => normalizarJugadorBlindado(raw as unknown as Record<string, unknown>));
-    const noTitOrd = norm
-      .filter((j) => !j.titular && !gruposPlantelLocal[j.id])
+    // Respetar estrictamente grupos guardados en atributos.grupo_plantel; solo rellenar si ningún jugador sin titularidad tiene grupo explícito
+    const noTitSinGrupo = norm
+      .filter((j) => !j.titular && !j.grupo_plantel && !gruposPlantelLocal[j.id])
       .slice()
       .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
-    const convDef = new Set(noTitOrd.slice(0, CUPO_CONVOCADOS_BANCO).map((x) => x.id));
+    const yaEnBanco = norm.filter((j) => (gruposPlantelLocal[j.id] || j.grupo_plantel) === 'CONVOCADO').length;
+    const cupoRestante = Math.max(0, CUPO_CONVOCADOS_BANCO - yaEnBanco);
+    const convDef = new Set(noTitSinGrupo.slice(0, cupoRestante).map((x) => x.id));
     return norm.map((j) => {
       const g: GrupoPlantel =
         gruposPlantelLocal[j.id] ||
         j.grupo_plantel ||
         (j.titular ? 'TITULAR' : convDef.has(j.id) ? 'CONVOCADO' : 'RESERVA');
-      return { ...j, grupo_plantel: g, titular: g === 'TITULAR' };
+      const ordLocal = ordenBancoLocal[j.id];
+      const ordenBanco =
+        g === 'CONVOCADO'
+          ? (ordLocal !== undefined ? ordLocal : j.orden_banco ?? null)
+          : null;
+      return { ...j, grupo_plantel: g, titular: g === 'TITULAR', orden_banco: ordenBanco };
     });
-  }, [inicioDatos?.plantel_lista, gruposPlantelLocal]);
+  }, [inicioDatos?.plantel_lista, gruposPlantelLocal, ordenBancoLocal]);
 
   const moverJugadorDeGrupo = (jugadorId: string, destino: GrupoPlantel) => {
     const titCount = plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'TITULAR').length;
-    const convCount = plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO').length;
+    const convLista = plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO');
+    const convCount = convLista.length;
     const actual = plantelConGrupoMemo.find((j) => j.id === jugadorId)?.grupo_plantel;
     if (actual === destino) return;
     if (destino === 'TITULAR' && titCount >= CUPO_TITULARES_MAX) {
@@ -5345,7 +5452,58 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
     }
     setPlantelAvisoCupo(null);
     if (tacticaSeleccionadoId === jugadorId) setTacticaSeleccionadoId(null);
+    const nuevoOrden = destino === 'CONVOCADO' ? convCount + 1 : null;
     setGruposPlantelLocal((prev) => ({ ...prev, [jugadorId]: destino }));
+    setOrdenBancoLocal((prev) => {
+      const next = { ...prev };
+      if (nuevoOrden !== null) next[jugadorId] = nuevoOrden;
+      else delete next[jugadorId];
+      return next;
+    });
+    if (onGuardarGrupoJugador) {
+      void onGuardarGrupoJugador([
+        {
+          id: jugadorId,
+          titular: destino === 'TITULAR',
+          grupo_plantel: grupoPlantelAAtributo(destino),
+          orden_banco: nuevoOrden,
+        },
+      ]);
+    }
+  };
+
+  const reordenarSuplente = (jugadorId: string, delta: -1 | 1) => {
+    const ordenPosTac: Record<string, number> = { POR: 1, DEF: 2, MED: 3, DEL: 4 };
+    const suplentes = plantelConGrupoMemo
+      .filter((j) => j.grupo_plantel === 'CONVOCADO')
+      .slice()
+      .sort(
+        (a, b) =>
+          (a.orden_banco ?? 999) - (b.orden_banco ?? 999) ||
+          (ordenPosTac[a.posicion] || 9) - (ordenPosTac[b.posicion] || 9) ||
+          Number(b.media || 0) - Number(a.media || 0)
+      );
+    const idx = suplentes.findIndex((j) => j.id === jugadorId);
+    const destIdx = idx + delta;
+    if (idx < 0 || destIdx < 0 || destIdx >= suplentes.length) return;
+    const copia = suplentes.slice();
+    const [mov] = copia.splice(idx, 1);
+    copia.splice(destIdx, 0, mov);
+    const mapaOrd: Record<string, number> = {};
+    const cambios = copia.map((j, i) => {
+      const pos = i + 1;
+      mapaOrd[j.id] = pos;
+      return {
+        id: j.id,
+        titular: false,
+        grupo_plantel: 'SUPLENTE' as GrupoPlantelAtributo,
+        orden_banco: pos,
+      };
+    });
+    setOrdenBancoLocal((prev) => ({ ...prev, ...mapaOrd }));
+    if (onGuardarGrupoJugador) {
+      void onGuardarGrupoJugador(cambios);
+    }
   };
 
   const guardarSectoresTactica = (nextMapa: Record<string, string>) => {
@@ -5441,7 +5599,23 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
       return;
     }
     setPlantelAvisoCupo(null);
+    const ordA = grupoB === 'CONVOCADO' ? (jugB.orden_banco ?? 1) : null;
+    const ordB = grupoA === 'CONVOCADO' ? (jugA.orden_banco ?? 1) : null;
     setGruposPlantelLocal((prev) => ({ ...prev, [jugA.id]: grupoB, [jugB.id]: grupoA }));
+    setOrdenBancoLocal((prev) => {
+      const next = { ...prev };
+      if (ordA !== null) next[jugA.id] = ordA;
+      else delete next[jugA.id];
+      if (ordB !== null) next[jugB.id] = ordB;
+      else delete next[jugB.id];
+      return next;
+    });
+    if (onGuardarGrupoJugador) {
+      void onGuardarGrupoJugador([
+        { id: jugA.id, titular: grupoB === 'TITULAR', grupo_plantel: grupoPlantelAAtributo(grupoB), orden_banco: ordA },
+        { id: jugB.id, titular: grupoA === 'TITULAR', grupo_plantel: grupoPlantelAAtributo(grupoA), orden_banco: ordB },
+      ]);
+    }
     setTacticaSeleccionadoId(null);
   };
 
@@ -6240,6 +6414,13 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                   const ordenPosTac: Record<string, number> = { POR: 1, DEF: 2, MED: 3, DEL: 4 };
                   const ordenarTac = (lista: typeof plantelConGrupoMemo) =>
                     lista.slice().sort((a, b) => (ordenPosTac[a.posicion] || 9) - (ordenPosTac[b.posicion] || 9) || Number(b.media || 0) - Number(a.media || 0));
+                  const ordenarBancoTac = (lista: typeof plantelConGrupoMemo) =>
+                    lista.slice().sort(
+                      (a, b) =>
+                        (a.orden_banco ?? 999) - (b.orden_banco ?? 999) ||
+                        (ordenPosTac[a.posicion] || 9) - (ordenPosTac[b.posicion] || 9) ||
+                        Number(b.media || 0) - Number(a.media || 0)
+                    );
                   const bloquesTac: Array<{ key: GrupoPlantel; titulo: string; cupoTxt: string; borde: string; colorTit: string; items: typeof plantelConGrupoMemo }> = [
                     {
                       key: 'TITULAR',
@@ -6255,7 +6436,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                       cupoTxt: `${plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO').length}/${CUPO_CONVOCADOS_BANCO}`,
                       borde: 'border-sky-500/30',
                       colorTit: 'text-sky-300',
-                      items: ordenarTac(plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO')),
+                      items: ordenarBancoTac(plantelConGrupoMemo.filter((j) => j.grupo_plantel === 'CONVOCADO')),
                     },
                     {
                       key: 'RESERVA',
@@ -6400,7 +6581,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                             <p className="text-xs text-slate-400 py-1">Sin jugadores asignados a {bloque.titulo}.</p>
                           ) : (
                             <div className="space-y-2">
-                              {bloque.items.map((j) => {
+                              {bloque.items.map((j, idxFila) => {
                                 const attrs = (j.atributos && typeof j.atributos === 'object' ? j.atributos : {}) as Record<string, unknown>;
                                 const rawRec = j as unknown as Record<string, unknown>;
                                 const lesionFechas = Number(rawRec.lesion_fechas ?? attrs.lesion_fechas ?? 0);
@@ -6484,20 +6665,50 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                                         </select>
                                       </div>
                                     ) : null}
-                                    <div className="grid grid-cols-2 gap-1.5">
-                                      {destinos.map((d) => (
-                                        <button
-                                          key={d.destino}
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            moverJugadorDeGrupo(j.id, d.destino);
-                                          }}
-                                          className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${d.cls}`}
-                                        >
-                                          {d.label}
-                                        </button>
-                                      ))}
+                                    <div className="flex items-center gap-1.5">
+                                      {bloque.key === 'CONVOCADO' ? (
+                                        <div className="flex items-center gap-1 shrink-0">
+                                          <button
+                                            type="button"
+                                            disabled={idxFila === 0}
+                                            aria-label={`Subir a ${j.nombre} en el banco`}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              reordenarSuplente(j.id, -1);
+                                            }}
+                                            className="min-h-[38px] min-w-[34px] rounded-lg border border-sky-500/30 bg-sky-600/15 text-xs font-bold text-sky-200 disabled:opacity-35"
+                                          >
+                                            ↑
+                                          </button>
+                                          <button
+                                            type="button"
+                                            disabled={idxFila === bloque.items.length - 1}
+                                            aria-label={`Bajar a ${j.nombre} en el banco`}
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              reordenarSuplente(j.id, 1);
+                                            }}
+                                            className="min-h-[38px] min-w-[34px] rounded-lg border border-sky-500/30 bg-sky-600/15 text-xs font-bold text-sky-200 disabled:opacity-35"
+                                          >
+                                            ↓
+                                          </button>
+                                        </div>
+                                      ) : null}
+                                      <div className="grid grid-cols-2 gap-1.5 flex-1 min-w-0">
+                                        {destinos.map((d) => (
+                                          <button
+                                            key={d.destino}
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              moverJugadorDeGrupo(j.id, d.destino);
+                                            }}
+                                            className={`min-h-[38px] rounded-lg border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${d.cls}`}
+                                          >
+                                            {d.label}
+                                          </button>
+                                        ))}
+                                      </div>
                                     </div>
                                   </div>
                                 );
@@ -6506,6 +6717,207 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                           )}
                         </section>
                       ))}
+
+                      <section className="rounded-2xl border border-amber-500/30 bg-[#141d2b] p-3 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-bold text-amber-300">Plan preestablecido de cambios</h3>
+                          <span className="font-mono text-[10px] text-slate-400">
+                            {planCambiosLocal.max_cambios} cambios · {planCambiosLocal.max_ventanas} ventanas (sin ET)
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-2">
+                          <label className="space-y-1 text-[11px] text-slate-300">
+                            <span className="block font-semibold">Máx. cambios</span>
+                            <select
+                              value={planCambiosLocal.max_cambios}
+                              onChange={(e) =>
+                                setPlanCambiosLocal((prev) => ({
+                                  ...prev,
+                                  max_cambios: Number(e.target.value) as 3 | 4 | 5,
+                                }))
+                              }
+                              className="w-full min-h-[36px] rounded-lg border border-white/15 bg-black/35 px-2 font-mono text-xs text-white"
+                            >
+                              <option value={3}>3 cambios</option>
+                              <option value={4}>4 cambios</option>
+                              <option value={5}>5 cambios</option>
+                            </select>
+                          </label>
+                          <label className="space-y-1 text-[11px] text-slate-300">
+                            <span className="block font-semibold">Ventanas (reg.)</span>
+                            <select
+                              value={planCambiosLocal.max_ventanas}
+                              onChange={(e) =>
+                                setPlanCambiosLocal((prev) => ({
+                                  ...prev,
+                                  max_ventanas: Number(e.target.value) as 1 | 2 | 3,
+                                }))
+                              }
+                              className="w-full min-h-[36px] rounded-lg border border-white/15 bg-black/35 px-2 font-mono text-xs text-white"
+                            >
+                              <option value={1}>1 ventana</option>
+                              <option value={2}>2 ventanas</option>
+                              <option value={3}>3 ventanas</option>
+                            </select>
+                          </label>
+                        </div>
+
+                        <div className="space-y-2">
+                          {planCambiosLocal.reglas.length === 0 ? (
+                            <p className="text-[11px] text-slate-400">Sin reglas fijas: el DT usará cambios por fatiga respetando el tope.</p>
+                          ) : (
+                            planCambiosLocal.reglas.map((regla, rIdx) => {
+                              const titOpts = bloquesTac[0].items;
+                              const supOpts = bloquesTac[1].items;
+                              const valSale = regla.sale_jugador_id ? `J:${regla.sale_jugador_id}` : `C:${regla.criterio_sale || 'CANSADO'}`;
+                              return (
+                                <div key={rIdx} className="rounded-xl border border-white/10 bg-black/25 p-2 space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="font-mono text-[10px] font-bold text-amber-200">Regla #{rIdx + 1}</span>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setPlanCambiosLocal((prev) => ({
+                                          ...prev,
+                                          reglas: prev.reglas.filter((_, i) => i !== rIdx),
+                                        }))
+                                      }
+                                      className="rounded px-1.5 py-0.5 text-[10px] font-semibold text-rose-300 hover:bg-rose-500/15"
+                                    >
+                                      Quitar
+                                    </button>
+                                  </div>
+                                  <div className="grid grid-cols-2 gap-1.5">
+                                    <input
+                                      type="number"
+                                      min={1}
+                                      max={90}
+                                      value={regla.minuto}
+                                      onChange={(e) => {
+                                        const minVal = Math.max(1, Math.min(90, Math.round(Number(e.target.value) || 60)));
+                                        setPlanCambiosLocal((prev) => ({
+                                          ...prev,
+                                          reglas: prev.reglas.map((x, i) => (i === rIdx ? { ...x, minuto: minVal } : x)),
+                                        }));
+                                      }}
+                                      aria-label={`Minuto de la regla ${rIdx + 1}`}
+                                      className="min-h-[34px] rounded-lg border border-white/15 bg-black/40 px-2 font-mono text-xs text-white"
+                                      placeholder="Min"
+                                    />
+                                    <select
+                                      value={regla.condicion}
+                                      onChange={(e) => {
+                                        const cond = e.target.value as CondicionCambioDT;
+                                        setPlanCambiosLocal((prev) => ({
+                                          ...prev,
+                                          reglas: prev.reglas.map((x, i) => (i === rIdx ? { ...x, condicion: cond } : x)),
+                                        }));
+                                      }}
+                                      className="min-h-[34px] rounded-lg border border-white/15 bg-black/40 px-2 text-[11px] text-white"
+                                    >
+                                      <option value="SIEMPRE">Siempre</option>
+                                      <option value="GANANDO">Ganando</option>
+                                      <option value="EMPATANDO">Empatando</option>
+                                      <option value="PERDIENDO">Perdiendo</option>
+                                    </select>
+                                    <select
+                                      value={valSale}
+                                      onChange={(e) => {
+                                        const v = e.target.value;
+                                        setPlanCambiosLocal((prev) => ({
+                                          ...prev,
+                                          reglas: prev.reglas.map((x, i) =>
+                                            i !== rIdx
+                                              ? x
+                                              : v.startsWith('J:')
+                                              ? { ...x, sale_jugador_id: v.slice(2), criterio_sale: 'JUGADOR' }
+                                              : { ...x, sale_jugador_id: '', criterio_sale: v.slice(2) as CriterioSaleCambioDT }
+                                          ),
+                                        }));
+                                      }}
+                                      className="min-h-[34px] rounded-lg border border-white/15 bg-black/40 px-2 text-[11px] text-white"
+                                    >
+                                      <option value="C:CANSADO">Sale: Más fatigado</option>
+                                      <option value="C:POR">Sale: Arquero</option>
+                                      <option value="C:DEF">Sale: Defensor</option>
+                                      <option value="C:MED">Sale: Mediocampista</option>
+                                      <option value="C:DEL">Sale: Delantero</option>
+                                      {titOpts.map((t) => (
+                                        <option key={t.id} value={`J:${t.id}`}>
+                                          Sale: {t.nombre} ({t.posicion})
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <select
+                                      value={regla.entra_jugador_id || ''}
+                                      onChange={(e) => {
+                                        const ent = e.target.value || '';
+                                        setPlanCambiosLocal((prev) => ({
+                                          ...prev,
+                                          reglas: prev.reglas.map((x, i) => (i === rIdx ? { ...x, entra_jugador_id: ent } : x)),
+                                        }));
+                                      }}
+                                      className="min-h-[34px] rounded-lg border border-white/15 bg-black/40 px-2 text-[11px] text-white"
+                                    >
+                                      <option value="">Entra: Mejor del banco</option>
+                                      {supOpts.map((s) => (
+                                        <option key={s.id} value={s.id}>
+                                          Entra: {s.nombre} ({s.posicion})
+                                        </option>
+                                      ))}
+                                    </select>
+                                  </div>
+                                </div>
+                              );
+                            })
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={planCambiosLocal.reglas.length >= 5}
+                            onClick={() =>
+                              setPlanCambiosLocal((prev) =>
+                                prev.reglas.length >= 5
+                                  ? prev
+                                  : {
+                                      ...prev,
+                                      reglas: [
+                                        ...prev.reglas,
+                                        {
+                                          minuto: 60,
+                                          sale_jugador_id: '',
+                                          criterio_sale: 'CANSADO',
+                                          entra_jugador_id: '',
+                                          condicion: 'SIEMPRE',
+                                        },
+                                      ],
+                                    }
+                              )
+                            }
+                            className="min-h-[36px] flex-1 rounded-xl border border-white/15 bg-white/5 px-3 text-xs font-semibold text-slate-200 disabled:opacity-40"
+                          >
+                            + Regla ({planCambiosLocal.reglas.length}/5)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const normalizado = normalizarPlanCambiosDtTs(planCambiosLocal);
+                              setPlanCambiosLocal(normalizado);
+                              if (onGuardarPlanCambiosDt) {
+                                void onGuardarPlanCambiosDt(normalizado);
+                              }
+                              setAvisoPlanCambios('Plan guardado.');
+                              window.setTimeout(() => setAvisoPlanCambios(null), 2200);
+                            }}
+                            className="min-h-[36px] rounded-xl bg-amber-600 px-3 text-xs font-bold text-white hover:bg-amber-500"
+                          >
+                            Guardar plan
+                          </button>
+                        </div>
+                        {avisoPlanCambios ? <p className="text-[11px] font-semibold text-emerald-300">{avisoPlanCambios}</p> : null}
+                      </section>
                     </div>
                   );
                 })()
