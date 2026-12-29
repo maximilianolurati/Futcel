@@ -582,6 +582,7 @@ export interface TraspasoPendienteResumen {
   es_mitad_temporada?: boolean;
   es_precontrato?: boolean;
   pago_procesado?: boolean;
+  ejecutado?: boolean;
   tipo?: string | null;
   ventana_objetivo?: string | null;
   ventana_llegada?: string | null;
@@ -2784,7 +2785,7 @@ export function tieneSaldoParaOferta(
 ): { ok: boolean; comprometido: number; disponible: number; requerido: number } {
   const comprometido = ofertasComprometidas.reduce((acc, o) => {
     const est = String(o?.estado || '').toUpperCase();
-    const concretadaPend = est === 'CONCRETADA' && o?.incorporado === false;
+    const concretadaPend = est === 'CONCRETADA' && o?.incorporado !== true;
     if (!['PENDIENTE', 'CONTRAOFERTA', 'ACEPTADA'].includes(est) && !concretadaPend) return acc;
     return acc + Math.max(0, Number(o?.monto || 0)) + Math.max(0, Number(o?.prima || 0));
   }, 0);
@@ -5556,11 +5557,27 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                 <div className="space-y-3">
                   <div className="rounded-xl border border-emerald-500/25 bg-[#141d2b] p-3 space-y-2">
                     <h3 className="text-sm font-bold text-white">Próximas contrataciones</h3>
-                    {(inicioDatos?.traspasos_pendientes || []).length === 0 ? (
-                      <p className="text-xs text-slate-400">Sin contrataciones pendientes de arribo.</p>
-                    ) : (
-                      (inicioDatos?.traspasos_pendientes || []).map((t, idx) => {
-                        const normNom = (s: string) => s.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+                  {(() => {
+                    const normNomP = (s: string) => s.trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+                    const clubActualIdStr = String(inicioDatos?.club_id || '');
+                    const pendientesVisibles = (inicioDatos?.traspasos_pendientes || []).filter((t) => {
+                      if (!t) return false;
+                      if (t.ejecutado === true) return false;
+                      const destId = String(t.club_destino_id || t.club_comprador_id || '');
+                      const busqIdF = t.jugador_id || t.cat_jugador?.id || '';
+                      const busqNomF = normNomP(t.nombre_deseado || t.jugador_nombre || t.nombre || t.cat_jugador?.nombre || '');
+                      const yaEnPlantel = plantelConGrupoMemo.some(
+                        (p) =>
+                          ((busqIdF && p.id === busqIdF) || (busqNomF && normNomP(p.nombre) === busqNomF)) &&
+                          (!destId || !clubActualIdStr || destId === clubActualIdStr)
+                      );
+                      return !yaEnPlantel;
+                    });
+                    if (pendientesVisibles.length === 0) {
+                      return <p className="text-xs text-slate-400">Sin contrataciones pendientes de arribo.</p>;
+                    }
+                    return pendientesVisibles.map((t, idx) => {
+                        const normNom = normNomP;
                         const busqId = t.jugador_id || t.cat_jugador?.id || '';
                         const busqNom = normNom(t.nombre_deseado || t.jugador_nombre || t.nombre || t.cat_jugador?.nombre || '');
                         const jugMatch =
@@ -5628,8 +5645,8 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                             </div>
                           </div>
                         );
-                      })
-                    )}
+                      });
+                  })()}
                   </div>
 
                   <div className="rounded-xl border border-sky-500/25 bg-[#141d2b] p-3 space-y-2">
