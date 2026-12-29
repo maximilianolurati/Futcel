@@ -2781,13 +2781,16 @@ export function tieneSaldoParaOferta(
   presupuesto: number,
   montoOferta: number,
   prima = 0,
-  ofertasComprometidas: Array<{ monto?: number; prima?: number; estado?: string; incorporado?: boolean }> = []
+  ofertasComprometidas: Array<{ monto?: number; efectivo_neto?: number | null; prima?: number; estado?: string; incorporado?: boolean }> = []
 ): { ok: boolean; comprometido: number; disponible: number; requerido: number } {
   const comprometido = ofertasComprometidas.reduce((acc, o) => {
     const est = String(o?.estado || '').toUpperCase();
     const concretadaPend = est === 'CONCRETADA' && o?.incorporado !== true;
     if (!['PENDIENTE', 'CONTRAOFERTA', 'ACEPTADA'].includes(est) && !concretadaPend) return acc;
-    return acc + Math.max(0, Number(o?.monto || 0)) + Math.max(0, Number(o?.prima || 0));
+    const baseMonto = o?.efectivo_neto != null && Number.isFinite(Number(o.efectivo_neto))
+      ? Math.max(0, Number(o.efectivo_neto))
+      : Math.max(0, Number(o?.monto || 0));
+    return acc + baseMonto + Math.max(0, Number(o?.prima || 0));
   }, 0);
   const disponible = Math.round(Number(presupuesto || 0) - comprometido);
   const requerido = Math.max(0, Math.round(Number(montoOferta || 0) + Number(prima || 0)));
@@ -4599,10 +4602,66 @@ export function PanelInicioSeguro({
       ) : null}
 
       {(() => {
-        const afiliadosLista = [
-          ...(Array.isArray(safe?.afiliados?.filiales) ? safe.afiliados.filiales : []),
-          ...(Array.isArray(safe?.afiliados?.mecenas) ? safe.afiliados.mecenas : []),
-        ].filter(Boolean);
+        const safeRec = (safe || {}) as Record<string, unknown>;
+        const cfgComp = (safeRec.config_competiciones && typeof safeRec.config_competiciones === 'object'
+          ? safeRec.config_competiciones
+          : {}) as Record<string, unknown>;
+        const dirPres = (safeRec.directiva_presidente && typeof safeRec.directiva_presidente === 'object'
+          ? safeRec.directiva_presidente
+          : {}) as Record<string, unknown>;
+        const estCfg = (safeRec.estadio_config && typeof safeRec.estadio_config === 'object'
+          ? safeRec.estadio_config
+          : {}) as Record<string, unknown>;
+        const patCfg = (safeRec.patrocinio && typeof safeRec.patrocinio === 'object'
+          ? safeRec.patrocinio
+          : {}) as Record<string, unknown>;
+        const cid = String(safeRec.club_id || '');
+        const extraerLista = (fuente: unknown, tipoDef?: 'FILIAL' | 'MECENAS'): AcuerdoAfiliado[] => {
+          if (!fuente) return [];
+          if (Array.isArray(fuente)) {
+            return fuente
+              .filter((x): x is AcuerdoAfiliado => Boolean(x && typeof x === 'object'))
+              .filter((x) => {
+                const owner = String((x as unknown as Record<string, unknown>).club_origen_id || (x as unknown as Record<string, unknown>).owner_club_id || '');
+                return !owner || !cid || owner === cid;
+              })
+              .map((x) => (tipoDef && !x.tipo ? { ...x, tipo: tipoDef } : x));
+          }
+          if (typeof fuente === 'object') {
+            const obj = fuente as Record<string, unknown>;
+            const porClub = cid && obj[cid] ? extraerLista(obj[cid], tipoDef) : [];
+            const fil = Array.isArray(obj.filiales) ? extraerLista(obj.filiales, 'FILIAL') : [];
+            const mec = Array.isArray(obj.mecenas) ? extraerLista(obj.mecenas, 'MECENAS') : [];
+            return [...porClub, ...fil, ...mec];
+          }
+          return [];
+        };
+        const candidatos: AcuerdoAfiliado[] = [
+          ...extraerLista(safe?.afiliados),
+          ...extraerLista(cfgComp.convenios),
+          ...extraerLista(cfgComp.convenios_filiales, 'FILIAL'),
+          ...extraerLista(cfgComp.clubes_filiales, 'FILIAL'),
+          ...extraerLista(cfgComp.mecenas, 'MECENAS'),
+          ...extraerLista(dirPres.afiliados),
+          ...extraerLista(dirPres.convenios),
+          ...extraerLista(dirPres.convenios_filiales, 'FILIAL'),
+          ...extraerLista(dirPres.clubes_filiales, 'FILIAL'),
+          ...extraerLista(dirPres.mecenas, 'MECENAS'),
+          ...extraerLista(estCfg.afiliados),
+          ...extraerLista(estCfg.convenios),
+          ...extraerLista(estCfg.clubes_filiales, 'FILIAL'),
+          ...extraerLista(estCfg.mecenas, 'MECENAS'),
+          ...extraerLista(patCfg.afiliados),
+          ...extraerLista(patCfg.convenios),
+          ...extraerLista(patCfg.mecenas, 'MECENAS'),
+        ];
+        const vistos = new Set<string>();
+        const afiliadosLista = candidatos.filter((a) => {
+          const k = String(a?.club_id || a?.club_nombre || a?.id || '').trim().toLowerCase();
+          if (!k || vistos.has(k)) return false;
+          vistos.add(k);
+          return true;
+        });
         return afiliadosLista.length > 0 ? (
           <div className="p-4 rounded-2xl bg-[#141d2b] border border-amber-500/30 space-y-1 text-xs text-amber-100">
             <p className="font-semibold text-amber-300">
