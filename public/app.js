@@ -26392,17 +26392,31 @@ function obtenerEstadisticasJugadorTemporada(jugId, jugNombre, clubId) {
     const esLiveSinFin = vivoActivo && liveIdsSet.has(String(m.id)) && minVivo < 90;
     if (!Array.isArray(m.cronica) || m.cronica.length === 0) {
       if (!esLiveSinFin && m.resumen_estadisticas && typeof m.resumen_estadisticas === 'object') {
-        const entry = m.resumen_estadisticas[jugId] || (nombreLow ? m.resumen_estadisticas[nombreLow] : null);
-        if (Array.isArray(entry)) {
-          pj += 1;
-          goles += Number(entry[0] || 0);
-          asistencias += Number(entry[1] || 0);
-          amarillas += Number(entry[2] || 0);
-          rojas += Number(entry[3] || 0);
-          const sn = Number(entry[4] || 0);
-          const nc = Number(entry[5] || 0);
-          if (nc > 0) { sumaNotas += sn; notasCount += nc; }
-          tuvoCronica = true;
+        const entradasRes = obtenerEntradasResumenPartido(m.resumen_estadisticas);
+        const matchEnt = entradasRes.find(([kR, vR]) => {
+          const kStr = String(kR || '');
+          if (jugId && kStr === String(jugId)) return true;
+          if (nombreLow && kStr.trim().toLowerCase() === nombreLow) return true;
+          const pR = parsearEntradaResumenPartido(kR, vR);
+          if (!pR) return false;
+          if (jugId && pR.key === String(jugId)) return true;
+          if (nombreLow && pR.nombre.toLowerCase() === nombreLow) return true;
+          return false;
+        });
+        if (matchEnt) {
+          const pRes = parsearEntradaResumenPartido(matchEnt[0], matchEnt[1]);
+          if (pRes) {
+            pj += pRes.pj > 0 ? pRes.pj : 1;
+            goles += pRes.goles;
+            asistencias += pRes.asistencias;
+            amarillas += pRes.amarillas;
+            rojas += pRes.rojas;
+            if (pRes.pjVal > 0 && pRes.sumaVal > 0) {
+              sumaNotas += pRes.sumaVal;
+              notasCount += pRes.pjVal;
+            }
+            tuvoCronica = true;
+          }
         }
       }
       continue;
@@ -42964,18 +42978,20 @@ function abrirModalCronicaPartido(partidoId) {
   // Respaldo compacto desde resumen_estadisticas si la crónica descargada viene vacía
   if (golesL.length === 0 && golesV.length === 0 && tarjetasL.length === 0 && tarjetasV.length === 0 && m.resumen_estadisticas && typeof m.resumen_estadisticas === 'object') {
     const jugPorIdRes = new Map((state.jugadores || []).map((j) => [String(j.id), j]));
-    for (const [kR, vals] of Object.entries(m.resumen_estadisticas)) {
-      if (!Array.isArray(vals)) continue;
-      const jR = jugPorIdRes.get(String(kR));
-      const nomR = jR?.nombre || vals[6] || kR;
-      const cIdR = String(jR?.club_id || vals[7] || m.local_id || '');
+    for (const [kR, vals] of obtenerEntradasResumenPartido(m.resumen_estadisticas)) {
+      const pR = parsearEntradaResumenPartido(kR, vals);
+      if (!pR) continue;
+      const kStr = String(pR.key || kR || '');
+      const jR = jugPorIdRes.get(kStr);
+      const nomR = jR?.nombre || pR.nombre || kStr;
+      const cIdR = String(jR?.club_id || pR.clubId || m.local_id || '');
       const esLocR = cIdR === String(m.local_id);
-      const gR = Number(vals[0] || 0);
-      const amR = Number(vals[2] || 0);
-      const roR = Number(vals[3] || 0);
-      for (let gi = 0; gi < gR; gi++) (esLocR ? golesL : golesV).push({ min: 15 * (gi + 1), tipo: 'GOL', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kR });
-      for (let ai = 0; ai < amR; ai++) (esLocR ? tarjetasL : tarjetasV).push({ min: 30 + ai * 12, tipo: 'TARJETA', tarjeta: 'AMARILLA', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kR });
-      for (let ri = 0; ri < roR; ri++) (esLocR ? tarjetasL : tarjetasV).push({ min: 70, tipo: 'TARJETA', tarjeta: 'ROJA', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kR });
+      const gR = pR.goles;
+      const amR = pR.amarillas;
+      const roR = pR.rojas;
+      for (let gi = 0; gi < gR; gi++) (esLocR ? golesL : golesV).push({ min: 15 * (gi + 1), tipo: 'GOL', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kStr });
+      for (let ai = 0; ai < amR; ai++) (esLocR ? tarjetasL : tarjetasV).push({ min: 30 + ai * 12, tipo: 'TARJETA', tarjeta: 'AMARILLA', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kStr });
+      for (let ri = 0; ri < roR; ri++) (esLocR ? tarjetasL : tarjetasV).push({ min: 70, tipo: 'TARJETA', tarjeta: 'ROJA', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kStr });
       if (esLocR) { llegadasRawL += gR + 1; faltasL += amR + roR; }
       else { llegadasRawV += gR + 1; faltasV += amR + roR; }
     }
@@ -44902,6 +44918,91 @@ async function abrirModalVisorClub(clubIdOrCodigo, tabInicial = 'info') {
 // ============================================================================
 // VISTA DE COMPETICIONES (LIGAS CON ZONAS + PLAYOFFS, COPAS NACIONALES E INT.)
 // ============================================================================
+function obtenerEntradasResumenPartido(resumen) {
+  if (!resumen || typeof resumen !== 'object') return [];
+  if (Array.isArray(resumen)) {
+    const out = [];
+    for (const item of resumen) {
+      if (Array.isArray(item) && item.length >= 2) {
+        out.push([item[0], item[1]]);
+      } else if (item && typeof item === 'object') {
+        out.push([item.jugador_id ?? item.jugadorId ?? item.id ?? item.nombre ?? '', item]);
+      }
+    }
+    return out;
+  }
+  return Object.entries(resumen);
+}
+
+function parsearEntradaResumenPartido(jugadorKey, fila) {
+  if (fila == null) return null;
+  if (Array.isArray(fila)) {
+    const g = Number(fila[0] || 0);
+    const a = Number(fila[1] || 0);
+    const am = Number(fila[2] || 0);
+    const ro = Number(fila[3] || 0);
+    const val = Number(fila[4] || 0);
+    const pjRaw = fila[5];
+    const pjNum = pjRaw !== undefined && pjRaw !== null && pjRaw !== '' ? Number(pjRaw) : 1;
+    const pjSafe = Number.isFinite(pjNum) && pjNum > 0 ? pjNum : 1;
+    const nombre = fila[6] != null ? String(fila[6]).trim() : '';
+    const clubId = fila[7] != null && fila[7] !== '' ? String(fila[7]) : null;
+    const pjVal = val > 0 ? (pjRaw !== undefined && pjRaw !== null && Number(pjRaw) > 0 ? Number(pjRaw) : 1) : 0;
+    const sumaVal = val > 0 ? (pjVal > 1 && val <= 10 ? val * pjVal : val) : 0;
+    return {
+      key: jugadorKey != null ? String(jugadorKey) : '',
+      nombre,
+      clubId,
+      goles: Number.isFinite(g) ? g : 0,
+      asistencias: Number.isFinite(a) ? a : 0,
+      amarillas: Number.isFinite(am) ? am : 0,
+      rojas: Number.isFinite(ro) ? ro : 0,
+      sumaVal: Number.isFinite(sumaVal) ? sumaVal : 0,
+      pjVal: Number.isFinite(pjVal) ? pjVal : 0,
+      pj: pjSafe,
+      mvps: 0,
+    };
+  }
+  if (typeof fila === 'object') {
+    const g = Number(fila.goles ?? fila.g ?? 0);
+    const a = Number(fila.asistencias ?? fila.asist ?? fila.a ?? 0);
+    const am = Number(fila.amarillas ?? fila.tarjetas_amarillas ?? fila.am ?? 0);
+    const ro = Number(fila.rojas ?? fila.tarjetas_rojas ?? fila.ro ?? 0);
+    const pjRaw = fila.pj ?? fila.pj_val ?? fila.pjVal ?? fila.notasCount ?? fila.notas_count;
+    const pjNum = pjRaw !== undefined && pjRaw !== null && pjRaw !== '' ? Number(pjRaw) : 1;
+    const pjSafe = Number.isFinite(pjNum) && pjNum > 0 ? pjNum : 1;
+    const sumaRaw = fila.suma_val ?? fila.sumaVal ?? fila.sumaNotas ?? fila.suma_notas;
+    const valRaw = fila.valoracion ?? fila.nota ?? fila.promedio ?? fila.promedioNota ?? fila.avgNota;
+    let pjVal = 0;
+    let sumaVal = 0;
+    if (sumaRaw !== undefined && sumaRaw !== null && Number(sumaRaw) > 0) {
+      sumaVal = Number(sumaRaw);
+      pjVal = pjRaw !== undefined && pjRaw !== null && Number(pjRaw) > 0 ? Number(pjRaw) : 1;
+    } else if (valRaw !== undefined && valRaw !== null && Number(valRaw) > 0) {
+      const v = Number(valRaw);
+      pjVal = pjRaw !== undefined && pjRaw !== null && Number(pjRaw) > 0 ? Number(pjRaw) : 1;
+      sumaVal = pjVal > 1 && v <= 10 ? v * pjVal : v;
+    }
+    const nombre = fila.nombre ?? fila.jugador ?? fila.name ?? '';
+    const clubId = fila.club_id ?? fila.clubId ?? null;
+    const mvps = Number(fila.mvps ?? fila.mvp ?? 0);
+    return {
+      key: String(fila.id ?? fila.jugador_id ?? fila.jugadorId ?? jugadorKey ?? ''),
+      nombre: nombre != null ? String(nombre).trim() : '',
+      clubId: clubId != null && clubId !== '' ? String(clubId) : null,
+      goles: Number.isFinite(g) ? g : 0,
+      asistencias: Number.isFinite(a) ? a : 0,
+      amarillas: Number.isFinite(am) ? am : 0,
+      rojas: Number.isFinite(ro) ? ro : 0,
+      sumaVal: Number.isFinite(sumaVal) ? sumaVal : 0,
+      pjVal: Number.isFinite(pjVal) ? pjVal : 0,
+      pj: pjSafe,
+      mvps: Number.isFinite(mvps) ? mvps : 0,
+    };
+  }
+  return null;
+}
+
 function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
   const tempObjetivo =
     temporadaParam !== null && temporadaParam !== undefined
@@ -44913,28 +45014,42 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
   const enVivoSinFin = vivoActivo && minVivo < 90;
   const resCfgStats = state.sala?.config_competiciones?.resumen_estadisticas?.[tempObjetivo]?.[compId] || null;
   const firmaResCfg = resCfgStats ? Object.keys(resCfgStats).length : 0;
-  const firmaStats = `${obtenerFirmaPartidosPerf(state.partidos, state.sala, state.competiciones, enVivoSinFin ? minVivo : null)}|${obtenerFirmaJugadoresPerf(state.jugadores)}|club${(state.clubes || []).length}|temp${tempObjetivo}|ev${enVivoSinFin ? 1 : 0}|rc${firmaResCfg}`;
+  const partidosCompPrefirma = (state.partidos || []).filter(
+    (p) => p && String(p.competicion_id) === String(compId) && Number(p.temporada) === tempObjetivo && p.jugado
+  );
+  let firmaResPartidos = 0;
+  for (const pm of partidosCompPrefirma) {
+    if (pm.resumen_estadisticas && typeof pm.resumen_estadisticas === 'object') {
+      firmaResPartidos += Array.isArray(pm.resumen_estadisticas)
+        ? pm.resumen_estadisticas.length
+        : Object.keys(pm.resumen_estadisticas).length;
+    }
+  }
+  const firmaStats = `${obtenerFirmaPartidosPerf(state.partidos, state.sala, state.competiciones, enVivoSinFin ? minVivo : null)}|${obtenerFirmaJugadoresPerf(state.jugadores)}|club${(state.clubes || []).length}|temp${tempObjetivo}|ev${enVivoSinFin ? 1 : 0}|rc${firmaResCfg}|rm${firmaResPartidos}`;
   return memoizarCalculoPerf(`stats_${compId}_${tempObjetivo}`, firmaStats, () => {
 
-  const partidosComp = state.partidos.filter(
-    (p) => p.competicion_id === compId && Number(p.temporada) === tempObjetivo && p.jugado
-  );
+  const partidosComp = partidosCompPrefirma;
   const jugMap = new Map();
-  const jugPorId = new Map(state.jugadores.map((j) => [j.id, j]));
-  const clubPorId = new Map(state.clubes.map((c) => [c.id, c]));
+  const jugPorId = new Map((state.jugadores || []).map((j) => [String(j.id), j]));
+  const clubPorId = new Map((state.clubes || []).map((c) => [String(c.id), c]));
 
   const obtenerRow = (id, nombre, clubId, pos = null) => {
-    const jugReal = id ? jugPorId.get(id) : null;
-    const clave = id || `${clubId || ''}|${String(nombre || '').trim().toLowerCase()}`;
-    if (!clave || !nombre) return null;
-    const cIdFinal = jugReal?.club_id || clubId || null;
+    const idStr = id != null && id !== '' ? String(id) : '';
+    const jugReal = idStr ? jugPorId.get(idStr) : null;
+    const nombreFinal = String(jugReal?.nombre || nombre || '').trim();
+    const cIdFinal = jugReal?.club_id != null ? String(jugReal.club_id) : (clubId != null && clubId !== '' ? String(clubId) : null);
+    const clave = jugReal?.id != null
+      ? String(jugReal.id)
+      : (idStr || `${cIdFinal || ''}|${nombreFinal.toLowerCase()}`);
+    if (!clave || !nombreFinal) return null;
     if (!jugMap.has(clave)) {
       jugMap.set(clave, {
-        id: jugReal?.id || id || null,
-        nombre: jugReal?.nombre || nombre,
+        id: jugReal?.id || idStr || null,
+        nombre: nombreFinal,
         club_id: cIdFinal,
-        club: clubPorId.get(cIdFinal)?.nombre || '',
+        club: (cIdFinal && clubPorId.get(cIdFinal)?.nombre) || '',
         pos: jugReal?.posicion || pos || 'MED',
+        pj: 0,
         goles: 0,
         asistencias: 0,
         amarillas: 0,
@@ -44949,28 +45064,44 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
 
   let algunPartidoConCronica = false;
   let algunPartidoConResumen = false;
+  let partidosConResumenCount = 0;
   for (const m of partidosComp) {
     const esLiveSinFin = enVivoSinFin && liveIdsSet.has(String(m.id));
     if (!Array.isArray(m.cronica) || m.cronica.length === 0) {
       if (!esLiveSinFin && m.resumen_estadisticas && typeof m.resumen_estadisticas === 'object') {
-        algunPartidoConResumen = true;
-        for (const [kRes, vals] of Object.entries(m.resumen_estadisticas)) {
-          if (!Array.isArray(vals)) continue;
-          const jObj = jugPorId.get(kRes);
-          const r = obtenerRow(jObj?.id || kRes, jObj?.nombre || vals[6] || kRes, jObj?.club_id || vals[7] || m.local_id, jObj?.posicion || 'MED');
+        const entradasRes = obtenerEntradasResumenPartido(m.resumen_estadisticas);
+        if (entradasRes.length > 0) {
+          algunPartidoConResumen = true;
+          partidosConResumenCount += 1;
+        }
+        for (const [kRes, vals] of entradasRes) {
+          const pRes = parsearEntradaResumenPartido(kRes, vals);
+          if (!pRes) continue;
+          const jObj = pRes.key ? jugPorId.get(String(pRes.key)) : null;
+          const r = obtenerRow(
+            jObj?.id || pRes.key,
+            jObj?.nombre || pRes.nombre || pRes.key,
+            jObj?.club_id || pRes.clubId || m.local_id,
+            jObj?.posicion || 'MED'
+          );
           if (!r) continue;
-          r.goles += Number(vals[0] || 0);
-          r.asistencias += Number(vals[1] || 0);
-          r.amarillas += Number(vals[2] || 0);
-          r.rojas += Number(vals[3] || 0);
-          const sn = Number(vals[4] || 0);
-          const nc = Number(vals[5] || 0);
-          if (nc > 0) { r.sumaNotas += sn; r.notasCount += nc; }
+          r.pj += pRes.pj > 0 ? pRes.pj : 1;
+          r.goles += pRes.goles;
+          r.asistencias += pRes.asistencias;
+          r.amarillas += pRes.amarillas;
+          r.rojas += pRes.rojas;
+          r.mvps += pRes.mvps;
+          if (pRes.pjVal > 0 && pRes.sumaVal > 0) {
+            r.sumaNotas += pRes.sumaVal;
+            r.notasCount += pRes.pjVal;
+          }
         }
       }
       continue;
     }
     algunPartidoConCronica = true;
+    partidosConResumenCount += 1;
+    const pjSetPartido = new Set();
     for (const ev of m.cronica) {
       if (!ev) continue;
       if (esLiveSinFin && ev.tipo !== 'VALORACIONES' && Number(ev.min || 0) > minVivo) continue;
@@ -44983,6 +45114,8 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
           if (r && Number(d.nota) > 0) {
             r.sumaNotas += Number(d.nota);
             r.notasCount += 1;
+            const pjKey = String(r.id || r.nombre);
+            if (!pjSetPartido.has(pjKey)) { pjSetPartido.add(pjKey); r.pj += 1; }
             if (!topDato || Number(d.nota) > Number(topDato.nota || 0)) topDato = d;
           }
         }
@@ -45000,6 +45133,8 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
         if (r) {
           if (ev.tarjeta === 'ROJA') r.rojas += 1;
           else r.amarillas += 1;
+          const pjKey = String(r.id || r.nombre);
+          if (!pjSetPartido.has(pjKey)) { pjSetPartido.add(pjKey); r.pj += 1; }
         }
         continue;
       }
@@ -45007,11 +45142,19 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
       if (ev.tipo === 'GOL' || (!ev.tipo && ev.jugador)) {
         if (ev.jugador && ev.jugador !== 'Autogol') {
           const rG = obtenerRow(ev.jugador_id, ev.jugador, clubEvId);
-          if (rG) rG.goles += 1;
+          if (rG) {
+            rG.goles += 1;
+            const pjKey = String(rG.id || rG.nombre);
+            if (!pjSetPartido.has(pjKey)) { pjSetPartido.add(pjKey); rG.pj += 1; }
+          }
         }
         if (ev.asistencia) {
           const rA = obtenerRow(ev.asistencia_id, ev.asistencia, clubEvId);
-          if (rA) rA.asistencias += 1;
+          if (rA) {
+            rA.asistencias += 1;
+            const pjKey = String(rA.id || rA.nombre);
+            if (!pjSetPartido.has(pjKey)) { pjSetPartido.add(pjKey); rA.pj += 1; }
+          }
         }
       }
     }
@@ -45028,34 +45171,40 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
       r.amarillas += Number(arr[5] || 0);
       r.rojas += Number(arr[6] || 0);
       r.mvps += Number(arr[7] || 0);
-      r.sumaNotas += Number(arr[8] || 0) / 10;
-      r.notasCount += Number(arr[9] || 0);
+      const sn = Number(arr[8] || 0) / 10;
+      const nc = Number(arr[9] || 0);
+      r.sumaNotas += sn;
+      r.notasCount += nc;
+      r.pj = Math.max(r.pj, nc);
     }
   }
 
-  // Lectura directa complementaria desde contadores de public.jugadores (sin requerir cronica/relatos completos)
-  {
+  // Respaldo 2: si la competición aún no tiene partidos con resumen_estadisticas ni crónica,
+  // completar desde jugador.atributos (stats_temporada, pj_val, suma_val) y columnas de temporada
+  // únicamente para los clubes participantes en esta competición.
+  if ((!algunPartidoConCronica && !algunPartidoConResumen) || jugMap.size === 0) {
     const yaCubiertosIds = new Set(Array.from(jugMap.values()).map((r) => String(r.id || '')).filter(Boolean));
     const clubesCompIds = new Set(
-      (state.participantes || []).filter((p) => p.competicion_id === compId).map((p) => p.club_id)
+      (state.participantes || [])
+        .filter((p) => String(p.competicion_id) === String(compId))
+        .map((p) => String(p.club_id))
+        .filter(Boolean)
     );
-    if (clubesCompIds.size === 0) {
-      for (const m of partidosComp) {
-        if (m.local_id) clubesCompIds.add(m.local_id);
-        if (m.visitante_id) clubesCompIds.add(m.visitante_id);
-      }
+    for (const m of partidosComp) {
+      if (m.local_id) clubesCompIds.add(String(m.local_id));
+      if (m.visitante_id) clubesCompIds.add(String(m.visitante_id));
     }
     for (const j of state.jugadores || []) {
-      if (!j || j.retirado || (clubesCompIds.size > 0 && !clubesCompIds.has(j.club_id))) continue;
-      const stAtr = j.atributos && typeof j.atributos === 'object' ? j.atributos.stats_temporada || {} : {};
-      const g = Number(j.goles_temporada ?? j.goles ?? stAtr.goles ?? 0);
-      const a = Number(j.asistencias_temporada ?? j.asistencias ?? stAtr.asistencias ?? 0);
-      const am = Number(j.amarillas_temporada ?? j.tarjetas_amarillas ?? j.amarillas ?? stAtr.amarillas ?? 0);
-      const ro = Number(j.rojas_temporada ?? j.tarjetas_rojas ?? j.rojas ?? stAtr.rojas ?? 0);
-      const mv = Number(stAtr.mvps ?? 0);
+      if (!j || j.retirado || (clubesCompIds.size > 0 && !clubesCompIds.has(String(j.club_id)))) continue;
       const atrVal = j.atributos && typeof j.atributos === 'object' ? j.atributos : null;
-      const pjV = Number(atrVal?.pj_val || 0);
-      const sumaV = Number(atrVal?.suma_val || 0);
+      const stAtr = atrVal?.stats_temporada && typeof atrVal.stats_temporada === 'object' ? atrVal.stats_temporada : {};
+      const g = Number(j.goles_temporada ?? stAtr.goles ?? j.goles ?? 0);
+      const a = Number(j.asistencias_temporada ?? stAtr.asistencias ?? j.asistencias ?? 0);
+      const am = Number(j.amarillas_temporada ?? stAtr.amarillas ?? j.tarjetas_amarillas ?? j.amarillas ?? 0);
+      const ro = Number(j.rojas_temporada ?? stAtr.rojas ?? j.tarjetas_rojas ?? j.rojas ?? 0);
+      const mv = Number(stAtr.mvps ?? 0);
+      const pjV = Number(atrVal?.pj_val ?? stAtr.pj_val ?? stAtr.pj ?? 0);
+      const sumaV = Number(atrVal?.suma_val ?? stAtr.suma_val ?? 0);
       if (g > 0 || a > 0 || am > 0 || ro > 0 || mv > 0 || (pjV > 0 && sumaV > 0)) {
         const r = obtenerRow(j.id, j.nombre, j.club_id, j.posicion);
         if (r && (!yaCubiertosIds.has(String(j.id)) || (r.goles === 0 && r.asistencias === 0 && r.amarillas === 0 && r.rojas === 0 && r.notasCount === 0))) {
@@ -45068,23 +45217,34 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
             r.notasCount = pjV;
             r.sumaNotas = sumaV;
           }
+          r.pj = Math.max(r.pj, r.notasCount);
         }
       }
     }
   }
 
   const resArr = Array.from(jugMap.values()).map((r) => {
-    const prom = r.notasCount > 0 ? Math.round((r.sumaNotas / r.notasCount) * 100) / 100 : 0;
+    const pjVal = Number(r.notasCount || 0);
+    const sumaVal = Number(r.sumaNotas || 0);
+    const prom = pjVal > 0 ? Math.round((sumaVal / pjVal) * 100) / 100 : 0;
+    const puntajeMvp = Math.round(((r.goles * 3) + (r.asistencias * 2) + prom) * 100) / 100;
+    const pjTotal = Math.max(Number(r.pj || 0), pjVal);
     return {
       ...r,
+      pj: pjTotal,
+      pjVal,
+      sumaVal,
       promedioNota: prom,
+      promedioValoracion: prom,
       avgNota: prom,
+      puntajeMvp,
       tarjetasPuntos: r.amarillas + r.rojas * 3,
     };
   });
   resArr.mvps = resArr
-    .filter((x) => x.mvps > 0 || x.notasCount > 0)
-    .sort((a, b) => b.mvps - a.mvps || b.promedioNota - a.promedioNota || b.goles - a.goles);
+    .filter((x) => x.goles > 0 || x.asistencias > 0 || x.promedioNota > 0 || x.mvps > 0)
+    .sort((a, b) => b.puntajeMvp - a.puntajeMvp || b.promedioNota - a.promedioNota || b.goles - a.goles || b.asistencias - a.asistencias);
+  resArr.partidosConResumen = partidosConResumenCount;
   return resArr;
   });
 }
@@ -46666,6 +46826,7 @@ function renderCompeticiones() {
     let ranking = [];
     let colTitulo = 'Goles';
 
+    const partidosConRes = Number(statsLista?.partidosConResumen || 0);
     if (filtroStats === 'goleadores') {
       colTitulo = 'Goles';
       ranking = statsLista
@@ -46676,19 +46837,21 @@ function renderCompeticiones() {
       colTitulo = 'Asist.';
       ranking = statsLista
         .filter((r) => r.asistencias > 0)
-        .sort((a, b) => b.asistencias - a.asistencias || b.goles - a.goles)
+        .sort((a, b) => b.asistencias - a.asistencias || b.goles - a.goles || b.promedioNota - a.promedioNota)
         .slice(0, 20);
     } else if (filtroStats === 'mvp') {
-      colTitulo = 'MVPs (Nota)';
+      colTitulo = 'Puntaje MVP';
       ranking = statsLista
-        .filter((r) => r.mvps > 0)
-        .sort((a, b) => b.mvps - a.mvps || b.promedioNota - a.promedioNota || b.goles - a.goles)
+        .filter((r) => r.goles > 0 || r.asistencias > 0 || r.promedioNota > 0 || r.mvps > 0)
+        .sort((a, b) => b.puntajeMvp - a.puntajeMvp || b.promedioNota - a.promedioNota || b.goles - a.goles || b.asistencias - a.asistencias)
         .slice(0, 20);
     } else if (filtroStats === 'puntajes') {
       colTitulo = 'Nota Prom.';
-      ranking = statsLista
-        .filter((r) => r.notasCount > 0)
-        .sort((a, b) => b.promedioNota - a.promedioNota || b.notasCount - a.notasCount || b.goles - a.goles)
+      const minPjVal = partidosConRes >= 5 ? 2 : 1;
+      const conMin = statsLista.filter((r) => (r.pjVal || r.notasCount) >= minPjVal && r.promedioNota > 0);
+      const baseVal = conMin.length > 0 ? conMin : statsLista.filter((r) => (r.pjVal || r.notasCount) >= 1 && r.promedioNota > 0);
+      ranking = baseVal
+        .sort((a, b) => b.promedioNota - a.promedioNota || (b.pjVal || b.notasCount) - (a.pjVal || a.notasCount) || b.goles - a.goles)
         .slice(0, 20);
     } else if (filtroStats === 'tarjetas') {
       colTitulo = 'Amar. / Roj.';
@@ -46802,7 +46965,7 @@ function renderCompeticiones() {
                         let valorHtml = '';
                         if (filtroStats === 'goleadores') valorHtml = `<strong class="text-emerald-400">${r.goles}</strong>`;
                         else if (filtroStats === 'asistencias') valorHtml = `<strong class="text-sky-300">${r.asistencias}</strong>`;
-                        else if (filtroStats === 'mvp') valorHtml = `<strong class="text-amber-300">⭐ ${r.mvps}</strong> <span class="text-[11px] text-slate-400">(${r.promedioNota.toFixed(2)})</span>`;
+                        else if (filtroStats === 'mvp') valorHtml = `<strong class="text-amber-300">${Number(r.puntajeMvp || 0).toFixed(2)} pts</strong> <span class="text-[11px] text-slate-400">(${r.goles}G · ${r.asistencias}A · ${r.promedioNota.toFixed(2)})</span>`;
                         else if (filtroStats === 'puntajes') valorHtml = `<strong class="text-amber-300">${r.promedioNota.toFixed(2)}</strong>`;
                         else valorHtml = `<span class="text-amber-300">${r.amarillas}A</span> <span class="text-rose-400 ml-1">${r.rojas}R</span>`;
 
@@ -46823,7 +46986,7 @@ function renderCompeticiones() {
                                   : '<span class="text-slate-400">—</span>'
                               }
                             </td>
-                            <td class="py-2.5 px-2 text-right font-mono text-slate-300">${r.notasCount || '—'}</td>
+                            <td class="py-2.5 px-2 text-right font-mono text-slate-300">${r.pj || r.pjVal || r.notasCount || '—'}</td>
                             <td class="py-2.5 px-3 text-right font-mono">${valorHtml}</td>
                           </tr>`;
                       })
