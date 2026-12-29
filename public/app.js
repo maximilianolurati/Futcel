@@ -2356,6 +2356,12 @@ function normalizarYRepararClubesYParticipantes({ competiciones = [], clubes = [
       color_primario: cRaw.color_primario || primResuelto,
       color_secundario: cRaw.color_secundario || secResuelto,
       colores: colParsed,
+      ...(cRaw.reputacion !== undefined && cRaw.reputacion !== null && Number.isFinite(Number(cRaw.reputacion))
+        ? { reputacion: Number(cRaw.reputacion) }
+        : {}),
+      ...(cRaw.nivel_base !== undefined && cRaw.nivel_base !== null && Number.isFinite(Number(cRaw.nivel_base))
+        ? { nivel_base: Number(cRaw.nivel_base) }
+        : {}),
     };
     clubesNorm.push(cNorm);
     clubPorId.set(cNorm.id, cNorm);
@@ -3133,7 +3139,7 @@ function normalizarPlanCambiosDt(raw, club = null) {
   const fuente = raw !== undefined && raw !== null ? raw : (club?.dt_plan_cambios ?? dirFallback ?? 'CONSERVADOR');
   if (typeof fuente === 'string') {
     const est = PLANES_CAMBIOS_DT[fuente] ? fuente : 'CONSERVADOR';
-    return { estilo: est, max_cambios: 5, max_ventanas: 3, reglas: [] };
+    return { estilo: est, max_cambios: 5, max_ventanas: 3, extra_alargue: true, reglas: [] };
   }
   if (fuente && typeof fuente === 'object') {
     const estRaw = String(fuente.estilo || fuente.plan || dirFallback || 'CONSERVADOR').toUpperCase();
@@ -3142,6 +3148,7 @@ function normalizarPlanCambiosDt(raw, club = null) {
     const max_cambios = mcRaw >= 3 && mcRaw <= 5 ? mcRaw : 5;
     const mvRaw = Math.round(Number(fuente.max_ventanas ?? 3));
     const max_ventanas = mvRaw >= 1 && mvRaw <= 3 ? mvRaw : 3;
+    const extra_alargue = fuente.extra_alargue !== false;
     const reglasRaw = Array.isArray(fuente.reglas) ? fuente.reglas.slice(0, 5) : [];
     const reglas = reglasRaw
       .filter((r) => r && typeof r === 'object')
@@ -3159,9 +3166,9 @@ function normalizarPlanCambiosDt(raw, club = null) {
           condicion,
         };
       });
-    return { estilo, max_cambios, max_ventanas, reglas };
+    return { estilo, max_cambios, max_ventanas, extra_alargue, reglas };
   }
-  return { estilo: 'CONSERVADOR', max_cambios: 5, max_ventanas: 3, reglas: [] };
+  return { estilo: 'CONSERVADOR', max_cambios: 5, max_ventanas: 3, extra_alargue: true, reglas: [] };
 }
 
 function normalizarGrupoPlantelAtributo(grupo) {
@@ -3178,7 +3185,7 @@ function obtenerOrdenBancoJugador(j) {
   return Number.isFinite(n) && n >= 0 ? n : 999;
 }
 
-function actualizarProgresoSimulacion(actual, total, texto = '') {
+function actualizarProgresoSimulacion(actual, total, texto = '', resultadosLote = null) {
   if (typeof document === 'undefined') return;
   let el = document.getElementById('sim-progreso-toast');
   if (total <= 0 || actual < 0) {
@@ -3188,11 +3195,21 @@ function actualizarProgresoSimulacion(actual, total, texto = '') {
   if (!el) {
     el = document.createElement('div');
     el.id = 'sim-progreso-toast';
-    el.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-[9999] px-4 py-2 rounded-xl bg-slate-900/95 border border-emerald-500/50 text-xs font-semibold text-emerald-200 shadow-xl backdrop-blur pointer-events-none flex items-center gap-2';
+    el.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-[9999] w-[min(92vw,420px)] px-4 py-2.5 rounded-2xl bg-slate-900/95 border border-emerald-500/50 text-xs font-semibold text-emerald-200 shadow-2xl backdrop-blur pointer-events-none space-y-1.5';
     document.body.appendChild(el);
   }
   const label = texto || `Simulando ${Math.min(actual, total)} / ${total} partidos...`;
-  el.innerHTML = `<span class="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span><span>${esc(label)}</span>`;
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round((Math.min(actual, total) / total) * 100))) : 0;
+  const ultimos = Array.isArray(resultadosLote) ? resultadosLote.slice(-6) : [];
+  const listaHtml = ultimos.length > 0
+    ? `<div class="grid grid-cols-2 gap-1 pt-1 border-t border-white/10">${ultimos
+        .map(
+          (r) =>
+            `<div class="flex items-center justify-between gap-1 rounded-lg bg-black/35 px-2 py-1 text-[10px] text-slate-200 tabular-nums"><span class="truncate">${esc(r.local)}</span><span class="font-mono font-bold text-emerald-300 shrink-0">${r.gl}-${r.gv}</span><span class="truncate text-right">${esc(r.visitante)}</span></div>`
+        )
+        .join('')}</div>`
+    : '';
+  el.innerHTML = `<div class="flex items-center justify-between gap-2"><div class="flex items-center gap-2 min-w-0"><span class="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0"></span><span class="truncate">${esc(label)}</span></div><span class="font-mono text-[10px] text-emerald-300 shrink-0">${pct}%</span></div><div class="w-full h-1 rounded-full bg-white/10 overflow-hidden"><div class="h-full bg-emerald-400 transition-all" style="width:${pct}%"></div></div>${listaHtml}`;
 }
 
 const ESTILO_AFINIDAD_BONO = 0.8;
@@ -6104,7 +6121,7 @@ function renderCancha2DVivoSVG(partido, loc, vis, minAct, eventos, metaEst, filt
   const esMioVis = partido?.visitante_id === state.miClubId;
   const hayClubMio = esMioLocal || esMioVis;
   const miLado = esMioVis ? 'V' : 'L';
-  const minSeguro = Number.isFinite(Number(minAct)) ? clampNum(Number(minAct), 0, 90) : 0;
+  const minSeguro = Number.isFinite(Number(minAct)) ? clampNum(Number(minAct), 0, 120) : 0;
   const eventosSeguros = Array.isArray(eventos) ? eventos : [];
   const mapa = calcularMapaCalorVivo(partido, eventosSeguros, minSeguro, filtroMapa, miLado);
 
@@ -8569,6 +8586,23 @@ function calcularReputacionClub(club) {
   const dir = obtenerDirectivaPresidente(club);
   rep += Number(dir?.bono_reputacion || 0);
   return clampNum(Math.round(rep), 45, 96);
+}
+
+// Ajuste incremental protegido de clubes.reputacion (solo al cierre de temporada, títulos, ascensos o descensos; acotado 30–95)
+function ajustarReputacionIncrementalClub(club, { fueCampeon = false, ascendio = false, descendio = false, pctPuntos = null } = {}) {
+  const repActualRaw = Number(club?.reputacion);
+  const base = Number.isFinite(repActualRaw) && repActualRaw > 0
+    ? repActualRaw
+    : calcularReputacionClub(club);
+  let delta = 0;
+  if (fueCampeon) delta += 4;
+  if (ascendio) delta += 3;
+  if (descendio) delta -= 3;
+  if (pctPuntos !== null && Number.isFinite(Number(pctPuntos))) {
+    if (Number(pctPuntos) >= 0.65) delta += 1;
+    else if (Number(pctPuntos) < 0.30) delta -= 1;
+  }
+  return clampNum(Math.round(base + delta), 30, 95);
 }
 
 function evaluarReputacionFichaje(miClub, jug, { clubOrigen = null, catClub = null } = {}) {
@@ -14414,7 +14448,7 @@ function filtrarPartidosConHumanosParaVivo(partidos, clubesList = state.clubes) 
   return partidos.filter((p) => p && partidoInvolucraClubHumano(p, clubesList));
 }
 
-function activarVivoEnPantallaMemoria({ partidos = [], tvCfg = null, esPretemporada = false, jornada = 1, temporada = 1 } = {}) {
+function activarVivoEnPantallaMemoria({ partidos = [], tvCfg = null, esPretemporada = false, jornada = 1, temporada = 1, motoresVivo = null, pendientePostFecha = null } = {}) {
   const listaBruta = Array.isArray(partidos) ? partidos.filter(Boolean) : [];
   const listaPartidos = filtrarPartidosConHumanosParaVivo(listaBruta, state.clubes);
   if (listaPartidos.length === 0) {
@@ -14449,8 +14483,13 @@ function activarVivoEnPantallaMemoria({ partidos = [], tvCfg = null, esPretempor
     minuto: 0,
     minuto_inicial: 0,
     tramo_minuto: 0,
+    en_alargue: false,
     llamados_tramo_usados: {},
     dt_llamados_activos: [],
+    llamado_pendiente_por_partido: {},
+    motores_vivo: motoresVivo && typeof motoresVivo === 'object' ? motoresVivo : null,
+    pendiente_post_fecha: pendientePostFecha || null,
+    guardado_final_hecho: false,
     inicio_ms: baseInicio,
     iniciada_en_ms: baseInicio,
     duracion_ms: durMs,
@@ -16890,18 +16929,40 @@ const LLAMADOS_TRAMO_OPCIONES = [
   { key: 'REFRESCAR_MEDIO', label: 'Refrescar medio' },
 ];
 
-// Recalcula los tramos restantes (min > minAct) 100% en memoria (cero consultas ni PATCH durante el partido)
+// Aplica el llamado del DT en memoria: si el partido corre en el motor real por tramos,
+// la orden se guarda para simular de verdad los próximos 15' (cero pre-cálculo cerrado).
 function aplicarLlamadoTramoEnMemoria(partido, ordenClave, miClubId, minAct = 0) {
   if (!partido || !miClubId || !ordenClave) return false;
-  const minCorte = clampNum(Math.round(Number(minAct || 0)), 0, 89);
+  const minCorte = clampNum(Math.round(Number(minAct || 0)), 0, 119);
   const tramoKey = `${partido.id}_${minCorte}`;
   if (!state.vivoEnPantalla) return false;
   const usados = { ...(state.vivoEnPantalla.llamados_tramo_usados || {}) };
   if (usados[tramoKey]) return false;
 
+  const labelOrden = LLAMADOS_TRAMO_OPCIONES.find((o) => o.key === ordenClave)?.label || ordenClave;
+  const motorReal = state.vivoEnPantalla.motores_vivo?.[String(partido.id)] || null;
+  if (motorReal && !motorReal.finalizado) {
+    const esVis = String(motorReal.partido?.visitante_id) === String(miClubId);
+    if (esVis) motorReal.ordenPendienteV = ordenClave;
+    else motorReal.ordenPendienteL = ordenClave;
+    usados[tramoKey] = ordenClave;
+    const pendMap = { ...(state.vivoEnPantalla.llamado_pendiente_por_partido || {}) };
+    pendMap[String(partido.id)] = ordenClave;
+    state.vivoEnPantalla = {
+      ...state.vivoEnPantalla,
+      llamados_tramo_usados: usados,
+      llamado_pendiente_por_partido: pendMap,
+      dt_llamados_activos: [
+        ...(Array.isArray(state.vivoEnPantalla.dt_llamados_activos) ? state.vivoEnPantalla.dt_llamados_activos : []),
+        { partido_id: String(partido.id), min: minCorte, orden: ordenClave, label: labelOrden },
+      ],
+    };
+    toast(`Orden lista para los próximos 15': ${labelOrden}`);
+    return true;
+  }
+
   const miLado = String(partido.visitante_id) === String(miClubId) ? 'V' : 'L';
   const rivalLado = miLado === 'L' ? 'V' : 'L';
-  const labelOrden = LLAMADOS_TRAMO_OPCIONES.find((o) => o.key === ordenClave)?.label || ordenClave;
   const cronBase = Array.isArray(partido.cronica) ? partido.cronica.map((ev) => ({ ...ev })) : [];
 
   const metaIdx = cronBase.findIndex((e) => e && e.tipo === 'META_ESTADIO');
@@ -17131,21 +17192,34 @@ function abrirModalTransmisionEnVivo() {
 
   const renderVivo = () => {
     try {
-    const minAct = obtenerMinutoEnVivo();
-    const terminado = minAct >= 90 || Boolean(state.vivoEnPantalla?.finalizadoVisual) || !isTransmisionEnVivoActiva();
     const m = partidosTv[state.vivoPartidoIdx] || partidosTv[0];
     if (!m) {
       mostrarFallbackVivoError(new Error('Partido no encontrado en la lista en vivo.'));
       return;
     }
+    const motorAct = state.vivoEnPantalla?.motores_vivo?.[String(m.id)] || null;
+    const minAct = motorAct ? Number(motorAct.minuto || 0) : obtenerMinutoEnVivo();
+    const terminado = motorAct
+      ? Boolean(motorAct.finalizado)
+      : minAct >= 90 || Boolean(state.vivoEnPantalla?.finalizadoVisual) || !isTransmisionEnVivoActiva();
+    if (motorAct) {
+      m.goles_local = motorAct.golesLocal;
+      m.goles_visitante = motorAct.golesVis;
+      m.penales_local = motorAct.penalesLocal;
+      m.penales_visitante = motorAct.penalesVis;
+      m.cronica = motorAct.cronica;
+    }
     const loc = resolverClubVivo(m.local_id, m.local);
     const vis = resolverClubVivo(m.visitante_id, m.visitante);
     const comp = compMap.get(m.competicion_id);
-    const { gl, gv } = calcularMarcadorEnVivo(m, minAct);
+    const { gl, gv } = motorAct
+      ? { gl: motorAct.golesLocal, gv: motorAct.golesVis }
+      : calcularMarcadorEnVivo(m, minAct);
 
     const climaVivo = obtenerClimaPartido(m);
     const cronicaAll = Array.isArray(m.cronica) ? m.cronica : [];
     const metaEst =
+      (motorAct && motorAct.datosEstadio) ||
       cronicaAll.find((ev) => ev?.tipo === 'META_ESTADIO') ||
       calcularDatosEstadioPartido(clubMap.get(m.local_id) || loc, clubMap.get(m.visitante_id) || vis, {
         comp,
@@ -17551,13 +17625,23 @@ function abrirModalTransmisionEnVivo() {
 
         ${(() => {
           const esHumanoMatch = Boolean(state.miClubId && (String(m.local_id) === String(state.miClubId) || String(m.visitante_id) === String(state.miClubId)));
-          if (!esHumanoMatch || terminado) return '';
+          const motorBar = motorAct;
+          const esVisMio = String(m.visitante_id) === String(state.miClubId);
+          const eqMioBar = motorBar ? (esVisMio ? motorBar.eqVis : motorBar.eqLoc) : null;
+          const cansMio = motorBar ? Math.round((esVisMio ? motorBar.cansancioV : motorBar.cansancioL) * 100) : null;
+          const infoBar = motorBar && eqMioBar
+            ? `<div class="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-black/30 border border-white/10 text-[10px] font-mono text-slate-300 tabular-nums">
+                <span>${motorBar.enAlargue ? '<strong class="text-amber-300">ALARGUE</strong> · ' : ''}${motorBar.finalizado && motorBar.penalesLocal != null ? `<strong class="text-emerald-300">PEN ${motorBar.penalesLocal}-${motorBar.penalesVis}</strong> · ` : ''}Cansancio: <strong class="${cansMio >= 55 ? 'text-rose-300' : cansMio >= 30 ? 'text-amber-300' : 'text-emerald-300'}">${cansMio}%</strong></span>
+                <span>Cambios: <strong class="text-white">${eqMioBar.cambiosHechos}/${eqMioBar.maxCambios}</strong> · Ventanas: <strong class="text-white">${eqMioBar.ventanasUsadas}/${eqMioBar.maxVentanas}</strong>${motorBar.extraAlargueAplicado ? ' <span class="text-amber-300">(+1 ET)</span>' : ''}</span>
+              </div>`
+            : '';
+          if (!esHumanoMatch || terminado) return infoBar;
           const tramoKeyBtn = `${m.id}_${minAct}`;
           const ordenUsadaTramo = state.vivoEnPantalla?.llamados_tramo_usados?.[tramoKeyBtn] || null;
-          return `<div class="p-2.5 rounded-xl bg-sky-950/25 border border-sky-500/30 space-y-1.5">
+          return `${infoBar}<div class="p-2.5 rounded-xl bg-sky-950/25 border border-sky-500/30 space-y-1.5">
             <div class="flex items-center justify-between gap-2 text-[11px]">
-              <span class="font-bold text-sky-300">Llamado al DT (tramo ${minAct}' · en memoria)</span>
-              <span class="text-[10px] text-slate-400">${ordenUsadaTramo ? 'Orden aplicada en este tramo' : '1 orden por tramo'}</span>
+              <span class="font-bold text-sky-300">Llamado al DT (tramo ${minAct}' → ${minAct >= 90 ? Math.min(120, minAct + 15) : Math.min(90, minAct + 15)}')</span>
+              <span class="text-[10px] text-slate-400">${ordenUsadaTramo ? 'Listo para el próximo tramo' : 'Elegí antes de avanzar'}</span>
             </div>
             <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
               ${LLAMADOS_TRAMO_OPCIONES.map((op) => `<button type="button" data-llam-tramo="${op.key}" ${ordenUsadaTramo ? 'disabled' : ''} class="btn-vivo-llam-tramo min-h-[36px] px-2 rounded-lg text-[11px] font-semibold transition-colors ${ordenUsadaTramo === op.key ? 'bg-sky-600 text-white border border-sky-400' : ordenUsadaTramo ? 'bg-panel/40 text-slate-500 border border-white/5 cursor-not-allowed' : 'bg-panel hover:bg-sky-600/30 text-slate-200 border border-white/10'}">${op.label}</button>`).join('')}
@@ -17567,7 +17651,7 @@ function abrirModalTransmisionEnVivo() {
 
         <div class="flex flex-wrap gap-2 pt-1">
           <button id="btn-vivo-prev" class="min-h-[44px] px-3 rounded-xl bg-panel text-slate-300 text-xs font-semibold">◀ Ant.</button>
-          ${!terminado ? `<button id="btn-vivo-sig-tramo" class="flex-1 min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">Siguiente tramo (${Math.min(90, minAct + 15)}')</button>` : ''}
+          ${!terminado ? `<button id="btn-vivo-sig-tramo" class="flex-1 min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">Siguiente tramo (${motorAct && (minAct >= 90 || (motorAct.esEliminatoria && minAct === 90 && motorAct.golesLocal === motorAct.golesVis)) ? Math.min(120, minAct + 15) : Math.min(90, minAct + 15)}')</button>` : ''}
           <button id="btn-vivo-saltar" class="${terminado ? 'flex-1' : 'px-3.5'} min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold">
             ${terminado ? 'Cerrar Resumen Final' : 'Ver final ya'}
           </button>
@@ -17710,8 +17794,48 @@ function abrirModalTransmisionEnVivo() {
 
     const btnSigTramo = document.getElementById('btn-vivo-sig-tramo');
     if (btnSigTramo) {
-      btnSigTramo.onclick = () => {
+      btnSigTramo.onclick = async () => {
+        btnSigTramo.disabled = true;
         state.vivoLlamadoAbierto = false;
+        const motoresMap = state.vivoEnPantalla?.motores_vivo || null;
+        if (motoresMap && typeof motoresMap === 'object') {
+          let maxMin = 0;
+          let todosFinalizados = true;
+          let algunoEnAlargue = false;
+          for (const pv of partidosTv) {
+            const mt = motoresMap[String(pv.id)];
+            if (!mt || mt.finalizado) {
+              if (mt) maxMin = Math.max(maxMin, Number(mt.minuto || 0));
+              continue;
+            }
+            const curM = Number(mt.minuto || 0);
+            const sigM = curM < 90 ? Math.min(90, curM + 15) : Math.min(120, curM + 15);
+            simularTramoPartidoEnVivo(mt, sigM, null, state.miClubId);
+            pv.goles_local = mt.golesLocal;
+            pv.goles_visitante = mt.golesVis;
+            pv.penales_local = mt.penalesLocal;
+            pv.penales_visitante = mt.penalesVis;
+            pv.cronica = mt.cronica;
+            maxMin = Math.max(maxMin, Number(mt.minuto || 0));
+            if (mt.enAlargue) algunoEnAlargue = true;
+            if (!mt.finalizado) todosFinalizados = false;
+          }
+          if (state.vivoEnPantalla) {
+            state.vivoEnPantalla = {
+              ...state.vivoEnPantalla,
+              tramo_minuto: maxMin,
+              minuto: maxMin,
+              en_alargue: algunoEnAlargue,
+              finalizadoVisual: todosFinalizados,
+            };
+          }
+          if (todosFinalizados) {
+            await persistirCierreMotoresVivoSiPendiente();
+            generarYGuardarCierresDesdeTransmision(obtenerVivoActualCfg(state.sala) || tv).catch(() => {});
+          }
+          renderVivo();
+          return;
+        }
         const curMin = obtenerMinutoEnVivo();
         const TRAMOS = [0, 15, 30, 45, 60, 75, 90];
         const nextMin = TRAMOS.find((t) => t > curMin) ?? 90;
@@ -17734,8 +17858,12 @@ function abrirModalTransmisionEnVivo() {
       const btn = e.currentTarget;
       btn.disabled = true;
       state.vivoLlamadoAbierto = false;
-      const minNowBtn = obtenerMinutoEnVivo();
-      const yaTerminado = minNowBtn >= 90 || Boolean(state.vivoEnPantalla?.finalizadoVisual);
+      const motoresMap = state.vivoEnPantalla?.motores_vivo || null;
+      const motorSel = motoresMap ? motoresMap[String((partidosTv[state.vivoPartidoIdx] || partidosTv[0])?.id)] : null;
+      const minNowBtn = motorSel ? Number(motorSel.minuto || 0) : obtenerMinutoEnVivo();
+      const yaTerminado = motorSel
+        ? Boolean(motorSel.finalizado)
+        : minNowBtn >= 90 || Boolean(state.vivoEnPantalla?.finalizadoVisual);
       if (yaTerminado) {
         await finalizarTransmisionEnVivo();
         return;
@@ -17744,7 +17872,27 @@ function abrirModalTransmisionEnVivo() {
         clearInterval(state.vivoTimerId);
         state.vivoTimerId = null;
       }
-      if (state.vivoEnPantalla) {
+      if (motoresMap && typeof motoresMap === 'object') {
+        let maxMinFin = 90;
+        for (const pv of partidosTv) {
+          const mt = motoresMap[String(pv.id)];
+          if (!mt || mt.finalizado) continue;
+          while (!mt.finalizado) {
+            const nxt = mt.minuto < 90 ? Math.min(90, mt.minuto + 15) : Math.min(120, mt.minuto + 15);
+            simularTramoPartidoEnVivo(mt, nxt, null, state.miClubId);
+          }
+          pv.goles_local = mt.golesLocal;
+          pv.goles_visitante = mt.golesVis;
+          pv.penales_local = mt.penalesLocal;
+          pv.penales_visitante = mt.penalesVis;
+          pv.cronica = mt.cronica;
+          maxMinFin = Math.max(maxMinFin, Number(mt.minuto || 90));
+        }
+        if (state.vivoEnPantalla) {
+          state.vivoEnPantalla = { ...state.vivoEnPantalla, finalizadoVisual: true, tramo_minuto: maxMinFin, minuto: maxMinFin };
+        }
+        await persistirCierreMotoresVivoSiPendiente();
+      } else if (state.vivoEnPantalla) {
         state.vivoEnPantalla = { ...state.vivoEnPantalla, finalizadoVisual: true, tramo_minuto: 90, minuto: 90 };
       }
       generarYGuardarCierresDesdeTransmision(obtenerVivoActualCfg(state.sala) || tv).catch(() => {});
@@ -28389,6 +28537,7 @@ function simularPartidoIndividual(partido) {
       estrellas,
       maxCambios: Math.min(maxCambiosTotal, banco.length),
       maxVentanas: maxVentanasPlan,
+      extraAlargue: planCfg.extra_alargue !== false,
       ventanasUsadas: 0,
       minutosVentanas: [],
       reglasPlan,
@@ -28477,8 +28626,8 @@ function simularPartidoIndividual(partido) {
   };
 
   const registrarVentanaCambio = (eq, min) => {
-    // El entretiempo (45'/46') NO consume ventana reglamentaria
-    if (min === 45 || min === 46) return true;
+    // El entretiempo (45'/46') y el descanso del alargue (105') NO consumen ventana reglamentaria
+    if (min === 45 || min === 46 || min === 105 || min === 106) return true;
     if (eq.minutosVentanas.includes(min)) return true;
     if (eq.ventanasUsadas >= eq.maxVentanas) return false;
     eq.ventanasUsadas += 1;
@@ -29180,6 +29329,45 @@ function simularPartidoIndividual(partido) {
   }
 
   const esEliminatoria = ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'].includes(partido.fase);
+  // Si es eliminatoria empatada a los 90': jugar alargue 91'–120' (+1 cambio y +1 ventana si extra_alargue está activo)
+  if (esEliminatoria && golesLocal === golesVis) {
+    const activarExtraAlargue = (eq) => {
+      if (eq.extraAlargue !== false && eq.banco.length > 0) {
+        eq.maxCambios = Math.min(eq.maxCambios + 1, eq.maxCambios + eq.banco.length);
+        eq.maxVentanas += 1;
+      }
+      for (const j of eq.enCancha) {
+        if (j.id) eq.minutosJugados.set(j.id, (eq.minutosJugados.get(j.id) || 90) + 30);
+      }
+    };
+    activarExtraAlargue(eqLoc);
+    activarExtraAlargue(eqVis);
+    for (let minEt = 91; minEt <= 120; minEt++) {
+      const difEtL = golesLocal - golesVis;
+      if (minEt === 105 || minEt === 106 || minEt === 98 || minEt === 112) {
+        evaluarSustitucionMinuto(eqLoc, minEt, difEtL, cronica);
+        evaluarSustitucionMinuto(eqVis, minEt, -difEtL, cronica);
+      }
+      const probEtL = clampNum(0.011 + (eqLoc.rojas < eqVis.rojas ? 0.005 : 0), 0.004, 0.025);
+      const probEtV = clampNum(0.010 + (eqVis.rojas < eqLoc.rojas ? 0.005 : 0), 0.004, 0.024);
+      if (golesLocal < 7 && Math.random() < probEtL) {
+        golesLocal += 1;
+        const gEt = elegirGoleador(eqLoc.enCancha);
+        sumarXg('L', 'CLARO', 0.28);
+        const stG = eqLoc.statsJug.get(gEt.id || gEt.nombre);
+        if (stG) stG.goles += 1;
+        cronica.push({ tipo: 'GOL', min: minEt, lado: 'L', jugador: gEt.nombre, jugador_id: gEt.id, extra: true });
+      }
+      if (golesVis < 7 && Math.random() < probEtV) {
+        golesVis += 1;
+        const gEt = elegirGoleador(eqVis.enCancha);
+        sumarXg('V', 'CLARO', 0.28);
+        const stG = eqVis.statsJug.get(gEt.id || gEt.nombre);
+        if (stG) stG.goles += 1;
+        cronica.push({ tipo: 'GOL', min: minEt, lado: 'V', jugador: gEt.nombre, jugador_id: gEt.id, extra: true });
+      }
+    }
+  }
   let penalesLocal = null;
   let penalesVis = null;
   if (esEliminatoria && golesLocal === golesVis) {
@@ -29295,6 +29483,503 @@ function simularPartidoIndividual(partido) {
     _minutosPorJugador: minutosPorJugador,
     _lesiones: [...eqLoc.lesiones, ...eqVis.lesiones],
   };
+}
+
+// ============================================================================
+// MOTOR REAL POR TRAMOS (15') PARA PARTIDOS CON CLUBES HUMANOS
+// Cero pre-cálculo cerrado y cero PATCH durante el partido: 1 solo guardado al final.
+// ============================================================================
+function construirRelatosDesdeCronica(cronica) {
+  if (!Array.isArray(cronica)) return [];
+  const out = [];
+  for (const ev of cronica) {
+    if (!ev || ev.tipo === 'VALORACIONES' || ev.tipo === 'META_XG' || ev.tipo === 'META_FORMACIONES' || ev.tipo === 'META_ESTADIO') continue;
+    if (ev.texto) out.push(`${ev.min || 0}' ${ev.texto}`);
+    else if (ev.tipo === 'GOL') out.push(`${ev.min}' ¡GOL! ${ev.jugador || 'Jugador'}${ev.asistencia ? ` (asist. ${ev.asistencia})` : ''}`);
+    else if (ev.tipo === 'CAMBIO') out.push(`${ev.min}' Cambio: entra ${ev.entra || '?'} por ${ev.sale || '?'}`);
+    else if (ev.tipo === 'TARJETA') out.push(`${ev.min}' ${ev.tarjeta === 'ROJA' ? 'Roja' : 'Amarilla'} para ${ev.jugador || 'Jugador'}`);
+    else if (ev.tipo === 'LESION') out.push(`${ev.min}' Lesión de ${ev.jugador || 'Jugador'}`);
+  }
+  return out;
+}
+
+function construirResumenEstadisticasPartido(partido) {
+  const res = {};
+  const asegurar = (k, nom, cid) => {
+    if (!k) return null;
+    if (!res[k]) res[k] = [0, 0, 0, 0, 0, 0, String(nom || '').slice(0, 32), cid || ''];
+    return res[k];
+  };
+  for (const ev of Array.isArray(partido?.cronica) ? partido.cronica : []) {
+    if (!ev) continue;
+    if (ev.tipo === 'VALORACIONES' && Array.isArray(ev.datos)) {
+      for (const d of ev.datos) {
+        const nota = Number(d?.nota || 0);
+        if (nota <= 0) continue;
+        const r = asegurar(d.id || String(d.nombre || '').trim().toLowerCase(), d.nombre, d.club_id);
+        if (r) {
+          r[4] = Math.round((Number(r[4] || 0) + nota) * 10) / 10;
+          r[5] = Number(r[5] || 0) + 1;
+        }
+      }
+      continue;
+    }
+    const cId = ev.lado === 'L' ? partido.local_id : ev.lado === 'V' ? partido.visitante_id : null;
+    if (ev.tipo === 'TARJETA') {
+      const r = asegurar(ev.jugador_id || String(ev.jugador || '').trim().toLowerCase(), ev.jugador, cId);
+      if (r) {
+        if (ev.tarjeta === 'ROJA') r[3] = Number(r[3] || 0) + 1;
+        else r[2] = Number(r[2] || 0) + 1;
+      }
+    } else if (ev.tipo === 'GOL') {
+      if (ev.jugador && ev.jugador !== 'Autogol') {
+        const rg = asegurar(ev.jugador_id || String(ev.jugador || '').trim().toLowerCase(), ev.jugador, cId);
+        if (rg) rg[0] = Number(rg[0] || 0) + 1;
+      }
+      if (ev.asistencia) {
+        const ra = asegurar(ev.asistencia_id || String(ev.asistencia || '').trim().toLowerCase(), ev.asistencia, cId);
+        if (ra) ra[1] = Number(ra[1] || 0) + 1;
+      }
+    }
+  }
+  return res;
+}
+
+function crearMotorPartidoEnVivo(partido) {
+  const loc = calcularBalanceLineas(partido.local_id);
+  const vis = calcularBalanceLineas(partido.visitante_id);
+  const compMatch = state.competiciones.find((c) => c.id === partido.competicion_id) || null;
+  const datosEstadio = calcularDatosEstadioPartido(loc.club, vis.club, {
+    comp: compMatch,
+    esPretemporada: Boolean(partido.es_pretemporada),
+    partido,
+  });
+  const crearEq = (info, lado) => {
+    const planCfg = normalizarPlanCambiosDt(info.club?.dt_plan_cambios, info.club);
+    const enCancha = info.plantilla.map((j) => ({ ...j, _entroMin: 0 }));
+    const banco = info.suplentes
+      .slice()
+      .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || b.media - a.media)
+      .map((j) => ({ ...j }));
+    const minutosJugados = new Map();
+    const statsJug = new Map();
+    for (const j of [...enCancha, ...banco]) {
+      const k = j.id || j.nombre;
+      if (enCancha.includes(j) && j.id) minutosJugados.set(j.id, 0);
+      if (!statsJug.has(k)) {
+        statsJug.set(k, {
+          id: j.id || null,
+          nombre: j.nombre,
+          pos: j.posicion,
+          media: j.media || 70,
+          goles: 0,
+          asistencias: 0,
+          amarillas: 0,
+          rojas: 0,
+        });
+      }
+    }
+    return {
+      lado,
+      clubId: info.club?.id || null,
+      info,
+      enCancha,
+      banco,
+      planCfg,
+      maxCambios: Math.min(Math.max(3, Math.min(5, Number(planCfg.max_cambios || 5))), banco.length),
+      maxVentanas: Math.max(1, Math.min(3, Number(planCfg.max_ventanas || 3))),
+      extraAlargue: planCfg.extra_alargue !== false,
+      ventanasUsadas: 0,
+      minutosVentanas: [],
+      cambiosHechos: 0,
+      reglasPlan: (planCfg.reglas || []).slice(0, 5).map((r) => ({ ...r, _ejecutada: false })),
+      minutosJugados,
+      statsJug,
+      amarillas: 0,
+      rojas: 0,
+      lesiones: [],
+    };
+  };
+  const esEliminatoria = ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'].includes(partido.fase);
+  const metaEstEv = {
+    ...datosEstadio,
+    tipo: 'META_ESTADIO',
+    min: 0,
+    lado: 'SYS',
+    posesion_local: 50,
+  };
+  return {
+    partido: { ...partido },
+    loc,
+    vis,
+    eqLoc: crearEq(loc, 'L'),
+    eqVis: crearEq(vis, 'V'),
+    datosEstadio: metaEstEv,
+    minuto: 0,
+    golesLocal: 0,
+    golesVis: 0,
+    penalesLocal: null,
+    penalesVis: null,
+    cansancioL: 0,
+    cansancioV: 0,
+    ordenPendienteL: null,
+    ordenPendienteV: null,
+    ordenActivaL: null,
+    ordenActivaV: null,
+    xgStats: { xgL: 0, xgV: 0, tcL: 0, tcV: 0, tfL: 0, tfV: 0 },
+    cronica: [metaEstEv],
+    esEliminatoria,
+    enAlargue: false,
+    extraAlargueAplicado: false,
+    finalizado: false,
+  };
+}
+
+function efectosLlamadoDt(orden) {
+  if (orden === 'PRESIONAR_ALTO') return { ata: 0.34, def: -0.22, med: 0.14, fatiga: 0.17, pos: 5, riesgoDef: 0.25, zona: null, label: 'Presionar alto' };
+  if (orden === 'CUIDAR_RESULTADO') return { ata: -0.26, def: 0.36, med: 0.08, fatiga: 0.07, pos: -5, riesgoDef: -0.32, zona: 1, label: 'Cuidar resultado' };
+  if (orden === 'BUSCAR_BANDAS') return { ata: 0.22, def: -0.06, med: 0.08, fatiga: 0.13, pos: 2, riesgoDef: 0.1, zona: 'BANDA', label: 'Buscar por bandas' };
+  if (orden === 'REFRESCAR_MEDIO') return { ata: 0.06, def: 0.16, med: 0.32, fatiga: 0.06, pos: 4, riesgoDef: -0.1, zona: 1, label: 'Refrescar medio' };
+  return { ata: 0, def: 0, med: 0, fatiga: 0.11, pos: 0, riesgoDef: 0, zona: null, label: '' };
+}
+
+function simularTramoPartidoEnVivo(motor, minHasta, ordenOverride = null, miClubId = null) {
+  if (!motor || motor.finalizado) return motor;
+  const target = clampNum(Math.round(Number(minHasta || motor.minuto + 15)), motor.minuto, 120);
+  if (ordenOverride && miClubId) {
+    if (String(motor.partido.visitante_id) === String(miClubId)) motor.ordenPendienteV = ordenOverride;
+    else motor.ordenPendienteL = ordenOverride;
+  }
+  if (motor.ordenPendienteL) {
+    motor.ordenActivaL = motor.ordenPendienteL;
+    motor.ordenPendienteL = null;
+  }
+  if (motor.ordenPendienteV) {
+    motor.ordenActivaV = motor.ordenPendienteV;
+    motor.ordenPendienteV = null;
+  }
+  const efL = efectosLlamadoDt(motor.ordenActivaL);
+  const efV = efectosLlamadoDt(motor.ordenActivaV);
+
+  if (motor.minuto >= 90 && motor.esEliminatoria && motor.golesLocal === motor.golesVis && !motor.enAlargue) {
+    motor.enAlargue = true;
+    if (!motor.extraAlargueAplicado) {
+      motor.extraAlargueAplicado = true;
+      for (const eq of [motor.eqLoc, motor.eqVis]) {
+        if (eq.extraAlargue !== false && eq.banco.length > 0) {
+          eq.maxCambios += 1;
+          eq.maxVentanas += 1;
+        }
+      }
+      motor.cronica.push({
+        tipo: 'NERVIOSISMO',
+        min: 90,
+        lado: 'SYS',
+        texto: 'Alargue (91\'–120\'): +1 cambio extra y +1 ventana adicional habilitados (descanso 105\' no cuenta).',
+      });
+    }
+  }
+
+  const minIni = motor.minuto + 1;
+  const elegirJ = (lista, posPref = null) => {
+    const pool = posPref ? lista.filter((x) => posPref.includes(x.posicion)) : lista;
+    const base = pool.length > 0 ? pool : lista;
+    return base[Math.floor(Math.random() * base.length)] || { id: null, nombre: 'Jugador', posicion: 'MED' };
+  };
+  const evalCambioTramo = (eq, min, dif) => {
+    if (eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) return;
+    const condOk = (c) => (c === 'GANANDO' ? dif > 0 : c === 'EMPATANDO' ? dif === 0 : c === 'PERDIENDO' ? dif < 0 : true);
+    const pendientes = eq.reglasPlan.filter((rg) => !rg._ejecutada && condOk(rg.condicion) && min >= rg.minuto);
+    if (pendientes.length === 0) return;
+    const esBreak = min === 45 || min === 46 || min === 105 || min === 106;
+    if (!esBreak && !eq.minutosVentanas.includes(min) && eq.ventanasUsadas >= eq.maxVentanas) return;
+    let hubo = false;
+    for (const rg of eq.reglasPlan.filter((x) => !x._ejecutada && condOk(x.condicion) && x.minuto <= min + 4)) {
+      if (eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) break;
+      const entra = rg.entra_jugador_id
+        ? eq.banco.find((b) => String(b.id) === String(rg.entra_jugador_id))
+        : eq.banco[0];
+      if (!entra) { rg._ejecutada = true; continue; }
+      const sale = rg.criterio_sale === 'JUGADOR' && rg.sale_jugador_id
+        ? eq.enCancha.find((j) => String(j.id) === String(rg.sale_jugador_id))
+        : ['POR', 'DEF', 'MED', 'DEL'].includes(rg.criterio_sale)
+        ? eq.enCancha.find((j) => j.posicion === rg.criterio_sale)
+        : eq.enCancha.find((j) => j.posicion !== 'POR');
+      if (sale) {
+        eq.enCancha = eq.enCancha.filter((j) => j !== sale);
+        eq.banco = eq.banco.filter((b) => b !== entra);
+        eq.enCancha.push({ ...entra, _entroMin: min });
+        eq.cambiosHechos += 1;
+        motor.cronica.push({
+          tipo: 'CAMBIO',
+          min,
+          lado: eq.lado,
+          sale: sale.nombre,
+          entra: entra.nombre,
+          sale_id: sale.id || null,
+          entra_id: entra.id || null,
+          motivo: `Plan del DT (${rg.condicion})`,
+        });
+        hubo = true;
+      }
+      rg._ejecutada = true;
+    }
+    if (hubo && !esBreak && !eq.minutosVentanas.includes(min)) {
+      eq.ventanasUsadas += 1;
+      eq.minutosVentanas.push(min);
+    }
+  };
+
+  if (motor.ordenActivaL && efL.label) {
+    motor.cronica.push({
+      tipo: 'NERVIOSISMO',
+      min: minIni,
+      lado: 'L',
+      zona_ajuste: efL.zona === 'BANDA' ? (Math.random() < 0.5 ? 0 : 2) : efL.zona,
+      texto: `Indicación DT (${efL.label}): ajuste táctico activo en el tramo ${motor.minuto}'–${target}'.`,
+    });
+  }
+  if (motor.ordenActivaV && efV.label) {
+    motor.cronica.push({
+      tipo: 'NERVIOSISMO',
+      min: minIni,
+      lado: 'V',
+      zona_ajuste: efV.zona === 'BANDA' ? (Math.random() < 0.5 ? 0 : 2) : efV.zona,
+      texto: `Indicación DT (${efV.label}): ajuste táctico activo en el tramo ${motor.minuto}'–${target}'.`,
+    });
+  }
+
+  motor.cansancioL = clampNum(motor.cansancioL + efL.fatiga, 0, 1);
+  motor.cansancioV = clampNum(motor.cansancioV + efV.fatiga, 0, 1);
+  if (motor.datosEstadio) {
+    motor.datosEstadio.posesion_local = clampNum(Number(motor.datosEstadio.posesion_local ?? 50) + efL.pos - efV.pos, 28, 72);
+  }
+
+  const ratL = (motor.eqLoc.enCancha.reduce((s, j) => s + Number(j.media || 68), 0) / Math.max(1, motor.eqLoc.enCancha.length)) - motor.cansancioL * 6 + (efL.ata + efL.med * 0.5) * 8;
+  const ratV = (motor.eqVis.enCancha.reduce((s, j) => s + Number(j.media || 68), 0) / Math.max(1, motor.eqVis.enCancha.length)) - motor.cansancioV * 6 + (efV.ata + efV.med * 0.5) * 8;
+  const lamL = clampNum(1.22 + (ratL - ratV) * 0.055 + efL.ata * 0.55 + efV.riesgoDef * 0.45 - motor.eqLoc.rojas * 0.35 + motor.eqVis.rojas * 0.4, 0.35, 3.6);
+  const lamV = clampNum(1.08 + (ratV - ratL) * 0.055 + efV.ata * 0.55 + efL.riesgoDef * 0.45 - motor.eqVis.rojas * 0.35 + motor.eqLoc.rojas * 0.4, 0.3, 3.4);
+
+  for (let m = minIni; m <= target; m++) {
+    for (const j of motor.eqLoc.enCancha) if (j.id) motor.eqLoc.minutosJugados.set(j.id, (motor.eqLoc.minutosJugados.get(j.id) || 0) + 1);
+    for (const j of motor.eqVis.enCancha) if (j.id) motor.eqVis.minutosJugados.set(j.id, (motor.eqVis.minutosJugados.get(j.id) || 0) + 1);
+    evalCambioTramo(motor.eqLoc, m, motor.golesLocal - motor.golesVis);
+    evalCambioTramo(motor.eqVis, m, motor.golesVis - motor.golesLocal);
+
+    const zL = efL.zona === 'BANDA' ? (m % 2 === 0 ? 0 : 2) : efL.zona;
+    const zV = efV.zona === 'BANDA' ? (m % 2 === 0 ? 0 : 2) : efV.zona;
+
+    if (motor.golesLocal < 7 && Math.random() < lamL / 90) {
+      motor.golesLocal += 1;
+      const g = elegirJ(motor.eqLoc.enCancha, ['DEL', 'MED']);
+      const a = Math.random() < 0.72 ? elegirJ(motor.eqLoc.enCancha.filter((x) => x !== g), ['MED', 'DEL']) : null;
+      const stG = motor.eqLoc.statsJug.get(g.id || g.nombre); if (stG) stG.goles += 1;
+      if (a) { const stA = motor.eqLoc.statsJug.get(a.id || a.nombre); if (stA) stA.asistencias += 1; }
+      motor.xgStats.xgL += 0.32; motor.xgStats.tcL += 1;
+      motor.cronica.push({ tipo: 'GOL', min: m, lado: 'L', jugador: g.nombre, jugador_id: g.id, asistencia: a?.nombre || null, asistencia_id: a?.id || null, zona_ajuste: zL });
+    } else if (Math.random() < (lamL / 90) * 1.45) {
+      const r = elegirJ(motor.eqLoc.enCancha, ['DEL', 'MED']);
+      motor.xgStats.xgL += 0.14; motor.xgStats.tfL += 1;
+      motor.cronica.push({ tipo: 'OCASION', min: m, lado: 'L', sub: Math.random() < 0.3 ? 'PALO' : 'ATAJADA', jugador: r.nombre, jugador_id: r.id, zona_ajuste: zL });
+    }
+
+    if (motor.golesVis < 7 && Math.random() < lamV / 90) {
+      motor.golesVis += 1;
+      const g = elegirJ(motor.eqVis.enCancha, ['DEL', 'MED']);
+      const a = Math.random() < 0.72 ? elegirJ(motor.eqVis.enCancha.filter((x) => x !== g), ['MED', 'DEL']) : null;
+      const stG = motor.eqVis.statsJug.get(g.id || g.nombre); if (stG) stG.goles += 1;
+      if (a) { const stA = motor.eqVis.statsJug.get(a.id || a.nombre); if (stA) stA.asistencias += 1; }
+      motor.xgStats.xgV += 0.32; motor.xgStats.tcV += 1;
+      motor.cronica.push({ tipo: 'GOL', min: m, lado: 'V', jugador: g.nombre, jugador_id: g.id, asistencia: a?.nombre || null, asistencia_id: a?.id || null, zona_ajuste: zV });
+    } else if (Math.random() < (lamV / 90) * 1.45) {
+      const r = elegirJ(motor.eqVis.enCancha, ['DEL', 'MED']);
+      motor.xgStats.xgV += 0.14; motor.xgStats.tfV += 1;
+      motor.cronica.push({ tipo: 'OCASION', min: m, lado: 'V', sub: Math.random() < 0.3 ? 'PALO' : 'ATAJADA', jugador: r.nombre, jugador_id: r.id, zona_ajuste: zV });
+    }
+
+    if (Math.random() < (efL.riesgoDef > 0 ? 0.022 : 0.015)) {
+      const jT = elegirJ(motor.eqLoc.enCancha, ['DEF', 'MED']);
+      const esR = Math.random() < 0.07;
+      if (esR) motor.eqLoc.rojas += 1; else motor.eqLoc.amarillas += 1;
+      const stT = motor.eqLoc.statsJug.get(jT.id || jT.nombre); if (stT) { if (esR) stT.rojas += 1; else stT.amarillas += 1; }
+      motor.cronica.push({ tipo: 'TARJETA', min: m, lado: 'L', tarjeta: esR ? 'ROJA' : 'AMARILLA', jugador: jT.nombre, jugador_id: jT.id });
+    }
+    if (Math.random() < (efV.riesgoDef > 0 ? 0.022 : 0.015)) {
+      const jT = elegirJ(motor.eqVis.enCancha, ['DEF', 'MED']);
+      const esR = Math.random() < 0.07;
+      if (esR) motor.eqVis.rojas += 1; else motor.eqVis.amarillas += 1;
+      const stT = motor.eqVis.statsJug.get(jT.id || jT.nombre); if (stT) { if (esR) stT.rojas += 1; else stT.amarillas += 1; }
+      motor.cronica.push({ tipo: 'TARJETA', min: m, lado: 'V', tarjeta: esR ? 'ROJA' : 'AMARILLA', jugador: jT.nombre, jugador_id: jT.id });
+    }
+  }
+
+  motor.minuto = target;
+  if (motor.minuto >= 90 && (!motor.esEliminatoria || motor.golesLocal !== motor.golesVis)) {
+    finalizarMotorPartidoEnVivo(motor);
+  } else if (motor.minuto >= 120) {
+    if (motor.esEliminatoria && motor.golesLocal === motor.golesVis) {
+      let pL = 3 + Math.floor(Math.random() * 3);
+      let pV = 3 + Math.floor(Math.random() * 3);
+      if (pL === pV) { if (Math.random() >= 0.5) pL++; else pV++; }
+      motor.penalesLocal = pL;
+      motor.penalesVis = pV;
+    }
+    finalizarMotorPartidoEnVivo(motor);
+  }
+  return motor;
+}
+
+function finalizarMotorPartidoEnVivo(motor) {
+  if (!motor || motor.finalizado) return motor;
+  motor.finalizado = true;
+  const valList = [];
+  const armar = (eq, gf, gc) => {
+    const diff = clampNum((gf - gc) * 0.35, -1, 1);
+    for (const [jid, mins] of eq.minutosJugados.entries()) {
+      const st = eq.statsJug.get(jid);
+      if (!st || mins <= 0) continue;
+      const nota = Math.round(clampNum(6.2 + diff + st.goles * 1.05 + st.asistencias * 0.65 - st.amarillas * 0.3 - st.rojas * 1.4 + (Math.random() - 0.5) * 0.6, 4.8, 10) * 10) / 10;
+      valList.push({ id: st.id || jid, club_id: eq.clubId, lado: eq.lado, nombre: st.nombre, pos: st.pos, min: mins, nota });
+    }
+  };
+  armar(motor.eqLoc, motor.golesLocal, motor.golesVis);
+  armar(motor.eqVis, motor.golesVis, motor.golesLocal);
+  motor.cronica.push({
+    tipo: 'META_XG',
+    min: 0,
+    lado: 'SYS',
+    xg_local: Math.round(motor.xgStats.xgL * 100) / 100,
+    xg_visitante: Math.round(motor.xgStats.xgV * 100) / 100,
+    tiros_claros_local: motor.xgStats.tcL,
+    tiros_claros_vis: motor.xgStats.tcV,
+    tiros_forzados_local: motor.xgStats.tfL,
+    tiros_forzados_vis: motor.xgStats.tfV,
+  });
+  if (valList.length > 0) {
+    motor.cronica.push({ tipo: 'VALORACIONES', min: 121, lado: 'SYS', datos: valList });
+  }
+  const pRes = {
+    ...motor.partido,
+    goles_local: motor.golesLocal,
+    goles_visitante: motor.golesVis,
+    penales_local: motor.penalesLocal,
+    penales_visitante: motor.penalesVis,
+    jugado: true,
+    cronica: motor.cronica,
+    relatos: construirRelatosDesdeCronica(motor.cronica),
+  };
+  pRes.resumen_estadisticas = construirResumenEstadisticasPartido(pRes);
+  motor.resultadoFinal = pRes;
+  return motor;
+}
+
+// Ejecuta 1 solo guardado agrupado en Supabase al pitazo final de los partidos humanos en vivo
+async function persistirCierreMotoresVivoSiPendiente() {
+  const vivo = state.vivoEnPantalla;
+  if (!vivo || vivo.guardado_final_hecho || !vivo.motores_vivo || !state.sala) return;
+  const motores = Object.values(vivo.motores_vivo).filter((m) => m && m.finalizado && m.resultadoFinal);
+  if (motores.length === 0) return;
+  vivo.guardado_final_hecho = true;
+  state.simulandoFecha = true;
+  try {
+    const finPartidos = motores.map((m) => m.resultadoFinal);
+    await db.actualizarLote('partidos', finPartidos, state.sala.id, { batchSize: 25, returning: 'minimal' });
+    const porId = new Map(finPartidos.map((p) => [String(p.id), p]));
+    state.partidos = (state.partidos || []).map((p) => (porId.has(String(p.id)) ? porId.get(String(p.id)) : p));
+
+    // Recalcular tablas afectadas y jugadores tocados en memoria
+    const compIds = new Set(finPartidos.map((p) => p.competicion_id));
+    const partsUpd = [];
+    for (const comp of state.competiciones || []) {
+      if (!compIds.has(comp.id)) continue;
+      if (comp.formato === 'LIGA') {
+        partsUpd.push(...calcularTablaDesdePartidos(comp.id, null, { temporada: state.sala.temporada_actual, partidos: state.partidos, participantes: state.participantes, competiciones: state.competiciones, ignorarCorteVivo: true }));
+      } else if (comp.formato === 'GRUPOS_Y_ELIMINATORIA') {
+        const grps = [...new Set((state.participantes || []).filter((x) => x.competicion_id === comp.id).map((x) => x.grupo || 'A'))];
+        for (const g of grps) {
+          partsUpd.push(...calcularTablaDesdePartidos(comp.id, g, { temporada: state.sala.temporada_actual, partidos: state.partidos, participantes: state.participantes, competiciones: state.competiciones, ignorarCorteVivo: true }));
+        }
+      }
+    }
+    if (partsUpd.length > 0) {
+      await db.actualizarLote('participantes_competicion', partsUpd, state.sala.id, { batchSize: 50, returning: 'minimal' });
+      const pm = new Map(partsUpd.map((p) => [p.id, p]));
+      state.participantes = (state.participantes || []).map((p) => (pm.has(p.id) ? { ...p, ...pm.get(p.id) } : p));
+    }
+
+    const jugUpd = [];
+    const jMap = new Map((state.jugadores || []).map((j) => [j.id, j]));
+    const deltas = new Map();
+    const aseg = (id) => { if (!deltas.has(id)) deltas.set(id, { g: 0, a: 0, am: 0, r: 0, s: 0, pj: 0 }); return deltas.get(id); };
+    for (const p of finPartidos) {
+      for (const [jid, row] of Object.entries(p.resumen_estadisticas || {})) {
+        if (!jMap.has(jid) || !Array.isArray(row)) continue;
+        const d = aseg(jid);
+        d.g += Number(row[0] || 0); d.a += Number(row[1] || 0); d.am += Number(row[2] || 0);
+        d.r += Number(row[3] || 0); d.s += Number(row[4] || 0); d.pj += Number(row[5] || 0);
+      }
+    }
+    for (const [jid, d] of deltas.entries()) {
+      const jr = jMap.get(jid);
+      if (!jr) continue;
+      const atrPrev = jr.atributos && typeof jr.atributos === 'object' ? jr.atributos : {};
+      const stPrev = atrPrev.stats_temporada && typeof atrPrev.stats_temporada === 'object' ? atrPrev.stats_temporada : {};
+      const u = { id: jid };
+      if (tablaJugadoresTieneColumnaReal('goles_temporada', jr)) u.goles_temporada = Number(jr.goles_temporada || 0) + d.g;
+      if (tablaJugadoresTieneColumnaReal('asistencias_temporada', jr)) u.asistencias_temporada = Number(jr.asistencias_temporada || 0) + d.a;
+      if (tablaJugadoresTieneColumnaReal('amarillas_temporada', jr)) u.amarillas_temporada = Number(jr.amarillas_temporada || 0) + d.am;
+      if (tablaJugadoresTieneColumnaReal('rojas_temporada', jr)) u.rojas_temporada = Number(jr.rojas_temporada || 0) + d.r;
+      if (tablaJugadoresTieneColumnaReal('atributos', jr)) {
+        u.atributos = {
+          ...atrPrev,
+          pj_val: Number(atrPrev.pj_val || 0) + d.pj,
+          suma_val: Math.round((Number(atrPrev.suma_val || 0) + d.s) * 100) / 100,
+          stats_temporada: {
+            ...stPrev,
+            goles: Number(stPrev.goles || 0) + d.g,
+            asistencias: Number(stPrev.asistencias || 0) + d.a,
+            amarillas: Number(stPrev.amarillas || 0) + d.am,
+            rojas: Number(stPrev.rojas || 0) + d.r,
+          },
+        };
+      }
+      jugUpd.push(u);
+    }
+    if (jugUpd.length > 0) {
+      await db.actualizarLote('jugadores', jugUpd, state.sala.id, { batchSize: 50, returning: 'minimal' });
+      const jm = new Map(jugUpd.map((u) => [u.id, u]));
+      state.jugadores = (state.jugadores || []).map((j) => (jm.has(j.id) ? { ...j, ...jm.get(j.id) } : j));
+    }
+
+    const pend = vivo.pendiente_post_fecha;
+    if (pend) {
+      const cfgNext = state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object' ? { ...state.sala.config_competiciones } : {};
+      cfgNext.avanzando_lock_hasta = null;
+      await db.actualizarPorId(
+        'salas',
+        state.sala.id,
+        pend.hayPendientes
+          ? { jornada_actual: pend.siguienteJornada, fase_estado: 'EN_CURSO', config_competiciones: cfgNext }
+          : { fase_estado: 'FIN_TEMPORADA', config_competiciones: cfgNext },
+        null,
+        { jornada_actual: pend.jornadaActual },
+        { returning: 'minimal' }
+      );
+      state.sala = {
+        ...state.sala,
+        ...(pend.hayPendientes ? { jornada_actual: pend.siguienteJornada, fase_estado: 'EN_CURSO' } : { fase_estado: 'FIN_TEMPORADA' }),
+        config_competiciones: cfgNext,
+      };
+      if (pend.hayPendientes) {
+        await resolverOfertasMercadoEnJornada(pend.siguienteJornada, []).catch(() => {});
+        await procesarFechaFIFA(state.sala.id, state.sala.temporada_actual, pend.siguienteJornada, []).catch(() => {});
+      }
+    }
+    invalidarCacheCalculosPerf();
+    toast('Partido finalizado y guardado en Supabase.');
+  } finally {
+    state.simulandoFecha = false;
+  }
 }
 
 function ganadorPartido(p) {
@@ -30202,16 +30887,99 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     : partidosASimular.filter((p) => Number(p?.jornada || jornadaActual) === jornadaObjetivoSim);
   const loteFinalSim = partidosUnaFecha.length > 0 ? partidosUnaFecha : partidosASimular;
 
-  // Simular en lotes de 4 partidos cediendo el hilo al navegador entre lotes (cero renderizarTodo adentro del bucle)
+  // Separar CPU vs. CPU (lotes de 4 con marcador en progreso) de partidos humanos (motor real por tramos, cero pre-cálculo cerrado)
+  const partidosHumanosLote = recargarUI
+    ? loteFinalSim.filter((p) => partidoInvolucraClubHumano(p, state.clubes))
+    : [];
+  const partidosCpuLote = recargarUI
+    ? loteFinalSim.filter((p) => !partidoInvolucraClubHumano(p, state.clubes))
+    : loteFinalSim;
+  const clubNombreCortoToast = (cid, fallback) => {
+    const c = (state.clubes || []).find((x) => String(x.id) === String(cid));
+    return String(c?.nombre_corto || c?.nombre || fallback || 'Club').slice(0, 12);
+  };
   const actualizadosConMin = [];
-  const totalSimPartidos = loteFinalSim.length;
+  const resultadosBoard = [];
+  const totalSimPartidos = partidosCpuLote.length;
   for (let iSim = 0; iSim < totalSimPartidos; iSim += 4) {
-    const subLote = loteFinalSim.slice(iSim, iSim + 4);
+    const subLote = partidosCpuLote.slice(iSim, iSim + 4);
     for (const pSub of subLote) {
-      actualizadosConMin.push(simularPartidoIndividual(pSub));
+      const pRes = simularPartidoIndividual(pSub);
+      actualizadosConMin.push(pRes);
+      resultadosBoard.push({
+        local: clubNombreCortoToast(pRes.local_id, pRes.local),
+        gl: Number(pRes.goles_local || 0),
+        gv: Number(pRes.goles_visitante || 0),
+        visitante: clubNombreCortoToast(pRes.visitante_id, pRes.visitante),
+      });
     }
-    actualizarProgresoSimulacion(Math.min(totalSimPartidos, iSim + subLote.length), totalSimPartidos);
+    actualizarProgresoSimulacion(Math.min(totalSimPartidos, iSim + subLote.length), totalSimPartidos, '', resultadosBoard);
     await new Promise((r) => setTimeout(r, 0));
+  }
+
+  // Si hay cruces con clubes humanos: persistir ya los CPU vs. CPU y abrir el vivo REAL en 0' sin pre-simular los humanos
+  if (recargarUI && partidosHumanosLote.length > 0) {
+    const cpuPartidos = actualizadosConMin.map(({ _minutosPorJugador, _lesiones, ...p }) => p);
+    if (cpuPartidos.length > 0) {
+      await db.actualizarLote('partidos', cpuPartidos, state.sala.id, { batchSize: 25, returning: 'minimal' });
+      const porIdCpu = new Map(cpuPartidos.map((p) => [String(p.id), p]));
+      state.partidos = (state.partidos || []).map((p) => (porIdCpu.has(String(p.id)) ? porIdCpu.get(String(p.id)) : p));
+    }
+    const motoresVivo = {};
+    const humanosShell = partidosHumanosLote.map((p) => {
+      const mt = crearMotorPartidoEnVivo(p);
+      motoresVivo[String(p.id)] = mt;
+      return {
+        ...p,
+        goles_local: 0,
+        goles_visitante: 0,
+        penales_local: null,
+        penales_visitante: null,
+        jugado: false,
+        cronica: mt.cronica,
+      };
+    });
+    const hayPendientesPost = (state.partidos || []).some(
+      (p) => !p.jugado && !partidosHumanosLote.some((h) => String(h.id) === String(p.id))
+    );
+    const nowMsVivo = Date.now();
+    const jornadaJug = loteFinalSim[0]?.jornada || jornadaActual || 1;
+    const tvCfgVivo = {
+      id: uuid(),
+      activa: true,
+      es_pretemporada: false,
+      temporada: state.sala.temporada_actual,
+      jornada: jornadaJug,
+      minuto: 0,
+      minuto_inicial: 0,
+      inicio_ms: nowMsVivo,
+      iniciada_en_ms: nowMsVivo,
+      duracion_ms: 90000,
+      partido_ids: humanosShell.map((p) => String(p.id)),
+    };
+    const cfgVivo = state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object' ? { ...state.sala.config_competiciones } : {};
+    cfgVivo.avanzando_lock_hasta = null;
+    cfgVivo.vivo_actual = construirTransmisionVivoLiviana({ ...tvCfgVivo, partidos: humanosShell }, state.clubes);
+    cfgVivo.transmision_vivo = cfgVivo.vivo_actual;
+    state.sala = { ...state.sala, config_competiciones: compactarConfigCompeticiones(cfgVivo, state.sala.temporada_actual, state.clubes) };
+    actualizacionSalaConfirmada = true;
+    await liberarCandadoAvanceSala(salaIdSim, { limpiarVivo: false }).catch(() => {});
+    actualizarProgresoSimulacion(-1, 0);
+    activarVivoEnPantallaMemoria({
+      partidos: humanosShell,
+      tvCfg: tvCfgVivo,
+      esPretemporada: false,
+      jornada: jornadaJug,
+      temporada: state.sala.temporada_actual,
+      motoresVivo,
+      pendientePostFecha: {
+        salaIdSim,
+        jornadaActual,
+        siguienteJornada,
+        hayPendientes: hayPendientesPost,
+      },
+    });
+    return;
   }
   const minutosRealesPorJugador = new Map();
   const sustituidoEntradaSet = new Set();
@@ -34099,6 +34867,16 @@ async function avanzarTemporada(confirmadoContratos = false) {
       deltaDt = -1;
       motivoDt = descendio ? 'Descenso de categoría' : `Floja campaña (${Math.round(rend * 100)}% puntos)`;
     }
+
+    // Ajuste incremental protegido de clubes.reputacion (30–95) solo al cierre de temporada / títulos / ascensos / descensos.
+    // Nunca sobrescribe clubes.nivel_base.
+    const repNuevaCierre = ajustarReputacionIncrementalClub(club, {
+      fueCampeon,
+      ascendio,
+      descendio,
+      pctPuntos: rend,
+    });
+    entry.reputacion = repNuevaCierre;
 
     const nuevasEstrellas = clampNum(dt.estrellas + deltaDt, 1, 5);
     entry.entrenador = {
@@ -44301,6 +45079,10 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
                           </select>
                         </label>
                       </div>
+                      <label class="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                        <input id="chk-plan-extra-alargue" type="checkbox" ${planAdv.extra_alargue !== false ? 'checked' : ''} class="rounded border-white/20 bg-panel text-emerald-500" />
+                        <span>+1 cambio y +1 ventana extra en alargue (91'–120')</span>
+                      </label>
                       <div id="plan-reglas-list" class="space-y-1.5">
                         ${reglasAct.length === 0
                           ? `<p class="text-[10px] text-slate-500">Sin reglas fijas. Podés agregar hasta 5 cambios programados.</p>`
@@ -44625,6 +45407,8 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
     const base = normalizarPlanCambiosDt(club.dt_plan_cambios, club);
     const max_cambios = Number(document.getElementById('sel-plan-max-cambios')?.value || base.max_cambios || 5);
     const max_ventanas = Number(document.getElementById('sel-plan-max-ventanas')?.value || base.max_ventanas || 3);
+    const extraAlargueEl = document.getElementById('chk-plan-extra-alargue');
+    const extra_alargue = extraAlargueEl ? Boolean(extraAlargueEl.checked) : base.extra_alargue !== false;
     const reglas = [];
     document.querySelectorAll('#plan-reglas-list .plan-regla-row').forEach((row) => {
       const min = Number(row.querySelector('.inp-rg-min')?.value || 60);
@@ -44640,7 +45424,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
         condicion: condVal,
       });
     });
-    return { ...base, max_cambios, max_ventanas, reglas: reglas.slice(0, 5) };
+    return { ...base, max_cambios, max_ventanas, extra_alargue, reglas: reglas.slice(0, 5) };
   };
 
   const btnGuardarPlanAdv = document.getElementById('btn-guardar-plan-avanzado');
