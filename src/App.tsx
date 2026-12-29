@@ -557,6 +557,7 @@ export interface PlanCambiosDTConfig {
   estilo?: 'CONSERVADOR' | 'AGRESIVO' | 'CUIDAR_TITULARES';
   max_cambios: 3 | 4 | 5;
   max_ventanas: 1 | 2 | 3;
+  extra_alargue?: boolean;
   reglas: ReglaCambioDT[];
 }
 
@@ -572,7 +573,7 @@ export function normalizarPlanCambiosDtTs(raw: unknown): PlanCambiosDTConfig {
     const e = estilosValidos.includes(raw.toUpperCase() as typeof estilosValidos[number])
       ? (raw.toUpperCase() as typeof estilosValidos[number])
       : 'CONSERVADOR';
-    return { estilo: e, max_cambios: 5, max_ventanas: 3, reglas: [] };
+    return { estilo: e, max_cambios: 5, max_ventanas: 3, extra_alargue: true, reglas: [] };
   }
   let obj: Record<string, unknown> = {};
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
@@ -586,6 +587,7 @@ export function normalizarPlanCambiosDtTs(raw: unknown): PlanCambiosDTConfig {
   const max_cambios = (mcRaw >= 3 && mcRaw <= 5 ? mcRaw : 5) as 3 | 4 | 5;
   const mvRaw = Math.round(Number(obj.max_ventanas ?? 3));
   const max_ventanas = (mvRaw >= 1 && mvRaw <= 3 ? mvRaw : 3) as 1 | 2 | 3;
+  const extra_alargue = obj.extra_alargue !== false;
   const reglasRaw = Array.isArray(obj.reglas) ? obj.reglas : [];
   const reglas: ReglaCambioDT[] = reglasRaw
     .slice(0, 5)
@@ -607,7 +609,25 @@ export function normalizarPlanCambiosDtTs(raw: unknown): PlanCambiosDTConfig {
         condicion,
       };
     });
-  return { estilo, max_cambios, max_ventanas, reglas };
+  return { estilo, max_cambios, max_ventanas, extra_alargue, reglas };
+}
+
+/** Ajuste incremental protegido de reputacion (30–95) solo al cierre de temporada / títulos / ascensos / descensos. */
+export function ajustarReputacionIncrementalClubTs(
+  club: { reputacion?: number | null } | null | undefined,
+  opts: { fueCampeon?: boolean; ascendio?: boolean; descendio?: boolean; pctPuntos?: number | null } = {}
+): number {
+  const repRaw = Number(club?.reputacion);
+  const base = Number.isFinite(repRaw) && repRaw > 0 ? repRaw : 55;
+  let delta = 0;
+  if (opts.fueCampeon) delta += 4;
+  if (opts.ascendio) delta += 3;
+  if (opts.descendio) delta -= 3;
+  if (opts.pctPuntos !== null && opts.pctPuntos !== undefined && Number.isFinite(Number(opts.pctPuntos))) {
+    if (Number(opts.pctPuntos) >= 0.65) delta += 1;
+    else if (Number(opts.pctPuntos) < 0.3) delta -= 1;
+  }
+  return Math.max(30, Math.min(95, Math.round(base + delta)));
 }
 
 export type PlantelFiltroGrupo = 'TODOS' | GrupoPlantel;
@@ -1834,6 +1854,11 @@ export interface ResumenInicioDatos {
   tactica?: string | null;
   dt_plan_cambios?: PlanCambiosDTConfig | string | null;
   simulando_fecha?: boolean | null;
+  simulando_progreso?: {
+    actual: number;
+    total: number;
+    resultados?: Array<{ local: string; gl: number; gv: number; visitante: string }>;
+  } | null;
   config_competiciones?: {
     alineacion_sectores?: Record<string, Record<string, string>>;
     [key: string]: unknown;
@@ -6761,6 +6786,20 @@ export default function App({
                             </select>
                           </label>
                         </div>
+                        <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={planCambiosLocal.extra_alargue !== false}
+                            onChange={(e) =>
+                              setPlanCambiosLocal((prev) => ({
+                                ...prev,
+                                extra_alargue: e.target.checked,
+                              }))
+                            }
+                            className="rounded border-white/20 bg-black/40 text-amber-500"
+                          />
+                          <span>+1 cambio y +1 ventana extra en alargue (91'–120')</span>
+                        </label>
 
                         <div className="space-y-2">
                           {planCambiosLocal.reglas.length === 0 ? (
