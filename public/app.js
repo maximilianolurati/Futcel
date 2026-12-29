@@ -764,7 +764,12 @@ function simularFechaReservaLigera({ clubes = [], jugadores = [], competiciones 
           gSum += 1;
           golesEquipo -= 1;
         }
-        const xpGain = Number(j.edad || 22) <= 22 ? Math.round(14 + Math.random() * 14) : 8;
+        const secJug = normalizarSectorPartePago(j.posicion);
+        const tieneReferenteLinea = (jugadores || []).some(
+          (v) => v && !v.retirado && v.club_id === club.id && normalizarSectorPartePago(v.posicion) === secJug && Number(v.edad || 24) >= 29 && Number(v.edad || 24) <= 34
+        );
+        const baseXp = Number(j.edad || 22) <= 22 ? (14 + Math.random() * 14) : 8;
+        const xpGain = Math.round(Number(j.edad || 22) <= 22 && tieneReferenteLinea ? baseXp * 1.15 : baseXp);
         let xp = Number(attr.res_xp || 0) + xpGain;
         const prevMedia = Number(j.media || 60);
         let mediaNueva = prevMedia;
@@ -3763,7 +3768,55 @@ function normalizarEstructuraAfiliados(raw) {
 
 function obtenerAfiliadosEstructuradosClub(club) {
   if (!club) return { filiales: [], mecenas: [] };
-  return normalizarEstructuraAfiliados(club.afiliados);
+  const cid = String(club.id || '');
+  const filiales = [];
+  const mecenas = [];
+  const vistosId = new Set();
+  const vistosNom = new Set();
+  const agregar = (item, tipoDef = null) => {
+    const est = normalizarEstructuraAfiliados(Array.isArray(item) ? item : item && (item.filiales || item.mecenas) ? item : [item]);
+    const todos = tipoDef
+      ? [...est.filiales, ...est.mecenas].map((x) => ({ ...x, tipo: x.tipo || tipoDef }))
+      : [...est.filiales, ...est.mecenas];
+    for (const norm of todos) {
+      const idKey = normalizarIdClubClave(norm.club_id);
+      const nomKey = normalizarNombreClubClave(norm.club_nombre);
+      if ((idKey && vistosId.has(idKey)) || (nomKey && vistosNom.has(nomKey))) continue;
+      if (idKey) vistosId.add(idKey);
+      if (nomKey) vistosNom.add(nomKey);
+      if (norm.tipo === 'MECENAS') mecenas.push(norm);
+      else filiales.push(norm);
+    }
+  };
+  const leerContenedor = (cont, esSalaCfg = false) => {
+    if (!cont || typeof cont !== 'object') return;
+    const claves = ['afiliados', 'convenios', 'convenios_filiales', 'clubes_filiales', 'mecenas'];
+    for (const k of claves) {
+      const val = cont[k];
+      if (!val) continue;
+      const tipoDef = k === 'mecenas' ? 'MECENAS' : k.includes('filial') ? 'FILIAL' : null;
+      if (Array.isArray(val)) {
+        const filtrados = esSalaCfg && cid
+          ? val.filter((x) => {
+              if (!x || typeof x !== 'object') return false;
+              const owner = String(x.club_origen_id || x.owner_club_id || '');
+              return !owner || owner === cid;
+            })
+          : val;
+        if (filtrados.length > 0) agregar(filtrados, tipoDef);
+      } else if (typeof val === 'object') {
+        if (cid && val[cid]) agregar(val[cid], tipoDef);
+        if (!esSalaCfg && (val.filiales || val.mecenas)) agregar(val, tipoDef);
+      }
+    }
+  };
+  // Respaldo completo: club.afiliados + directiva_presidente + estadio_config + patrocinio + salas.config_competiciones
+  if (club.afiliados) agregar(club.afiliados);
+  leerContenedor(club.directiva_presidente, false);
+  leerContenedor(club.estadio_config, false);
+  leerContenedor(club.patrocinio, false);
+  leerContenedor(state.sala?.config_competiciones, true);
+  return { filiales, mecenas };
 }
 
 function obtenerAfiliadosClub(club) {
@@ -4741,7 +4794,7 @@ async function upsertOfertaIdempotente(
       { filaOriginal: existente, extrasBase: extrasMeta }
     );
     const upd = await conTimeoutRed(
-      db.actualizarPorId('ofertas_mercado', existente.id, patchFiltrado, payloadNorm?.sala_id),
+      db.actualizarPorId('ofertas_mercado', existente.id, patchFiltrado, payloadNorm?.sala_id, null, { returning: 'minimal' }),
       waitMs
     );
     if (state.sala?.id) {
@@ -9053,7 +9106,7 @@ const SALAS_LISTA_SELECT = 'id,codigo,nombre,temporada_actual,jornada_actual,fas
 const AUTO_REFRESH_MIN_INTERVAL_MS = 60000;
 const SALAS_SELECT_COMPLETO = 'id,codigo,nombre,fase_estado,temporada_actual,jornada_actual,created_at,config_competiciones';
 const COMPETICIONES_SELECT_MIN = 'id,sala_id,nombre,codigo_externo,tipo,formato,pais,orden,campeon_club_id,fase_actual';
-const CLUBES_SELECT_MIN = 'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,dt_nombre,dt_estrellas,dt_estilo,dt_personalidad,dt_plan_cambios,directiva_presidente,estadio,estadio_config,apodo_hinchada,patrocinio,opinion_aficion,armonia_vestuario,moral_hinchada,listo_siguiente_jornada,reputacion,nivel_base,clasico_rival_id,colores,color_primario,color_secundario,color_camiseta,camiseta_color_primario,camiseta_color_secundario,escudo_url,escudo_base64,codigo_externo,ciudad';
+const CLUBES_SELECT_MIN = 'id,sala_id,nombre,liga_id,pais,es_humano,manager_token,user_id,manager_nombre,presupuesto,tactica,estilo_juego,entrenador,dt_nombre,dt_estrellas,dt_estilo,dt_personalidad,dt_plan_cambios,directiva_presidente,estadio,estadio_config,apodo_hinchada,patrocinio,opinion_aficion,armonia_vestuario,moral_hinchada,listo_siguiente_jornada,reputacion,nivel_base,clasico_rival_id,colores,color_primario,color_secundario,color_camiseta,camiseta_color_primario,camiseta_color_secundario,escudo_url,escudo_base64,codigo_externo,ciudad,afiliados';
 const JUGADORES_SELECT_MIN = 'id,sala_id,club_id,nombre,posicion,edad,media,potencial,valor,salario,anios_contrato,clausula_rescision,titular,en_mercado,retirado,dorsal,minutos_temporada,pedir_continuidad,rol_tactico,es_capitan,personalidad,forma,animo,velocidad,altura,tecnica,nacionalidad,es_canterano,afecto_hinchada,virtudes,max_ranuras_virtud,cuota_minutos,atributos,historial_carrera,goles_temporada,asistencias_temporada,amarillas_temporada,rojas_temporada,goles,asistencias,amarillas,rojas,tarjetas_amarillas,tarjetas_rojas';
 // Sin 'cronica' ni 'relatos' en la descarga masiva: se piden bajo demanda al abrir el resumen de un partido concreto.
 const PARTIDOS_SELECT_MIN = 'id,sala_id,competicion_id,temporada,jornada,fase,grupo,local_id,visitante_id,goles_local,goles_visitante,penales_local,penales_visitante,jugado,fecha_programada,resumen_estadisticas';
@@ -12748,7 +12801,11 @@ function calcularPresupuestoComprometido(clubId, { excluirOfertaId = null, ofert
     } else if (extra?.subtipo === 'COPROPIEDAD' && extra.es_venta_pct) {
       total += 0;
     } else {
-      total += Math.max(0, Number(o.contraoferta_monto || o.monto_oferta || 0)) + primaO;
+      const efectivoCond = condO?.efectivo_neto ?? o.condiciones?.efectivo_neto;
+      const baseMonto = efectivoCond != null && Number.isFinite(Number(efectivoCond))
+        ? Math.max(0, Number(efectivoCond))
+        : Math.max(0, Number(o.contraoferta_monto || o.monto_oferta || 0));
+      total += baseMonto + primaO;
     }
   }
   return Math.round(total);
@@ -12758,6 +12815,148 @@ function calcularPresupuestoDisponible(club, opts = {}) {
   if (!club) return 0;
   const comprometido = calcularPresupuestoComprometido(club.id, opts);
   return Math.round(Number(club.presupuesto || 0) - comprometido);
+}
+
+const MIN_POR_SECTOR_PLANTEL = { POR: 2, DEF: 5, MED: 5, DEL: 3 };
+const MAX_POR_SECTOR_PLANTEL = { POR: 3, DEF: 8, MED: 8, DEL: 5 };
+const MIN_PLANTEL_ACTIVO_IA = 18;
+const MIN_ARQUEROS_IA = 2;
+
+function normalizarSectorPartePago(pos) {
+  const p = String(pos || 'MED').toUpperCase();
+  if (p === 'POR' || p === 'ARQ' || p === 'GK') return 'POR';
+  if (p === 'DEF' || p === 'DFC' || p === 'LD' || p === 'LI') return 'DEF';
+  if (p === 'DEL' || p === 'DC' || p === 'ED' || p === 'EI') return 'DEL';
+  return 'MED';
+}
+
+function obtenerJugadoresPartePagoDisponibles(club, { excluirJugadorId = null } = {}) {
+  if (!club) return [];
+  const lesiones = state.sala?.config_competiciones?.lesiones_activas || {};
+  const comprometidosIds = new Set();
+  for (const o of state.ofertas || []) {
+    if (!o) continue;
+    const est = String(o.estado || '').toUpperCase();
+    if (!['PENDIENTE', 'CONTRAOFERTA', 'ACEPTADA'].includes(est)) continue;
+    if (o.jugador_id) comprometidosIds.add(String(o.jugador_id));
+    const ppId = o.condiciones?.parte_pago_jugador_id;
+    if (ppId) comprometidosIds.add(String(ppId));
+  }
+  return (state.jugadores || [])
+    .filter((j) => {
+      if (!j || j.retirado || String(j.club_id) !== String(club.id)) return false;
+      if (excluirJugadorId && String(j.id) === String(excluirJugadorId)) return false;
+      if (esJugadorPrestamoRecibido(j, club)) return false;
+      if (comprometidosIds.has(String(j.id))) return false;
+      const les = lesiones[j.id];
+      if (les && Number(les.fechas || 0) >= 2) return false;
+      return true;
+    })
+    .sort((a, b) => Number(b.valor || 0) - Number(a.valor || 0));
+}
+
+function calcularTasacionPartePago(jugadorParte, clubReceptor, { esCpu = false, montoObjetivo = 0 } = {}) {
+  const monto = Math.max(0, Math.round(Number(montoObjetivo || 0)));
+  if (!jugadorParte) {
+    return { valorBase: 0, factor: 0, tasacionAceptada: 0, motivo: '', efectivoNeto: monto };
+  }
+  const valorBase = Math.max(50000, Math.round(Number(jugadorParte.valor || calcularValorJugador(jugadorParte.media, jugadorParte.edad))));
+  const sector = normalizarSectorPartePago(jugadorParte.posicion);
+  const edad = Number(jugadorParte.edad || 24);
+  const contrato = Number(jugadorParte.anios_contrato ?? 2);
+  const mediaJ = Number(jugadorParte.media || 62);
+
+  const plantelRec = clubReceptor
+    ? (state.jugadores || []).filter((x) => x && !x.retirado && String(x.club_id) === String(clubReceptor.id))
+    : [];
+  const lineaRec = plantelRec.filter((x) => normalizarSectorPartePago(x.posicion) === sector);
+  const countLinea = lineaRec.length;
+  const mediaLinea = countLinea > 0 ? lineaRec.reduce((s, x) => s + Number(x.media || 60), 0) / countLinea : 62;
+  const edadPromLinea = countLinea > 0 ? lineaRec.reduce((s, x) => s + Number(x.edad || 24), 0) / countLinea : 25;
+  const minSec = MIN_POR_SECTOR_PLANTEL[sector] || 4;
+  const maxSec = MAX_POR_SECTOR_PLANTEL[sector] || 7;
+
+  let factor = 0.75;
+  let motivo = 'Puesto cubierto (75%)';
+  if (edad >= 35) {
+    factor = 0.55;
+    motivo = '35+ años (55%)';
+  } else if (contrato <= 1) {
+    factor = 0.55;
+    motivo = 'Contrato ≤ 1 año (55%)';
+  } else if (countLinea >= maxSec) {
+    factor = 0.55;
+    motivo = `Sobra gente en ${sector} (55%)`;
+  } else if (countLinea < minSec || mediaJ >= mediaLinea + 1 || (edad >= 29 && edad <= 34 && edadPromLinea < 23.5)) {
+    factor = 0.95;
+    motivo = countLinea < minSec
+      ? `Refuerza línea corta de ${sector} (95%)`
+      : edad >= 29 && edad <= 34 && edadPromLinea < 23.5
+      ? `Referente ideal para línea joven (95%)`
+      : `Sube jerarquía en ${sector} (95%)`;
+  }
+  const tasacionAceptada = Math.round((valorBase * factor) / 25000) * 25000;
+  const efectivoNeto = esCpu
+    ? Math.max(Math.round(monto * 0.25), monto - tasacionAceptada)
+    : Math.max(0, monto - tasacionAceptada);
+  return { valorBase, factor, tasacionAceptada, motivo, efectivoNeto };
+}
+
+function renderSelectorPartePagoHTML(prefix, clubOfertante, clubReceptor, montoInicial, { esCpu = false, selectedId = '' } = {}) {
+  const disp = obtenerJugadoresPartePagoDisponibles(clubOfertante);
+  if (!clubOfertante || disp.length === 0) return '';
+  const optsHtml = disp
+    .map((j) => {
+      const calc = calcularTasacionPartePago(j, clubReceptor, { esCpu, montoObjetivo: montoInicial });
+      return `<option value="${esc(j.id)}" ${String(selectedId) === String(j.id) ? 'selected' : ''}>${esc(j.nombre)} (${j.posicion}, ${j.edad}a, ${j.media} MED) · ${formatoDinero(calc.tasacionAceptada)} [${Math.round(calc.factor * 100)}%]</option>`;
+    })
+    .join('');
+  return `<div class="p-3 rounded-xl bg-panel/70 border border-white/10 space-y-1.5 text-xs">
+    <label for="sel-pp-${prefix}" class="block font-semibold text-slate-200">Jugador en parte de pago (opcional)</label>
+    <select id="sel-pp-${prefix}" class="w-full min-h-[40px] px-3 rounded-lg bg-canvas border border-white/15 text-xs text-white">
+      <option value="">Ninguno (solo efectivo)</option>
+      ${optsHtml}
+    </select>
+    <p id="lbl-pp-resumen-${prefix}" class="text-[11px] text-slate-400">Sin jugador en parte de pago: 100% efectivo.</p>
+  </div>`;
+}
+
+function leerDetallePartePago(prefix, clubOfertante, clubReceptor, montoObjetivo, { esCpu = false } = {}) {
+  const sel = document.getElementById(`sel-pp-${prefix}`);
+  const ppId = sel ? String(sel.value || '').trim() : '';
+  if (!ppId) return { jugParte: null, condParte: null, efectivoNeto: Math.max(0, Math.round(Number(montoObjetivo || 0))) };
+  const jugParte = obtenerJugadoresPartePagoDisponibles(clubOfertante).find((x) => String(x.id) === ppId) || null;
+  if (!jugParte) return { jugParte: null, condParte: null, efectivoNeto: Math.max(0, Math.round(Number(montoObjetivo || 0))) };
+  const calc = calcularTasacionPartePago(jugParte, clubReceptor, { esCpu, montoObjetivo });
+  return {
+    jugParte,
+    efectivoNeto: calc.efectivoNeto,
+    condParte: {
+      parte_pago_jugador_id: jugParte.id,
+      parte_pago_jugador_nombre: jugParte.nombre,
+      parte_pago_valor: calc.tasacionAceptada,
+      parte_pago_factor: calc.factor,
+      efectivo_neto: calc.efectivoNeto,
+    },
+    calc,
+  };
+}
+
+function enlazarSelectorPartePago(prefix, clubOfertante, clubReceptor, getMonto, { esCpu = false } = {}) {
+  const sel = document.getElementById(`sel-pp-${prefix}`);
+  const lbl = document.getElementById(`lbl-pp-resumen-${prefix}`);
+  if (!sel || !lbl) return;
+  const refrescar = () => {
+    const det = leerDetallePartePago(prefix, clubOfertante, clubReceptor, getMonto(), { esCpu });
+    if (!det.jugParte) {
+      lbl.innerHTML = 'Sin jugador en parte de pago: 100% efectivo.';
+    } else {
+      lbl.innerHTML = `Tasación aceptada: <strong class="text-emerald-300">${formatoDinero(det.calc.tasacionAceptada)}</strong> · ${esc(det.calc.motivo)} · Efectivo neto: <strong class="text-white">${formatoDinero(det.calc.efectivoNeto)}</strong>${esCpu ? ' (mín. 25% efectivo)' : ''}`;
+    }
+  };
+  sel.onchange = refrescar;
+  refrescar();
+  return refrescar;
 }
 
 function tieneSaldoParaOferta(club, montoTotal, opts = {}) {
@@ -14761,6 +14960,13 @@ function compactarConfigCompeticiones(cfgRaw, temporadaActual = null, clubesList
       actualizado_jornada: Number(cfg.torneo_reserva.actualizado_jornada || 0),
       tablas_compactas,
     };
+  }
+
+  // 9. Preservar intacta cualquier clave de convenios, filiales o mecenas sin recortar ni descartar
+  for (const [kConv, vConv] of Object.entries(cfgRaw)) {
+    if (vConv !== undefined && /(convenio|filial|mecenas|afiliado)/i.test(kConv)) {
+      cfg[kConv] = vConv;
+    }
   }
 
   return cfg;
@@ -26563,6 +26769,166 @@ async function responderOfertaDt(aceptar) {
   }
 }
 
+async function ejecutarMercadoRotativoIA(salaId, siguienteJornada, clubes, jugadores, ofertasExistentes, competiciones = [], cfgRef = null) {
+  if (!salaId || !Array.isArray(clubes) || !Array.isArray(jugadores)) return { operaciones: 0, juvenilesCreados: 0 };
+  const cfg = cfgRef && typeof cfgRef === 'object' ? cfgRef : (state.sala?.config_competiciones || {});
+  const cpuClubes = clubes.filter((c) => c && !c.es_humano && c.pais === 'Argentina');
+  if (cpuClubes.length === 0) return { operaciones: 0, juvenilesCreados: 0 };
+
+  const porLiga = new Map();
+  for (const c of cpuClubes) {
+    const lk = String(c.liga_id || 'OTRA');
+    if (!porLiga.has(lk)) porLiga.set(lk, []);
+    porLiga.get(lk).push(c);
+  }
+  const ligasKeys = Array.from(porLiga.keys());
+  const ordenIntercalado = [];
+  let maxLen = 0;
+  for (const arr of porLiga.values()) if (arr.length > maxLen) maxLen = arr.length;
+  for (let i = 0; i < maxLen; i++) {
+    for (const lk of ligasKeys) {
+      const arr = porLiga.get(lk);
+      if (arr && arr[i]) ordenIntercalado.push(arr[i]);
+    }
+  }
+
+  const cursorIni = Math.max(0, Number(cfg.ia_cursor_clubes || 0)) % ordenIntercalado.length;
+  const BATCH_SIZE = Math.min(6, ordenIntercalado.length);
+  const tanda = [];
+  for (let i = 0; i < BATCH_SIZE; i++) {
+    tanda.push(ordenIntercalado[(cursorIni + i) % ordenIntercalado.length]);
+  }
+  cfg.ia_cursor_clubes = (cursorIni + BATCH_SIZE) % ordenIntercalado.length;
+
+  const ventasRecientes = cfg.ia_ventas_recientes && typeof cfg.ia_ventas_recientes === 'object' ? cfg.ia_ventas_recientes : {};
+  const updClubes = [];
+  const updJugadores = [];
+  const nuevosCanteranos = [];
+  const clubPorId = new Map(clubes.map((c) => [String(c.id), c]));
+  let operaciones = 0;
+
+  for (const club of tanda) {
+    const plantel = jugadores.filter((j) => j && !j.retirado && String(j.club_id) === String(club.id));
+    const arqs = plantel.filter((j) => normalizarSectorPartePago(j.posicion) === 'POR');
+    const disp = calcularPresupuestoDisponible(club, { ofertas: ofertasExistentes });
+
+    if (plantel.length <= MIN_PLANTEL_ACTIVO_IA && disp < 200000) {
+      const dorsUsados = new Set(plantel.map((j) => Number(j.dorsal || 0)));
+      const nextDorsal = () => { let d = 25; while (dorsUsados.has(d)) d++; dorsUsados.add(d); return d; };
+      const posFalta1 = arqs.length < MIN_ARQUEROS_IA ? 'POR' : 'DEF';
+      const posFalta2 = arqs.length < 1 ? 'POR' : 'MED';
+      const mediaCat = clampNum(Math.round(Number(club.reputacion || 65) - 6), 52, 74);
+      for (const pCant of [posFalta1, posFalta2]) {
+        const cant = generarCanterano(salaId, club.id, pCant, nextDorsal(), club.pais || 'Argentina');
+        cant.edad = Math.min(19, Math.max(16, Number(cant.edad || 18)));
+        cant.media = clampNum(mediaCat - 2 + Math.floor(Math.random() * 5), 50, 74);
+        cant.potencial = Math.min(92, cant.media + 10 + Math.floor(Math.random() * 8));
+        cant.valor = calcularValorJugador(cant.media, cant.edad);
+        cant.salario = calcularSalarioEsperado(cant.media, cant.edad);
+        jugadores.push(cant);
+        nuevosCanteranos.push(cant);
+      }
+      continue;
+    }
+
+    let sectorObj = null;
+    if (arqs.length < MIN_ARQUEROS_IA) {
+      sectorObj = 'POR';
+    } else if (plantel.length < 20 || (plantel.length <= 22 && disp >= 250000)) {
+      const sectores = ['POR', 'DEF', 'MED', 'DEL'];
+      let peorScore = Infinity;
+      for (const sec of sectores) {
+        const grupo = plantel.filter((j) => normalizarSectorPartePago(j.posicion) === sec);
+        const minS = MIN_POR_SECTOR_PLANTEL[sec] || 4;
+        const medS = grupo.length > 0 ? grupo.reduce((s, j) => s + Number(j.media || 60), 0) / grupo.length : 45;
+        const score = medS + Math.max(0, grupo.length - minS) * 3 - (grupo.length < minS ? 12 : 0);
+        if (score < peorScore) {
+          peorScore = score;
+          sectorObj = sec;
+        }
+      }
+    }
+    if (!sectorObj || disp < 150000) continue;
+
+    const reinv = ventasRecientes[club.id] && ventasRecientes[club.id].sector === sectorObj
+      ? Math.round(Number(ventasRecientes[club.id].monto || 0) * 0.6)
+      : 0;
+    const topeGasto = Math.min(disp, Math.max(Math.round(disp * 0.75), reinv));
+
+    const lineaAct = plantel.filter((j) => normalizarSectorPartePago(j.posicion) === sectorObj);
+    const edadPromLinea = lineaAct.length > 0 ? lineaAct.reduce((s, j) => s + Number(j.edad || 24), 0) / lineaAct.length : 25;
+    const mediaTitularLinea = lineaAct.length > 0
+      ? lineaAct.slice().sort((a, b) => Number(b.media || 60) - Number(a.media || 60)).slice(0, Math.max(1, Math.min(3, lineaAct.length)))
+          .reduce((s, j) => s + Number(j.media || 60), 0) / Math.max(1, Math.min(3, lineaAct.length))
+      : 62;
+    const buscaExperimento = edadPromLinea < 23.5 || (lineaAct.length > 0 && mediaTitularLinea < Number(club.reputacion || 68) - 4);
+    const esClubGrande = Number(club.reputacion || 65) >= 78;
+
+    const candidatos = jugadores.filter((j) => {
+      if (!j || j.retirado || String(j.club_id) === String(club.id)) return false;
+      if (normalizarSectorPartePago(j.posicion) !== sectorObj) return false;
+      const orig = j.club_id ? clubPorId.get(String(j.club_id)) : null;
+      if (orig && orig.es_humano) return false;
+      if (orig) {
+        const plOrig = jugadores.filter((x) => x && !x.retirado && String(x.club_id) === String(orig.id));
+        if (plOrig.length <= MIN_PLANTEL_ACTIVO_IA) return false;
+        if (sectorObj === 'POR' && plOrig.filter((x) => normalizarSectorPartePago(x.posicion) === 'POR').length <= MIN_ARQUEROS_IA) return false;
+      }
+      const val = Number(j.valor || calcularValorJugador(j.media, j.edad));
+      if (orig && val > topeGasto) return false;
+      const edad = Number(j.edad || 24);
+      const med = Number(j.media || 60);
+      const pot = Number(j.potencial || med);
+      const cto = Number(j.anios_contrato ?? 2);
+      if (buscaExperimento) {
+        return edad >= 29 && edad <= 34 && med >= mediaTitularLinea && (!orig || cto <= 2);
+      }
+      return (edad >= 18 && edad <= 23 && pot >= med + 5) || (esClubGrande && edad >= 22 && edad <= 28 && med >= mediaTitularLinea);
+    });
+    if (candidatos.length === 0) continue;
+
+    candidatos.sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
+    const elegido = candidatos[0];
+    const origen = elegido.club_id ? clubPorId.get(String(elegido.club_id)) : null;
+    const costo = origen ? Math.max(100000, Math.round(Number(elegido.valor || calcularValorJugador(elegido.media, elegido.edad)))) : 0;
+    if (costo > disp) continue;
+
+    const dorsales = new Set(plantel.map((j) => Number(j.dorsal || 0)));
+    let dNew = Math.max(1, Number(elegido.dorsal || 19));
+    while (dorsales.has(dNew)) dNew++;
+    elegido.club_id = club.id;
+    elegido.titular = false;
+    elegido.en_mercado = false;
+    elegido.dorsal = dNew;
+    updJugadores.push({ id: elegido.id, club_id: club.id, titular: false, en_mercado: false, dorsal: dNew });
+    if (costo > 0) {
+      club.presupuesto = Math.round(Number(club.presupuesto || 0) - costo);
+      updClubes.push({ id: club.id, presupuesto: club.presupuesto });
+      if (origen) {
+        origen.presupuesto = Math.round(Number(origen.presupuesto || 0) + costo);
+        updClubes.push({ id: origen.id, presupuesto: origen.presupuesto });
+        ventasRecientes[origen.id] = { sector: sectorObj, monto: costo, jornada: siguienteJornada };
+      }
+    }
+    operaciones += 1;
+  }
+
+  cfg.ia_ventas_recientes = ventasRecientes;
+  if (nuevosCanteranos.length > 0) {
+    await db.insertar('jugadores', nuevosCanteranos).catch(() => {});
+  }
+  if (updJugadores.length > 0) {
+    await db.actualizarLote('jugadores', updJugadores).catch(() => {});
+  }
+  if (updClubes.length > 0) {
+    await db.actualizarLote('clubes', updClubes).catch(() => {});
+  }
+  if (state.sala?.id) {
+    await db.actualizarPorId('salas', salaId, { config_competiciones: compactarConfigCompeticiones(cfg, state.sala.temporada_actual, clubes) }, null, null, { returning: 'minimal' }).catch(() => {});
+  }
+  return { operaciones, juvenilesCreados: nuevosCanteranos.length };
+}
+
 async function generarOfertasEspontaneasMercado(salaId, siguienteJornada, clubes, jugadores, ofertasExistentes, notifs = []) {
   if (!salaId || siguienteJornada < 2) return;
   const clubesHumanos = clubes.filter((c) => c.es_humano);
@@ -28825,7 +29191,11 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
       }
 
       const cajaActual = presupuestos.get(buyer.id) || 0;
-      const montoPago = Math.max(0, Number(o.monto_oferta || 0));
+      const condPPRes = o.condiciones && o.condiciones.parte_pago_jugador_id ? o.condiciones : null;
+      const montoPago = condPPRes && condPPRes.efectivo_neto != null
+        ? Math.max(0, Number(condPPRes.efectivo_neto))
+        : Math.max(0, Number(o.monto_oferta || 0));
+      const montoTotalBruto = Math.max(montoPago, Number(o.monto_oferta || montoPago));
       if (cajaActual < montoPago) {
         updatesOfertas.push({ id: o.id, estado: 'RECHAZADA', mensaje: 'Presupuesto insuficiente al cierre de fecha' });
         continue;
@@ -28932,8 +29302,15 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
       if (tipo === 'CPU') {
         const jug = jugMap.get(o.jugador_id);
         const origen = jug?.club_id ? clubMap.get(jug.club_id) : null;
-        if (!jug || !origen || origen.es_humano || (conteoPlantilla.get(origen.id) || 0) <= 11) {
-          updatesOfertas.push({ id: o.id, estado: 'RECHAZADA', mensaje: 'El jugador ya no está disponible en ese club' });
+        const jugPP = condPPRes ? jugMap.get(condPPRes.parte_pago_jugador_id) : null;
+        const origPl = (mundo.jugadores || []).filter((x) => x && !x.retirado && x.club_id === origen?.id);
+        const arqsOrigR = origPl.filter((x) => normalizarSectorPartePago(x.posicion) === 'POR').length;
+        const saleArqR = jug && normalizarSectorPartePago(jug.posicion) === 'POR';
+        const entraArqR = jugPP && normalizarSectorPartePago(jugPP.posicion) === 'POR';
+        const quedaPlR = (conteoPlantilla.get(origen?.id) || origPl.length) - 1 + (jugPP && String(jugPP.club_id) === String(buyer.id) ? 1 : 0);
+        const quedaArqR = arqsOrigR - (saleArqR ? 1 : 0) + (entraArqR ? 1 : 0);
+        if (!jug || !origen || origen.es_humano || quedaPlR < MIN_PLANTEL_ACTIVO_IA || quedaArqR < MIN_ARQUEROS_IA) {
+          updatesOfertas.push({ id: o.id, estado: 'RECHAZADA', mensaje: 'El club vendedor debe mantener 18 jugadores y 2 ARQ' });
           continue;
         }
         const rep = evaluarReputacionFichaje(buyer, jug, { clubOrigen: origen });
@@ -28955,7 +29332,7 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
         const descFilialCpu = calcularDescuentoFilialCompra(buyer, { clubOrigen: origen });
         const reservaMin = Math.max(100000, Math.round((reservaSinDesc * descFilialCpu.factor) / 50000) * 50000);
         const repJugCpu = obtenerRepresentanteEntidad(jug, 'JUGADOR');
-        if (montoPago < reservaMin) {
+        if (montoTotalBruto < reservaMin) {
           registrarAfinidadRepEnUpdate(buyer, repJugCpu.id, -2);
           updatesOfertas.push({
             id: o.id,
@@ -29035,7 +29412,24 @@ async function resolverOfertasMercadoEnJornada(siguienteJornada, recargarNotifs 
           if (effCpu.esClasicoRival || effCpu.cumplioExDt) {
             updatesClubesMap.set(buyer.id, { ...prevBuyerUpd, directiva_presidente: effCpu.dir });
           }
-          updatesOfertas.push({ id: o.id, estado: 'CONCRETADA', mensaje: `Mejor postor · Incorporado como ${nombreFinal}` });
+          // Intercambio idempotente del jugador en parte de pago (titular: false)
+          if (jugPP && String(jugPP.club_id) === String(buyer.id)) {
+            const dPP = buscarDorsalLibre(origen.id, jugPP.dorsal || 18);
+            jugPP.club_id = origen.id;
+            jugPP.titular = false;
+            jugPP.en_mercado = false;
+            updatesJugadores.push({
+              id: jugPP.id,
+              club_id: origen.id,
+              titular: false,
+              en_mercado: false,
+              pedir_continuidad: false,
+              dorsal: dPP,
+            });
+            conteoPlantilla.set(buyer.id, (conteoPlantilla.get(buyer.id) || 1) - 1);
+            conteoPlantilla.set(origen.id, (conteoPlantilla.get(origen.id) || 0) + 1);
+          }
+          updatesOfertas.push({ id: o.id, estado: 'CONCRETADA', mensaje: `Mejor postor · Incorporado como ${nombreFinal}${jugPP ? ` (+ ${jugPP.nombre} en parte de pago · ef. ${formatoDinero(montoPago)})` : ''}` });
           if (buyer.id === state.miClubId) {
             recargarNotifs.push(
               effCpu.esClasicoRival
@@ -31683,6 +32077,17 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     const hayOfertasAceptadasPost = Array.isArray(mundoPost.ofertas) && mundoPost.ofertas.some((o) =>
       esOfertaPendienteDeIncorporar(o) && !(mundoPost.sala?.config_competiciones?.condiciones_contrato_ofertas?.[o.id]?.incorporado === true)
     );
+    if (vPost.abierta || siguienteJornada <= 2) {
+      await ejecutarMercadoRotativoIA(
+        state.sala.id,
+        siguienteJornada,
+        mundoPost.clubes,
+        mundoPost.jugadores,
+        mundoPost.ofertas,
+        mundoPost.competiciones,
+        mundoPost.sala?.config_competiciones
+      ).catch(() => {});
+    }
     if (
       obtenerTraspasosPendientesSala(mundoPost.sala).length > 0 ||
       obtenerPrecontratosSala(mundoPost.sala).length > 0 ||
@@ -34672,6 +35077,10 @@ function abrirModalConcretarCompra({ jugadorId, clubOrigenId = null, precio, ofe
       Math.round((montoFinal * 1.5) / 50000) * 50000
     );
 
+    const ofActConcretar = ofertaId ? state.ofertas.find((o) => o.id === ofertaId) : null;
+    const condPPConc = ofActConcretar?.condiciones?.parte_pago_jugador_id ? ofActConcretar.condiciones : null;
+    const jugPPConc = condPPConc ? state.jugadores.find((j) => String(j.id) === String(condPPConc.parte_pago_jugador_id)) : null;
+    const efectivoNetoConc = condPPConc && condPPConc.efectivo_neto != null ? Math.max(0, Number(condPPConc.efectivo_neto)) : montoFinal;
     const updatesClubes = [];
     const dirDest = obtenerDirectivaPresidente(club);
     let dirDestActualizada = PERSONALIDADES[nuevaPers] && ejecucionInmediata
@@ -34689,7 +35098,7 @@ function abrirModalConcretarCompra({ jugadorId, clubOrigenId = null, precio, ofe
     if (montoFinal > 0 || (PERSONALIDADES[nuevaPers] && ejecucionInmediata) || avisoClasicoResistido) {
       updatesClubes.push({
         id: club.id,
-        presupuesto: club.presupuesto - montoFinal,
+        presupuesto: club.presupuesto - efectivoNetoConc,
         ...(ejecucionInmediata ? { directiva_presidente: dirDestActualizada } : {}),
       });
     }
@@ -34759,7 +35168,17 @@ function abrirModalConcretarCompra({ jugadorId, clubOrigenId = null, precio, ofe
         minutos_temporada: 0,
         ...(PERSONALIDADES[nuevaPers] ? { personalidad: nuevaPers } : {}),
         clausula_rescision: nuevaClausula,
-      });
+      }, state.sala.id, null, { returning: 'minimal' });
+      if (jugPPConc && clubOrigen && String(jugPPConc.club_id) === String(club.id)) {
+        await db.actualizarPorId('jugadores', jugPPConc.id, {
+          club_id: clubOrigen.id,
+          titular: false,
+          en_mercado: false,
+          pedir_continuidad: false,
+        }, state.sala.id, null, { returning: 'minimal' });
+        jugPPConc.club_id = clubOrigen.id;
+        jugPPConc.titular = false;
+      }
     } else {
       await programarTraspasoVentana(state.sala.id, {
         tipo: 'JUGADOR',
@@ -34953,6 +35372,8 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
         </div>
       </div>
 
+      ${renderSelectorPartePagoHTML('cpu', miClub, clubOrigen, Math.max(100000, miPuja?.monto_oferta || sugerido), { esCpu: true, selectedId: miPuja?.condiciones?.parte_pago_jugador_id || '' })}
+
       <div id="cpu-prob-meter">
         ${renderHtmlMedidorProbabilidad(
           calcularProbabilidadAcuerdo({
@@ -35010,7 +35431,8 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
       );
     }
   };
-  if (inpCpuOferta) inpCpuOferta.oninput = actualizarMeterCpu;
+  const refrescarPpCpu = enlazarSelectorPartePago('cpu', miClub, clubOrigen, () => Number(inpCpuOferta?.value || 0), { esCpu: true });
+  if (inpCpuOferta) inpCpuOferta.oninput = () => { actualizarMeterCpu(); if (refrescarPpCpu) refrescarPpCpu(); };
   document.querySelectorAll('.btn-preset-cpu').forEach((b) => {
     b.onclick = () => {
       document.getElementById('inp-oferta-cpu').value = Math.min(Math.max(0, disponible), Number(b.dataset.monto));
@@ -35032,13 +35454,15 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
       esRenovacion: false,
       seedExtra: `cpu_${miPuja ? 'upd' : 'new'}`,
     });
+    const ppCpu = leerDetallePartePago('cpu', miClub, clubOrigen, monto, { esCpu: true });
     const primaCpu = Math.max(0, Number(condCpu.incentivos?.prima || condCpu.incentivos?.primaFichaje || 0));
-    const chkSaldoCpu = tieneSaldoParaOferta(miClub, monto + primaCpu, { excluirOfertaId: miPuja?.id || null });
+    const efectivoRequeridoCpu = ppCpu.efectivoNeto + primaCpu;
+    const chkSaldoCpu = tieneSaldoParaOferta(miClub, efectivoRequeridoCpu, { excluirOfertaId: miPuja?.id || null });
     if (monto <= 0 || !chkSaldoCpu.ok) {
       toast(
         monto <= 0
           ? 'Ingresa un monto de oferta válido.'
-          : `Saldo insuficiente: necesitás ${formatoDinero(chkSaldoCpu.requerido)} (oferta + prima) y tenés ${formatoDinero(chkSaldoCpu.disponible)} disponibles.`,
+          : `Saldo insuficiente: necesitás ${formatoDinero(chkSaldoCpu.requerido)} en efectivo neto (+ prima) y tenés ${formatoDinero(chkSaldoCpu.disponible)} disponibles.`,
         'error'
       );
       return;
@@ -35072,7 +35496,8 @@ function abrirModalNegociacionCPU(jugRaw, clubOrigen, miClub) {
             estado: 'PENDIENTE',
             jornada_creada: jornadaActual,
             jornada_expira: jornadaActual + 1,
-            mensaje: `Oferta a ${clubOrigen.nombre} (${formatoDinero(monto)} · ${obtenerLabelRolPrometido(condCpu.rolPrometido)})`,
+            ...(ppCpu.condParte ? { condiciones: ppCpu.condParte } : {}),
+            mensaje: `Oferta a ${clubOrigen.nombre} (${formatoDinero(monto)}${ppCpu.jugParte ? ` + ${ppCpu.jugParte.nombre} · ef. ${formatoDinero(ppCpu.efectivoNeto)}` : ''} · ${obtenerLabelRolPrometido(condCpu.rolPrometido)})`,
             created_at: new Date().toISOString(),
           },
           { idPreferido: miPuja?.id || null, claveIdempotencia: claveIdem }
@@ -35191,6 +35616,8 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
         />
       </div>
 
+      ${renderSelectorPartePagoHTML('hum', miClub, clubOrigen, Math.min(Math.max(Math.round(jug.valor * 0.5), disponible), pisoMinimo), { esCpu: false, selectedId: miPujaPendiente?.condiciones?.parte_pago_jugador_id || '' })}
+
       <div id="hum-prob-meter">
         ${renderHtmlMedidorProbabilidad(
           calcularProbabilidadAcuerdo({
@@ -35216,6 +35643,7 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
   document.getElementById('cerrar-modal-puja').onclick = cerrarModal;
   document.getElementById('btn-cancel-puja').onclick = cerrarModal;
   const inpPujaHum = document.getElementById('inp-puja-humana');
+  const refrescarPpHum = enlazarSelectorPartePago('hum', miClub, clubOrigen, () => Number(inpPujaHum?.value || 0), { esCpu: false });
   if (inpPujaHum) {
     inpPujaHum.oninput = () => {
       const m = document.getElementById('hum-prob-meter');
@@ -35224,18 +35652,20 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
           calcularProbabilidadAcuerdo({ tipo: 'HUMANO', jug, clubOrigen, miClub, monto: Number(inpPujaHum.value || 0) })
         );
       }
+      if (refrescarPpHum) refrescarPpHum();
     };
   }
   const btnEnviarPuja = document.getElementById('btn-enviar-puja');
   btnEnviarPuja.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-puja-humana').value || 0));
     const mensaje = document.getElementById('inp-puja-msg').value.trim() || 'Oferta formal';
-    const chkSaldoPuja = tieneSaldoParaOferta(miClub, monto, { excluirOfertaId: miPujaPendiente?.id || null });
+    const ppHum = leerDetallePartePago('hum', miClub, clubOrigen, monto, { esCpu: false });
+    const chkSaldoPuja = tieneSaldoParaOferta(miClub, ppHum.efectivoNeto, { excluirOfertaId: miPujaPendiente?.id || null });
     if (monto < jug.valor * 0.5 || !chkSaldoPuja.ok) {
       toast(
         monto < jug.valor * 0.5
           ? 'Ingresa un monto válido (al menos 50% del valor del jugador).'
-          : `Saldo insuficiente: necesitás ${formatoDinero(chkSaldoPuja.requerido)} y tenés ${formatoDinero(chkSaldoPuja.disponible)} disponibles.`,
+          : `Saldo insuficiente: necesitás ${formatoDinero(chkSaldoPuja.requerido)} en efectivo neto y tenés ${formatoDinero(chkSaldoPuja.disponible)} disponibles.`,
         'error'
       );
       return;
@@ -35267,7 +35697,8 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
             estado: 'PENDIENTE',
             jornada_creada: jornadaActual,
             jornada_expira: jornadaActual + 2,
-            mensaje,
+            ...(ppHum.condParte ? { condiciones: ppHum.condParte } : {}),
+            mensaje: ppHum.jugParte ? `${mensaje} (+ ${ppHum.jugParte.nombre} en parte de pago · ef. ${formatoDinero(ppHum.efectivoNeto)})` : mensaje,
             created_at: new Date().toISOString(),
           },
           { idPreferido: miPujaPendiente?.id || null, claveIdempotencia: claveIdem }
@@ -35282,7 +35713,7 @@ function abrirModalPujaHumana(jug, clubOrigen, miClub) {
   };
 }
 
-async function responderOfertaRecibida(ofertaId, accion, { montoContraoferta = null, mensajeExtra = '' } = {}) {
+async function responderOfertaRecibida(ofertaId, accion, { montoContraoferta = null, mensajeExtra = '', condicionesExtra = null } = {}) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
   const oferta = state.ofertas.find((o) => o.id === ofertaId);
   if (!club || !oferta) return;
@@ -35492,8 +35923,20 @@ async function responderOfertaRecibida(ofertaId, accion, { montoContraoferta = n
     }
 
     const plantillaOrig = state.jugadores.filter((j) => j.club_id === oferta.club_origen_id && !j.retirado);
-    if (plantillaOrig.length <= 11) {
-      toast('El club vendedor debe conservar al menos 11 futbolistas.', 'error');
+    const jugSaleRef = state.jugadores.find((j) => j.id === oferta.jugador_id);
+    const condParteOf = oferta.condiciones?.parte_pago_jugador_id ? oferta.condiciones : null;
+    const jugEntraParte = condParteOf ? state.jugadores.find((j) => String(j.id) === String(condParteOf.parte_pago_jugador_id)) : null;
+    const arqsOrig = plantillaOrig.filter((j) => normalizarSectorPartePago(j.posicion) === 'POR').length;
+    const saleEsArq = jugSaleRef && normalizarSectorPartePago(jugSaleRef.posicion) === 'POR';
+    const entraEsArq = jugEntraParte && normalizarSectorPartePago(jugEntraParte.posicion) === 'POR';
+    const quedaPlantel = plantillaOrig.length - 1 + (jugEntraParte ? 1 : 0);
+    const quedaArqs = arqsOrig - (saleEsArq ? 1 : 0) + (entraEsArq ? 1 : 0);
+    if (quedaPlantel < MIN_PLANTEL_ACTIVO_IA) {
+      toast(`El club vendedor debe conservar al menos ${MIN_PLANTEL_ACTIVO_IA} futbolistas activos (podés compensar con un jugador en parte de pago).`, 'error');
+      return;
+    }
+    if (quedaArqs < MIN_ARQUEROS_IA) {
+      toast(`El club vendedor debe conservar al menos ${MIN_ARQUEROS_IA} arqueros (ARQ).`, 'error');
       return;
     }
     if (esCompradorCpu) {
@@ -35567,14 +36010,16 @@ async function responderOfertaRecibida(ofertaId, accion, { montoContraoferta = n
       }
       return;
     }
+    const condContraUpd = condicionesExtra ? { ...(oferta.condiciones || {}), ...condicionesExtra } : oferta.condiciones;
     await db.actualizarPorId('ofertas_mercado', oferta.id, {
       monto_oferta: nuevoMonto,
       contraoferta_monto: nuevoMonto,
       ultimo_emisor_club_id: club.id,
       estado: 'CONTRAOFERTA',
       jornada_expira: jornadaActual + 2,
+      ...(condContraUpd ? { condiciones: condContraUpd } : {}),
       mensaje: mensajeExtra || `Contraoferta por ${formatoDinero(nuevoMonto)} (expira J${jornadaActual + 2})`,
-    });
+    }, state.sala.id, null, { returning: 'minimal' });
     await abrirSala(state.sala.id);
     toast(`Contraoferta de ${formatoDinero(nuevoMonto)} enviada (válida hasta J${jornadaActual + 2}).`);
   }
@@ -35630,6 +36075,7 @@ function abrirModalContraoferta(ofertaId) {
           value="${sugerido}"
           class="w-full min-h-[44px] px-3.5 rounded-xl bg-canvas border border-white/15 font-mono text-sm text-white focus:outline-none focus:border-emerald-500"
         />
+        ${soyPagador ? renderSelectorPartePagoHTML('contra', club, otroClub, sugerido, { esCpu: Boolean(otroClub && !otroClub.es_humano), selectedId: oferta.condiciones?.parte_pago_jugador_id || '' }) : ''}
         <input
           id="inp-contra-msg"
           type="text"
@@ -35651,12 +36097,20 @@ function abrirModalContraoferta(ofertaId) {
   abrirModal(html);
   document.getElementById('cerrar-modal-contra').onclick = cerrarModal;
   document.getElementById('btn-cancel-contra').onclick = cerrarModal;
+  const inpContraM = document.getElementById('inp-contra-monto');
+  const refrescarPpContra = soyPagador
+    ? enlazarSelectorPartePago('contra', club, otroClub, () => Number(inpContraM?.value || 0), { esCpu: Boolean(otroClub && !otroClub.es_humano) })
+    : null;
+  if (inpContraM && refrescarPpContra) inpContraM.oninput = refrescarPpContra;
   const btnEnviarContra = document.getElementById('btn-enviar-contra');
   btnEnviarContra.onclick = async () => {
     const monto = Math.round(Number(document.getElementById('inp-contra-monto').value || 0));
     const msg = document.getElementById('inp-contra-msg').value.trim();
-    if (soyPagador && monto > disponible) {
-      toast('No tienes suficiente presupuesto disponible para esa contraoferta.', 'error');
+    const ppContra = soyPagador
+      ? leerDetallePartePago('contra', club, otroClub, monto, { esCpu: Boolean(otroClub && !otroClub.es_humano) })
+      : { jugParte: null, condParte: null, efectivoNeto: monto };
+    if (soyPagador && ppContra.efectivoNeto > disponible) {
+      toast(`No tienes suficiente presupuesto disponible para cubrir ${formatoDinero(ppContra.efectivoNeto)} en efectivo neto.`, 'error');
       return;
     }
     const formScope = `contra_${oferta.id}`;
@@ -35664,7 +36118,7 @@ function abrirModalContraoferta(ofertaId) {
       btnEnviarContra,
       'Enviar Contraoferta',
       async () => {
-        await responderOfertaRecibida(oferta.id, 'CONTRAOFERTA', { montoContraoferta: monto, mensajeExtra: msg });
+        await responderOfertaRecibida(oferta.id, 'CONTRAOFERTA', { montoContraoferta: monto, mensajeExtra: msg, condicionesExtra: ppContra.condParte });
         return true;
       },
       { formScope }
