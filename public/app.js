@@ -717,8 +717,110 @@ function generarYActualizarTorneoReserva({
   };
 }
 
+function simularFechaReservaLigera({ clubes = [], jugadores = [], competiciones = [], cfgPrev = {}, jornada = 1 } = {}) {
+  const compPorId = new Map((competiciones || []).map((c) => [c.id, c]));
+  const prevCompact = cfgPrev?.torneo_reserva?.tablas_compactas || {};
+  const mapPrev = {};
+  for (const divK of ['PRIMERA', 'PRIMERA_NACIONAL', 'PRIMERA_B_FEDERAL']) {
+    mapPrev[divK] = new Map();
+    if (Array.isArray(prevCompact[divK])) {
+      for (const tup of prevCompact[divK]) {
+        if (Array.isArray(tup) && tup.length >= 4) {
+          mapPrev[divK].set(String(tup[0]), [String(tup[0]), Number(tup[1] || 0), Number(tup[2] || 0), Number(tup[3] || 0)]);
+        }
+      }
+    } else if (Array.isArray(cfgPrev?.torneo_reserva?.divisiones?.[divK])) {
+      for (const r of cfgPrev.torneo_reserva.divisiones[divK]) {
+        if (r && r.nombre) {
+          mapPrev[divK].set(String(r.nombre), [String(r.nombre), Number(r.pts || 0), Number(r.pj || 0), Number(r.dg || 0)]);
+        }
+      }
+    }
+  }
+  const jugadoresUpd = [];
+  const clubesArg = (clubes || []).filter((c) => c && (c.pais === 'Argentina' || c.es_humano));
+  for (const club of clubesArg) {
+    const comp = compPorId.get(club.liga_id);
+    const codLiga = comp ? obtenerCodigoCompeticion(comp) : '';
+    const divKey = esCodigoPrimeraDivision(codLiga) ? 'PRIMERA' : codLiga === 'PRIMERA_NACIONAL' ? 'PRIMERA_NACIONAL' : 'PRIMERA_B_FEDERAL';
+    const reservaJug = (jugadores || []).filter((j) => j && j.club_id === club.id && !j.retirado && esGrupoReserva(j, club));
+    const fuerza = reservaJug.length > 0
+      ? reservaJug.reduce((s, j) => s + Number(j.media || 60), 0) / reservaJug.length
+      : Math.max(52, Number(club.media_general || 62) - 9);
+    const roll = Math.random() + (fuerza - 60) * 0.015;
+    const ptsDelta = roll > 0.62 ? 3 : roll > 0.34 ? 1 : 0;
+    const dgDelta = ptsDelta === 3 ? (Math.random() < 0.4 ? 2 : 1) : ptsDelta === 1 ? 0 : (Math.random() < 0.35 ? -2 : -1);
+    const prevTup = mapPrev[divKey].get(club.nombre) || [club.nombre, 0, 0, 0];
+    mapPrev[divKey].set(club.nombre, [club.nombre, prevTup[1] + ptsDelta, prevTup[2] + 1, prevTup[3] + dgDelta]);
+
+    if (club.es_humano && reservaJug.length > 0) {
+      let golesEquipo = ptsDelta === 3 ? (1 + (Math.random() < 0.45 ? 1 : 0)) : ptsDelta === 1 ? (Math.random() < 0.55 ? 1 : 0) : (Math.random() < 0.25 ? 1 : 0);
+      for (let i = 0; i < reservaJug.length; i++) {
+        const j = reservaJug[i];
+        const attr = j.atributos && typeof j.atributos === 'object' ? { ...j.atributos } : {};
+        const pj = Number(attr.res_pj || 0) + 1;
+        let gSum = Number(attr.res_goles || 0);
+        if (golesEquipo > 0 && (j.posicion === 'DEL' || j.posicion === 'MED' || i === reservaJug.length - 1)) {
+          gSum += 1;
+          golesEquipo -= 1;
+        }
+        const xpGain = Number(j.edad || 22) <= 22 ? Math.round(14 + Math.random() * 14) : 8;
+        let xp = Number(attr.res_xp || 0) + xpGain;
+        const prevMedia = Number(j.media || 60);
+        let mediaNueva = prevMedia;
+        if (xp >= 100) {
+          xp -= 100;
+          if (Number(j.edad || 22) <= 22 && mediaNueva < Number(j.potencial || 85)) {
+            mediaNueva = Math.min(Number(j.potencial || 85), mediaNueva + 1);
+            j.media = mediaNueva;
+          }
+        }
+        attr.res_pj = pj;
+        attr.res_goles = gSum;
+        attr.res_xp = clampNum(xp, 0, 99);
+        j.atributos = attr;
+        jugadoresUpd.push({ id: j.id, atributos: attr, ...(mediaNueva !== prevMedia ? { media: mediaNueva } : {}) });
+      }
+    }
+  }
+  const tablas_compactas = {};
+  for (const divK of ['PRIMERA', 'PRIMERA_NACIONAL', 'PRIMERA_B_FEDERAL']) {
+    tablas_compactas[divK] = Array.from(mapPrev[divK].values())
+      .sort((a, b) => b[1] - a[1] || b[3] - a[3] || a[0].localeCompare(b[0]))
+      .map((t) => [t[0], t[1], t[2], t[3]]);
+  }
+  return {
+    torneo_reserva: {
+      modo: 'LIVIANA',
+      actualizado_jornada: Number(jornada || 1),
+      tablas_compactas,
+    },
+    jugadoresUpd,
+  };
+}
+
 function obtenerEstadoTorneoReserva(sala = state.sala) {
   const est = sala?.config_competiciones?.torneo_reserva;
+  if (est && est.tablas_compactas && typeof est.tablas_compactas === 'object') {
+    const clubPorNom = new Map((state.clubes || []).map((c) => [c.nombre, c]));
+    const divisiones = {};
+    for (const k of ['PRIMERA', 'PRIMERA_NACIONAL', 'PRIMERA_B_FEDERAL']) {
+      const tups = Array.isArray(est.tablas_compactas[k]) ? est.tablas_compactas[k] : [];
+      divisiones[k] = tups.map((t) => {
+        const nom = String(t[0] || '');
+        const cl = clubPorNom.get(nom);
+        return {
+          club_id: cl?.id || '',
+          nombre: nom,
+          es_humano: Boolean(cl?.es_humano),
+          pts: Number(t[1] || 0),
+          pj: Number(t[2] || 0),
+          dg: Number(t[3] || 0),
+        };
+      });
+    }
+    return { ...est, modo: est.modo || 'LIVIANA', actualizado_receso: est.actualizado_jornada ? `Jornada ${est.actualizado_jornada}` : 'En curso', divisiones };
+  }
   if (est && est.divisiones && (est.divisiones.PRIMERA?.length || est.divisiones.PRIMERA_NACIONAL?.length || est.divisiones.PRIMERA_B_FEDERAL?.length)) {
     return est;
   }
@@ -4833,32 +4935,40 @@ async function publicarJugadorVidriera(jug, club, modo = 'VENTA', precioSolicita
     created_at: pubExist?.created_at || new Date().toISOString(),
   };
 
-  await conTimeoutRed(
-    guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
-      const prev = Array.isArray(cfg.publicados_mercado) ? cfg.publicados_mercado : [];
-      const filtrados = prev.filter((p) => p && p.jugador_id !== jug.id && p.clave_idempotencia !== claveIdemPub);
-      cfg.publicados_mercado = [nuevaPub, ...filtrados].slice(0, 60);
-      const prevEv = Array.isArray(cfg.ultimos_eventos) ? cfg.ultimos_eventos : [];
-      cfg.ultimos_eventos = [
-        {
-          titulo: modoNorm === 'PRESTAMO' ? '📋 Vidriera de Préstamo' : '🏷️ Vidriera de Venta',
-          texto: `${club.nombre} publicó a ${jug.nombre} (${jug.posicion}, ${jug.media} MED): ${resumenCond}.`,
-        },
-        ...prevEv,
-      ].slice(0, 8);
-      return cfg;
-    })
-  );
+  // Actualización inmediata en memoria + PATCH liviano con returning:'minimal' (sin recarga completa ni espera al chat)
+  const cfgLocal = state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object'
+    ? { ...state.sala.config_competiciones }
+    : {};
+  const prevPub = Array.isArray(cfgLocal.publicados_mercado) ? cfgLocal.publicados_mercado : [];
+  cfgLocal.publicados_mercado = [nuevaPub, ...prevPub.filter((p) => p && p.jugador_id !== jug.id && p.clave_idempotencia !== claveIdemPub)].slice(0, 60);
+  const prevEvPub = Array.isArray(cfgLocal.ultimos_eventos) ? cfgLocal.ultimos_eventos : [];
+  cfgLocal.ultimos_eventos = [
+    {
+      titulo: modoNorm === 'PRESTAMO' ? '📋 Vidriera de Préstamo' : '🏷️ Vidriera de Venta',
+      texto: `${club.nombre} publicó a ${jug.nombre} (${jug.posicion}, ${jug.media} MED): ${resumenCond}.`,
+    },
+    ...prevEvPub,
+  ].slice(0, 8);
+  const cfgNextPub = compactarConfigCompeticiones(cfgLocal, state.sala.temporada_actual, state.clubes);
+  state.sala.config_competiciones = cfgNextPub;
+  jug.en_mercado = true;
+  const jugMem = (state.jugadores || []).find((x) => x && String(x.id) === String(jug.id));
+  if (jugMem) jugMem.en_mercado = true;
 
-  await conTimeoutRed(db.actualizarPorId('jugadores', jug.id, { en_mercado: true }));
   await conTimeoutRed(
-    publicarNoticiaChat(
-      state.sala.id,
-      club,
-      'Vidriera del Mercado',
-      `${club.nombre} colgó a ${jug.nombre} (${jug.posicion}, ${jug.edad}a, ${jug.media} MED) — Condiciones: ${resumenCond}. Revisalo en Mercado > Publicados.`,
-      'NEGOCIACION'
-    )
+    db.actualizarPorId('salas', state.sala.id, { config_competiciones: cfgNextPub }, null, null, { returning: 'minimal' }),
+    15000
+  );
+  await conTimeoutRed(
+    db.actualizarPorId('jugadores', jug.id, { en_mercado: true }, state.sala.id, null, { returning: 'minimal' }),
+    12000
+  );
+  publicarNoticiaChat(
+    state.sala.id,
+    club,
+    'Vidriera del Mercado',
+    `${club.nombre} colgó a ${jug.nombre} (${jug.posicion}, ${jug.edad}a, ${jug.media} MED) — Condiciones: ${resumenCond}. Revisalo en Plantel > Salidas.`,
+    'NEGOCIACION'
   ).catch(() => {});
   return true;
 }
@@ -5377,6 +5487,24 @@ async function responderCorreoVestuarioDT(correoId, accion) {
     deltaArmonia = correo.sugerencia === 'CHARLA_PRIVADA' ? (enDiaVirtual ? 5 : 4) : (enDiaVirtual ? 4 : 2);
     deltaEnojoDt = -1;
     efectoTxt = `Conversación mano a mano efectiva (+${deltaAnimo} Ánimo, +${deltaArmonia} Armonía, relación DT mejorada).`;
+  } else if (accion === 'SILENCIAR_3M') {
+    etiqueta = '«Silenciado 3 meses»';
+    const silencioHasta = sumarDiasFechaYMD(obtenerFechaVirtualActualISO(state.sala), 90);
+    efectoTxt = `No recibirás nuevas sugerencias para ${correo.jugador_nombre || 'este caso'} hasta ${silencioHasta}.`;
+    if (jugRaw) {
+      const atrS = jugRaw.atributos && typeof jugRaw.atributos === 'object' ? { ...jugRaw.atributos } : {};
+      atrS.dt_sugerencia_silencio_hasta = silencioHasta;
+      jugRaw.atributos = atrS;
+      conTimeoutRed(
+        db.actualizarPorId('jugadores', jugRaw.id, { atributos: atrS }, state.sala.id, null, { returning: 'minimal' }),
+        10000
+      ).catch(() => {});
+    }
+    const dirS = obtenerDirectivaPresidente(miClub);
+    const silMap = { ...(dirS.dt_silencios_hasta && typeof dirS.dt_silencios_hasta === 'object' ? dirS.dt_silencios_hasta : {}) };
+    if (correo.jugador_id) silMap[correo.jugador_id] = silencioHasta;
+    dirS.dt_silencios_hasta = silMap;
+    miClub.directiva_presidente = dirS;
   }
 
   // Snapshot para revertir si falla la red
@@ -5399,6 +5527,7 @@ async function responderCorreoVestuarioDT(correoId, accion) {
     ...dir,
     enojo_dt: nuevoEnojo,
     correos_vestuario: correosUpd,
+    ...(miClub.directiva_presidente?.dt_silencios_hasta ? { dt_silencios_hasta: miClub.directiva_presidente.dt_silencios_hasta } : {}),
   };
 
   // 1. Actualización optimista instantánea en memoria + UI (sin recargar la sala ni rivales)
@@ -5856,12 +5985,93 @@ function renderCancha2DVivoSVG(partido, loc, vis, minAct, eventos, metaEst, filt
   const eventosSeguros = Array.isArray(eventos) ? eventos : [];
   const mapa = calcularMapaCalorVivo(partido, eventosSeguros, minSeguro, filtroMapa, miLado);
 
+  // Grilla liviana 6x4 (6 zonas longitudinales x 4 carriles verticales) derivada de posesión, estilo, eventos y llamados al DT
+  const COLS = 6;
+  const ROWS = 4;
+  const grid = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+  const goles6x4 = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+  const oc6x4 = Array.from({ length: ROWS }, () => Array(COLS).fill(0));
+
+  const estiloL = String(loc?.estilo_juego || 'EQUILIBRADO').toUpperCase();
+  const estiloV = String(vis?.estilo_juego || 'EQUILIBRADO').toUpperCase();
+  const posLocal = clampNum(
+    Number(metaEst?.posesion_local ?? (estiloL.includes('POSES') ? 56 : estiloV.includes('POSES') ? 44 : 50)),
+    30,
+    70
+  );
+  const llamadosActivos = Array.isArray(state.vivoEnPantalla?.dt_llamados_activos)
+    ? state.vivoEnPantalla.dt_llamados_activos.filter((x) => !x?.partido_id || String(x.partido_id) === String(partido?.id))
+    : [];
+  const biasAlto = llamadosActivos.some((x) => x.orden === 'PRESIONAR_ALTO') ? 0.55 : 0;
+  const biasCuidar = llamadosActivos.some((x) => x.orden === 'CUIDAR_RESULTADO') ? 0.55 : 0;
+  const biasBandas = llamadosActivos.some((x) => x.orden === 'BUSCAR_BANDAS') ? 0.65 : 0;
+  const biasMedio = llamadosActivos.some((x) => x.orden === 'REFRESCAR_MEDIO') ? 0.65 : 0;
+
+  for (let r = 0; r < ROWS; r++) {
+    const esBanda = r === 0 || r === 3;
+    for (let c = 0; c < COLS; c++) {
+      let base = 0.28 + (c === 2 || c === 3 ? 0.22 : 0.08);
+      if (posLocal > 52 && c >= 3) base += ((posLocal - 50) / 25) * 0.35;
+      if (posLocal < 48 && c <= 2) base += ((50 - posLocal) / 25) * 0.35;
+      if ((estiloL.includes('OFENS') || estiloL.includes('PRESION')) && c >= 3) base += 0.2;
+      if ((estiloV.includes('OFENS') || estiloV.includes('PRESION')) && c <= 2) base += 0.2;
+      if ((estiloL.includes('BAND') || estiloV.includes('BAND')) && esBanda) base += 0.16;
+      if (biasAlto > 0) {
+        if ((miLado === 'L' && c >= 3) || (miLado === 'V' && c <= 2)) base += biasAlto * 0.5;
+      }
+      if (biasCuidar > 0) {
+        if ((miLado === 'L' && c <= 2) || (miLado === 'V' && c >= 3)) base += biasCuidar * 0.45;
+      }
+      if (biasBandas > 0 && esBanda) base += biasBandas * 0.55;
+      if (biasMedio > 0 && (c === 2 || c === 3) && (r === 1 || r === 2)) base += biasMedio * 0.55;
+      grid[r][c] = base;
+    }
+  }
+
+  const rivalLado = miLado === 'L' ? 'V' : 'L';
+  const ladoPermitido = filtroMapa === 'TU_EQUIPO' ? miLado : filtroMapa === 'RIVAL' ? rivalLado : null;
+  for (const ev of eventosSeguros) {
+    if (!ev || typeof ev !== 'object' || Number(ev.min || 0) > minSeguro) continue;
+    if (ev.sub === 'CLIMA' || ev.tipo === 'VALORACIONES' || ev.tipo === 'META_ESTADIO') continue;
+    const lado = ev.lado === 'V' ? 'V' : 'L';
+    if (ladoPermitido && lado !== ladoPermitido) continue;
+    const seed = `${partido?.id || 'p'}|${ev.min || 0}|${ev.tipo || ''}|${ev.sub || ''}|${lado}|${ev.jugador || ''}`;
+    const hC = hashTextoUnidad(seed + '|c6');
+    const hR = hashTextoUnidad(seed + '|r4');
+    let colAtk = 3;
+    let peso = 0.7;
+    if (ev.tipo === 'GOL') { colAtk = 5; peso = 2.6; }
+    else if (ev.tipo === 'BALON_PARADO') { colAtk = ev.sub === 'PENAL' || ev.sub === 'CORNER' ? 5 : 4; peso = 1.6; }
+    else if (ev.tipo === 'OCASION') { colAtk = hC > 0.4 ? 5 : 4; peso = 1.4; }
+    else if (ev.tipo === 'TARJETA' || ev.tipo === 'FALTA') { colAtk = hC < 0.35 ? 1 : hC < 0.75 ? 2 : 3; peso = 0.9; }
+    else { colAtk = hC < 0.25 ? 1 : hC < 0.7 ? 2 + (hC > 0.48 ? 1 : 0) : 4; peso = 0.65; }
+    const col = lado === 'L' ? colAtk : (COLS - 1) - colAtk;
+    let row = Math.min(ROWS - 1, Math.floor(hR * ROWS));
+    if (ev.zona_ajuste === 0) row = 0;
+    else if (ev.zona_ajuste === 2) row = 3;
+    else if (ev.zona_ajuste === 1) row = hR < 0.5 ? 1 : 2;
+    else if (ev.sub === 'CORNER') row = hR < 0.5 ? 0 : 3;
+    else if (ev.sub === 'PENAL') row = hR < 0.5 ? 1 : 2;
+    grid[row][col] += peso;
+    if (ev.tipo === 'GOL') goles6x4[row][col] += 1;
+    else if (ev.tipo === 'OCASION' || ev.tipo === 'BALON_PARADO') oc6x4[row][col] += 1;
+  }
+
+  let maxG = 0.01;
+  let sumG = 0;
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      sumG += grid[r][c];
+      if (grid[r][c] > maxG) maxG = grid[r][c];
+    }
+  }
+
   const colorCalor = (ratio) => {
-    if (ratio <= 0.01) return 'rgba(15, 23, 42, 0.16)';
-    if (ratio < 0.25) return 'rgba(56, 189, 248, 0.30)';
-    if (ratio < 0.5) return 'rgba(132, 204, 22, 0.42)';
-    if (ratio < 0.78) return 'rgba(245, 158, 11, 0.56)';
-    return 'rgba(239, 68, 68, 0.70)';
+    if (ratio <= 0.12) return 'rgba(15, 23, 42, 0.14)';
+    if (ratio < 0.34) return 'rgba(56, 189, 248, 0.28)';
+    if (ratio < 0.56) return 'rgba(132, 204, 22, 0.42)';
+    if (ratio < 0.78) return 'rgba(245, 158, 11, 0.58)';
+    return 'rgba(239, 68, 68, 0.74)';
   };
 
   const lblMio = hayClubMio ? 'Tu equipo' : loc?.nombre_corto || 'Local';
@@ -5873,36 +6083,35 @@ function renderCancha2DVivoSVG(partido, loc, vis, minAct, eventos, metaEst, filt
       ? `${lblRival} ataca ${miLado === 'L' ? '←' : '→'}`
       : `${loc?.nombre_corto || 'LOC'} → · ← ${vis?.nombre_corto || 'VIS'}`;
 
-  const colsLabels = ['Defensa', 'Mediocampo', 'Ataque'];
-  const laneLabels = ['Izq.', 'Centro', 'Der.'];
+  const colsLabels = ['A.Loc', 'Def.', 'Med.1', 'Med.2', 'Ataq.', 'A.Vis'];
+  const laneLabels = ['Izq.', 'Int.I', 'Int.D', 'Der.'];
 
-  // Coordenadas dentro del rectángulo de campo (x: 16..384 => 368px / 3, y: 16..196 => 180px / 3)
   const fx = 16;
   const fy = 16;
   const fw = 368;
   const fh = 180;
-  const cw = fw / 3;
-  const ch = fh / 3;
+  const cw = fw / COLS;
+  const ch = fh / ROWS;
 
   const celdasSvg = [];
-  for (let r = 0; r < 3; r++) {
-    for (let c = 0; c < 3; c++) {
-      const val = mapa.pesos[r][c];
-      const pct = mapa.sumaPesos > 0 ? Math.round((val / mapa.sumaPesos) * 100) : 0;
-      const ratio = mapa.maxPeso > 0 ? val / mapa.maxPeso : 0;
-      const chCount = mapa.chances[r][c];
-      const gCount = mapa.golesZona[r][c];
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const val = grid[r][c];
+      const pct = sumG > 0 ? Math.round((val / sumG) * 100) : 0;
+      const ratio = maxG > 0 ? val / maxG : 0;
+      const chCount = oc6x4[r][c];
+      const gCount = goles6x4[r][c];
       const rx = fx + c * cw;
       const ry = fy + r * ch;
       celdasSvg.push(`
         <g>
-          <rect x="${(rx + 2).toFixed(1)}" y="${(ry + 2).toFixed(1)}" width="${(cw - 4).toFixed(1)}" height="${(ch - 4).toFixed(1)}" rx="7" fill="${colorCalor(ratio)}" stroke="rgba(255,255,255,0.22)" stroke-width="0.9"/>
-          <text x="${(rx + cw / 2).toFixed(1)}" y="${(ry + ch / 2 - (chCount > 0 ? 3 : -3)).toFixed(1)}" text-anchor="middle" font-size="11.5" font-weight="800" fill="#ffffff" font-family="ui-monospace, monospace">${pct}%</text>
+          <rect x="${(rx + 1.4).toFixed(1)}" y="${(ry + 1.4).toFixed(1)}" width="${(cw - 2.8).toFixed(1)}" height="${(ch - 2.8).toFixed(1)}" rx="5" fill="${colorCalor(ratio)}" stroke="rgba(255,255,255,0.18)" stroke-width="0.7"/>
+          <text x="${(rx + cw / 2).toFixed(1)}" y="${(ry + ch / 2 - (gCount > 0 || chCount > 0 ? 3 : -3)).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="800" fill="#ffffff" font-family="ui-monospace, monospace">${pct}%</text>
           ${
             gCount > 0
-              ? `<text x="${(rx + cw / 2).toFixed(1)}" y="${(ry + ch / 2 + 12).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="700" fill="#fef08a" font-family="ui-sans-serif, sans-serif">${gCount} gol${gCount > 1 ? 'es' : ''}${chCount > gCount ? ` · ${chCount} oc.` : ''}</text>`
+              ? `<text x="${(rx + cw / 2).toFixed(1)}" y="${(ry + ch / 2 + 10).toFixed(1)}" text-anchor="middle" font-size="7.5" font-weight="700" fill="#fef08a" font-family="ui-sans-serif, sans-serif">⚽${gCount}</text>`
               : chCount > 0
-              ? `<text x="${(rx + cw / 2).toFixed(1)}" y="${(ry + ch / 2 + 12).toFixed(1)}" text-anchor="middle" font-size="8.5" font-weight="700" fill="#e2e8f0" font-family="ui-sans-serif, sans-serif">${chCount} lleg.</text>`
+              ? `<text x="${(rx + cw / 2).toFixed(1)}" y="${(ry + ch / 2 + 10).toFixed(1)}" text-anchor="middle" font-size="7" font-weight="700" fill="#e2e8f0" font-family="ui-sans-serif, sans-serif">${chCount} oc.</text>`
               : ''
           }
         </g>`);
@@ -5943,7 +6152,7 @@ function renderCancha2DVivoSVG(partido, loc, vis, minAct, eventos, metaEst, filt
         <rect x="${fx + fw - 46}" y="${fy + 42}" width="46" height="96" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="1.2"/>
         <rect x="${fx}" y="${fy + 68}" width="16" height="44" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="1.1"/>
         <rect x="${fx + fw - 16}" y="${fy + 68}" width="16" height="44" fill="none" stroke="rgba(255,255,255,0.38)" stroke-width="1.1"/>
-        <!-- Zonas de calor 3x3 -->
+        <!-- Zonas de calor 6x4 -->
         ${celdasSvg.join('')}
         <!-- Etiquetas de tercios y carriles -->
         ${colsLabels
@@ -12519,7 +12728,9 @@ function calcularPresupuestoComprometido(clubId, { excluirOfertaId = null, ofert
     if (o.club_ofertante_id !== clubId) continue;
     const est = String(o.estado || '').toUpperCase();
     const condO = condMap[o.id] || o.condiciones || {};
-    const concretadaPendiente = est === 'CONCRETADA' && condO.incorporado === false;
+    const jugRef = o.jugador_id ? (state.jugadores || []).find((x) => x && String(x.id) === String(o.jugador_id)) : null;
+    const yaEnDestino = Boolean(jugRef && String(jugRef.club_id) === String(clubId));
+    const concretadaPendiente = est === 'CONCRETADA' && condO.incorporado !== true && !yaEnDestino;
     if (!['PENDIENTE', 'CONTRAOFERTA', 'ACEPTADA'].includes(est) && !concretadaPendiente) continue;
     const extra = negMap[o.id];
     const primaO = Math.max(
@@ -13892,6 +14103,9 @@ function activarVivoEnPantallaMemoria({ partidos = [], tvCfg = null, esPretempor
     jornada: Number(jornada || 1),
     minuto: 0,
     minuto_inicial: 0,
+    tramo_minuto: 0,
+    llamados_tramo_usados: {},
+    dt_llamados_activos: [],
     inicio_ms: baseInicio,
     iniciada_en_ms: baseInicio,
     duracion_ms: durMs,
@@ -14535,6 +14749,20 @@ function compactarConfigCompeticiones(cfgRaw, temporadaActual = null, clubesList
     cfg.ultima_fecha_fifa = compactarUltimaFechaFifa(cfg.ultima_fecha_fifa);
   }
 
+  // 8. torneo_reserva ultra-compacto: únicamente tuplas [clubNombre, pts, pj, dg]
+  if (cfg.torneo_reserva && typeof cfg.torneo_reserva === 'object' && cfg.torneo_reserva.divisiones && !cfg.torneo_reserva.tablas_compactas) {
+    const tablas_compactas = {};
+    for (const k of ['PRIMERA', 'PRIMERA_NACIONAL', 'PRIMERA_B_FEDERAL']) {
+      const lista = Array.isArray(cfg.torneo_reserva.divisiones[k]) ? cfg.torneo_reserva.divisiones[k] : [];
+      tablas_compactas[k] = lista.map((r) => [String(r.nombre || ''), Number(r.pts || 0), Number(r.pj || 0), Number(r.dg || 0)]);
+    }
+    cfg.torneo_reserva = {
+      modo: 'LIVIANA',
+      actualizado_jornada: Number(cfg.torneo_reserva.actualizado_jornada || 0),
+      tablas_compactas,
+    };
+  }
+
   return cfg;
 }
 
@@ -14735,6 +14963,9 @@ function obtenerIdTransmisionEnVivo(sala = state.sala) {
 function obtenerMinutoEnVivo(sala = state.sala) {
   const tv = obtenerVivoActualCfg(sala);
   if (tv && tv.finalizadoVisual === true) return 90;
+  if (tv && typeof tv.tramo_minuto === 'number' && Number.isFinite(tv.tramo_minuto)) {
+    return clampNum(Math.round(tv.tramo_minuto), 0, 90);
+  }
   const inicioMs = Number(tv?.inicio_ms || tv?.iniciada_en_ms || 0);
   if (!tv || !inicioMs) return 90;
   const elapsed = Math.max(0, Date.now() - inicioMs);
@@ -16300,6 +16531,151 @@ async function aplicarLlamadoPresidenteDT({
   return true;
 }
 
+const LLAMADOS_TRAMO_OPCIONES = [
+  { key: 'PRESIONAR_ALTO', label: 'Presionar alto' },
+  { key: 'CUIDAR_RESULTADO', label: 'Cuidar resultado' },
+  { key: 'BUSCAR_BANDAS', label: 'Buscar por bandas' },
+  { key: 'REFRESCAR_MEDIO', label: 'Refrescar medio' },
+];
+
+// Recalcula los tramos restantes (min > minAct) 100% en memoria (cero consultas ni PATCH durante el partido)
+function aplicarLlamadoTramoEnMemoria(partido, ordenClave, miClubId, minAct = 0) {
+  if (!partido || !miClubId || !ordenClave) return false;
+  const minCorte = clampNum(Math.round(Number(minAct || 0)), 0, 89);
+  const tramoKey = `${partido.id}_${minCorte}`;
+  if (!state.vivoEnPantalla) return false;
+  const usados = { ...(state.vivoEnPantalla.llamados_tramo_usados || {}) };
+  if (usados[tramoKey]) return false;
+
+  const miLado = String(partido.visitante_id) === String(miClubId) ? 'V' : 'L';
+  const rivalLado = miLado === 'L' ? 'V' : 'L';
+  const labelOrden = LLAMADOS_TRAMO_OPCIONES.find((o) => o.key === ordenClave)?.label || ordenClave;
+  const cronBase = Array.isArray(partido.cronica) ? partido.cronica.map((ev) => ({ ...ev })) : [];
+
+  const metaIdx = cronBase.findIndex((e) => e && e.tipo === 'META_ESTADIO');
+  const prevos = cronBase.filter((e) => !e || e.tipo === 'VALORACIONES' || e.tipo === 'META_ESTADIO' || Number(e.min || 0) <= minCorte);
+  const futuros = cronBase.filter((e) => e && e.tipo !== 'VALORACIONES' && e.tipo !== 'META_ESTADIO' && Number(e.min || 0) > minCorte);
+
+  const nuevosFuturos = [];
+  for (const ev of futuros) {
+    const evCop = { ...ev };
+    if (ordenClave === 'BUSCAR_BANDAS' && evCop.lado === miLado && (evCop.tipo === 'OCASION' || evCop.tipo === 'BALON_PARADO')) {
+      evCop.zona_ajuste = Number(evCop.min || 0) % 2 === 0 ? 0 : 2;
+      evCop.xg_adj = clampNum(Number(evCop.xg_adj || 0) + 0.03, -0.2, 0.25);
+    } else if (ordenClave === 'REFRESCAR_MEDIO' && evCop.lado === miLado) {
+      evCop.zona_ajuste = 1;
+      if (evCop.tipo === 'TARJETA' && Math.random() < 0.25) continue;
+    } else if (ordenClave === 'CUIDAR_RESULTADO' && evCop.lado === rivalLado && evCop.tipo === 'OCASION') {
+      evCop.xg_adj = clampNum(Number(evCop.xg_adj || 0) - 0.04, -0.2, 0.2);
+      if (Math.random() < 0.22) continue;
+    } else if (ordenClave === 'PRESIONAR_ALTO' && evCop.lado === miLado && evCop.tipo === 'OCASION') {
+      evCop.xg_adj = clampNum(Number(evCop.xg_adj || 0) + 0.05, -0.2, 0.25);
+    }
+    nuevosFuturos.push(evCop);
+  }
+
+  const minSig = clampNum(minCorte + 7, 1, 89);
+  const jugPool = (state.jugadores || []).filter((j) => String(j.club_id) === String(miClubId) && !j.retirado);
+  const refJug = jugPool.find((j) => j.posicion === 'DEL' || j.posicion === 'MED') || jugPool[0] || null;
+  if (ordenClave === 'PRESIONAR_ALTO') {
+    nuevosFuturos.push({
+      min: minSig,
+      tipo: 'OCASION',
+      sub: 'ATAJADA',
+      lado: miLado,
+      jugador: refJug?.nombre || 'El equipo',
+      jugador_id: refJug?.id || null,
+      xg_adj: 0.04,
+      texto: `Indicación DT (${labelOrden}): presión alta que fuerza recuperación cerca del área rival.`,
+    });
+    if (Math.random() < 0.28) {
+      nuevosFuturos.push({
+        min: clampNum(minCorte + 11, 2, 89),
+        tipo: 'GOL',
+        lado: miLado,
+        jugador: refJug?.nombre || 'Delantero',
+        jugador_id: refJug?.id || null,
+        texto: `¡Gol tras la presión alta ordenada desde el banco!`,
+      });
+    }
+  } else if (ordenClave === 'BUSCAR_BANDAS') {
+    nuevosFuturos.push({
+      min: minSig,
+      tipo: 'BALON_PARADO',
+      sub: 'CORNER',
+      lado: miLado,
+      jugador: refJug?.nombre || 'Extremo',
+      jugador_id: refJug?.id || null,
+      zona_ajuste: Math.random() < 0.5 ? 0 : 2,
+      texto: `Indicación DT (${labelOrden}): desborde por la banda que termina en córner peligroso.`,
+    });
+  } else if (ordenClave === 'REFRESCAR_MEDIO') {
+    nuevosFuturos.push({
+      min: minSig,
+      tipo: 'OCASION',
+      sub: 'DISPARO',
+      lado: miLado,
+      jugador: refJug?.nombre || 'Volante',
+      jugador_id: refJug?.id || null,
+      zona_ajuste: 1,
+      texto: `Indicación DT (${labelOrden}): mayor control y circulación en el mediocampo.`,
+    });
+  } else if (ordenClave === 'CUIDAR_RESULTADO') {
+    nuevosFuturos.push({
+      min: minSig,
+      tipo: 'NERVIOSISMO',
+      sub: 'TIEMPO',
+      lado: miLado,
+      jugador: refJug?.nombre || 'Defensa',
+      zona_ajuste: 1,
+      texto: `Indicación DT (${labelOrden}): bloque bajo compacto cerrando espacios.`,
+    });
+  }
+
+  const cronFinal = [...prevos, ...nuevosFuturos].sort((a, b) => {
+    if (a?.tipo === 'META_ESTADIO') return -1;
+    if (b?.tipo === 'META_ESTADIO') return 1;
+    if (a?.tipo === 'VALORACIONES') return 1;
+    if (b?.tipo === 'VALORACIONES') return -1;
+    return Number(a?.min || 0) - Number(b?.min || 0);
+  });
+
+  let gl = 0;
+  let gv = 0;
+  for (const e of cronFinal) {
+    if (e && e.tipo === 'GOL') {
+      if (e.lado === 'V') gv += 1;
+      else gl += 1;
+    }
+  }
+  partido.cronica = cronFinal;
+  partido.goles_local = gl;
+  partido.goles_visitante = gv;
+  if (metaIdx >= 0 && cronFinal[0]?.tipo === 'META_ESTADIO') {
+    const curPos = Number(cronFinal[0].posesion_local ?? 50);
+    if (ordenClave === 'PRESIONAR_ALTO' || ordenClave === 'REFRESCAR_MEDIO') {
+      cronFinal[0].posesion_local = clampNum(curPos + (miLado === 'L' ? 4 : -4), 30, 70);
+    } else if (ordenClave === 'CUIDAR_RESULTADO') {
+      cronFinal[0].posesion_local = clampNum(curPos + (miLado === 'L' ? -5 : 5), 30, 70);
+    }
+  }
+  const idxMem = (state.partidos || []).findIndex((p) => p && String(p.id) === String(partido.id));
+  if (idxMem >= 0) {
+    state.partidos[idxMem] = { ...state.partidos[idxMem], cronica: cronFinal, goles_local: gl, goles_visitante: gv };
+  }
+  usados[tramoKey] = ordenClave;
+  state.vivoEnPantalla = {
+    ...state.vivoEnPantalla,
+    llamados_tramo_usados: usados,
+    dt_llamados_activos: [
+      ...(Array.isArray(state.vivoEnPantalla.dt_llamados_activos) ? state.vivoEnPantalla.dt_llamados_activos : []),
+      { partido_id: String(partido.id), min: minCorte, orden: ordenClave, label: labelOrden },
+    ],
+  };
+  toast(`Orden aplicada en memoria: ${labelOrden} (${minCorte}')`);
+  return true;
+}
+
 function abrirModalTransmisionEnVivo() {
   if (!state.sala) return;
   const tv = obtenerVivoActualCfg(state.sala);
@@ -16821,12 +17197,29 @@ function abrirModalTransmisionEnVivo() {
               </div>`
         }
 
-        <div class="flex gap-2 pt-1">
-          <button id="btn-vivo-prev" class="min-h-[44px] px-3.5 rounded-xl bg-panel text-slate-300 text-xs font-semibold">◀ Ant.</button>
-          <button id="btn-vivo-saltar" class="flex-1 min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold">
-            ${terminado ? 'Cerrar Resumen Final' : 'Saltar al Final (90\')'}
+        ${(() => {
+          const esHumanoMatch = Boolean(state.miClubId && (String(m.local_id) === String(state.miClubId) || String(m.visitante_id) === String(state.miClubId)));
+          if (!esHumanoMatch || terminado) return '';
+          const tramoKeyBtn = `${m.id}_${minAct}`;
+          const ordenUsadaTramo = state.vivoEnPantalla?.llamados_tramo_usados?.[tramoKeyBtn] || null;
+          return `<div class="p-2.5 rounded-xl bg-sky-950/25 border border-sky-500/30 space-y-1.5">
+            <div class="flex items-center justify-between gap-2 text-[11px]">
+              <span class="font-bold text-sky-300">Llamado al DT (tramo ${minAct}' · en memoria)</span>
+              <span class="text-[10px] text-slate-400">${ordenUsadaTramo ? 'Orden aplicada en este tramo' : '1 orden por tramo'}</span>
+            </div>
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+              ${LLAMADOS_TRAMO_OPCIONES.map((op) => `<button type="button" data-llam-tramo="${op.key}" ${ordenUsadaTramo ? 'disabled' : ''} class="btn-vivo-llam-tramo min-h-[36px] px-2 rounded-lg text-[11px] font-semibold transition-colors ${ordenUsadaTramo === op.key ? 'bg-sky-600 text-white border border-sky-400' : ordenUsadaTramo ? 'bg-panel/40 text-slate-500 border border-white/5 cursor-not-allowed' : 'bg-panel hover:bg-sky-600/30 text-slate-200 border border-white/10'}">${op.label}</button>`).join('')}
+            </div>
+          </div>`;
+        })()}
+
+        <div class="flex flex-wrap gap-2 pt-1">
+          <button id="btn-vivo-prev" class="min-h-[44px] px-3 rounded-xl bg-panel text-slate-300 text-xs font-semibold">◀ Ant.</button>
+          ${!terminado ? `<button id="btn-vivo-sig-tramo" class="flex-1 min-h-[44px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold">Siguiente tramo (${Math.min(90, minAct + 15)}')</button>` : ''}
+          <button id="btn-vivo-saltar" class="${terminado ? 'flex-1' : 'px-3.5'} min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold">
+            ${terminado ? 'Cerrar Resumen Final' : 'Ver final ya'}
           </button>
-          <button id="btn-vivo-next" class="min-h-[44px] px-3.5 rounded-xl bg-panel text-slate-300 text-xs font-semibold">Sig. ▶</button>
+          <button id="btn-vivo-next" class="min-h-[44px] px-3 rounded-xl bg-panel text-slate-300 text-xs font-semibold">Sig. ▶</button>
         </div>
       </div>
     `;
@@ -16951,6 +17344,40 @@ function abrirModalTransmisionEnVivo() {
       };
     }
 
+    document.querySelectorAll('.btn-vivo-llam-tramo').forEach((b) => {
+      b.onclick = () => {
+        const mNow = partidosTv[state.vivoPartidoIdx] || partidosTv[0];
+        const minNow = obtenerMinutoEnVivo();
+        const orden = b.dataset.llamTramo || '';
+        if (mNow && orden && state.miClubId) {
+          aplicarLlamadoTramoEnMemoria(mNow, orden, state.miClubId, minNow);
+          renderVivo();
+        }
+      };
+    });
+
+    const btnSigTramo = document.getElementById('btn-vivo-sig-tramo');
+    if (btnSigTramo) {
+      btnSigTramo.onclick = () => {
+        state.vivoLlamadoAbierto = false;
+        const curMin = obtenerMinutoEnVivo();
+        const TRAMOS = [0, 15, 30, 45, 60, 75, 90];
+        const nextMin = TRAMOS.find((t) => t > curMin) ?? 90;
+        if (state.vivoEnPantalla) {
+          state.vivoEnPantalla = {
+            ...state.vivoEnPantalla,
+            tramo_minuto: nextMin,
+            minuto: nextMin,
+            finalizadoVisual: nextMin >= 90,
+          };
+        }
+        if (nextMin >= 90) {
+          generarYGuardarCierresDesdeTransmision(obtenerVivoActualCfg(state.sala) || tv).catch(() => {});
+        }
+        renderVivo();
+      };
+    }
+
     document.getElementById('btn-vivo-saltar').onclick = async (e) => {
       const btn = e.currentTarget;
       btn.disabled = true;
@@ -16966,48 +17393,22 @@ function abrirModalTransmisionEnVivo() {
         state.vivoTimerId = null;
       }
       if (state.vivoEnPantalla) {
-        state.vivoEnPantalla = { ...state.vivoEnPantalla, finalizadoVisual: true, minuto: 90 };
+        state.vivoEnPantalla = { ...state.vivoEnPantalla, finalizadoVisual: true, tramo_minuto: 90, minuto: 90 };
       }
       generarYGuardarCierresDesdeTransmision(obtenerVivoActualCfg(state.sala) || tv).catch(() => {});
       renderVivo();
     };
   };
 
+  // Reproducción 100% por tramos en memoria (cero setInterval y cero PATCH durante el partido)
+  if (state.vivoTimerId) {
+    clearInterval(state.vivoTimerId);
+    state.vivoTimerId = null;
+  }
+  if (state.vivoEnPantalla && typeof state.vivoEnPantalla.tramo_minuto !== 'number') {
+    state.vivoEnPantalla = { ...state.vivoEnPantalla, tramo_minuto: 0, minuto: 0 };
+  }
   renderVivo();
-  if (state.vivoTimerId) clearInterval(state.vivoTimerId);
-  state.vivoTimerId = setInterval(() => {
-    const rootModal = document.getElementById('modal-root');
-    if (!rootModal || rootModal.classList.contains('hidden')) {
-      clearInterval(state.vivoTimerId);
-      state.vivoTimerId = null;
-      state.vivoLlamadoAbierto = false;
-      return;
-    }
-    const minNow = obtenerMinutoEnVivo();
-    if (state.vivoLlamadoAbierto && minNow < 90 && obtenerVentanaLlamadoDT(minNow)) {
-      const topLbl = document.getElementById('lbl-vivo-min-top');
-      if (topLbl) topLbl.textContent = `${minNow}' / 90'`;
-      const bar = document.getElementById('bar-vivo-progress');
-      if (bar) bar.style.width = `${Math.round((minNow / 90) * 100)}%`;
-      return;
-    }
-    if (state.vivoLlamadoAbierto && !obtenerVentanaLlamadoDT(minNow)) {
-      state.vivoLlamadoAbierto = false;
-    }
-    if (minNow >= 90) {
-      if (state.vivoEnPantalla) {
-        state.vivoEnPantalla = { ...state.vivoEnPantalla, finalizadoVisual: true, minuto: 90 };
-      }
-      if (state.vivoTimerId) {
-        clearInterval(state.vivoTimerId);
-        state.vivoTimerId = null;
-      }
-      generarYGuardarCierresDesdeTransmision(obtenerVivoActualCfg(state.sala) || tv).catch(() => {});
-      renderVivo();
-      return;
-    }
-    renderVivo();
-  }, 1000);
 }
 
 // ============================================================================
@@ -21408,7 +21809,22 @@ function obtenerEstadoVentanaMercado(sala = state.sala, partidos = state.partido
 
 function obtenerTraspasosPendientesSala(sala = state.sala) {
   const cfg = sala?.config_competiciones && typeof sala.config_competiciones === 'object' ? sala.config_competiciones : {};
-  return Array.isArray(cfg.traspasos_pendientes) ? cfg.traspasos_pendientes : [];
+  const raw = Array.isArray(cfg.traspasos_pendientes) ? cfg.traspasos_pendientes : [];
+  if (raw.length === 0) return [];
+  const jugPorId = new Map((state.jugadores || []).map((j) => [String(j.id), j]));
+  return raw.filter((t) => {
+    if (!t || t.ejecutado === true) return false;
+    const destId = String(t.club_destino_id || t.club_comprador_id || '');
+    const jId = String(t.jugador_id || t.cat_jugador?.id || '');
+    if (jId && destId) {
+      const jug = jugPorId.get(jId);
+      if (jug && String(jug.club_id) === destId) {
+        t.ejecutado = true;
+        return false;
+      }
+    }
+    return true;
+  });
 }
 
 function obtenerPrecontratosSala(sala = state.sala) {
@@ -26227,6 +26643,9 @@ async function generarOfertasEspontaneasMercado(salaId, siguienteJornada, clubes
       const monto = esPrestPub
         ? Math.max(0, Math.round((precioBase * (0.85 + Math.random() * 0.15)) / 25000) * 25000)
         : Math.max(100000, Math.round((precioBase * (0.82 + Math.random() * 0.16)) / 25000) * 25000);
+      if (monto > 0 && !tieneSaldoParaOferta(buyer, monto, { ofertas: [...(ofertasExistentes || []), ...ofertasPub] }).ok) {
+        continue;
+      }
       const ofertaId = uuid();
       ofertasPub.push({
         id: ofertaId,
@@ -30967,32 +31386,90 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       }
     }
 
-    // Generar correo de vestuario DT si no hay uno sin responder
-    const hayPendiente = correosH.some((c) => c && !c.respondido);
-    if (!hayPendiente && plantelH.length > 0 && (siguienteJornada % 2 === 0 || correosH.length === 0)) {
-      const dtH = normalizarEntrenadorClub(clH);
-      const ordenAnimo = plantelH.map(normalizarAtributosJugador).sort((a, b) => Number(a.animo || 3) - Number(b.animo || 3));
-      const foco = ordenAnimo[0];
-      const esPriv = foco.personalidad === 'TEMPERAMENTAL' || foco.personalidad === 'INDIVIDUALISTA';
+    // Sugerencias puntuales DT: juveniles que necesitan Reserva o en forma listos para Suplentes/Titulares (respetando silencio de 3 meses)
+    const fechaVirtHoy = obtenerFechaVirtualActualISO(mundoPost.sala);
+    const silenciosMapH = dirH.dt_silencios_hasta && typeof dirH.dt_silencios_hasta === 'object' ? dirH.dt_silencios_hasta : {};
+    const estaSilenciadoDT = (j) => {
+      const hasta = String(j?.atributos?.dt_sugerencia_silencio_hasta || silenciosMapH[j?.id] || '');
+      return Boolean(hasta && fechaVirtHoy && fechaVirtHoy < hasta);
+    };
+    const idsYaEnCorreo = new Set(correosH.filter((c) => c && c.jugador_id).map((c) => String(c.jugador_id)));
+    const dtH = normalizarEntrenadorClub(clH);
+
+    const juvSinMin = plantelH.find((j) => Number(j.edad || 22) <= 21 && !esGrupoReserva(j, clH) && Number(j.minutos_temporada || 0) < 45 && !estaSilenciadoDT(j) && !idsYaEnCorreo.has(String(j.id)));
+    if (juvSinMin) {
       correosH.unshift({
         id: uuid(),
+        tipo: 'SUGERENCIA_RESERVA',
         fecha_jornada: siguienteJornada,
         dt_nombre: dtH.nombre,
         dt_estilo: dtH.estilo || 'EQUILIBRADO',
-        jugador_id: foco.id,
-        jugador_nombre: foco.nombre,
-        jugador_personalidad: foco.personalidad || 'PROFESIONAL',
-        asunto: Number(foco.animo || 3) <= 2 ? `Alerta de vestuario: ${foco.nombre}` : `Evaluación de vestuario: ${foco.nombre}`,
-        mensaje:
-          Number(foco.animo || 3) <= 2
-            ? `${foco.nombre} bajó su ánimo tras las últimas fechas. Sugiero una ${esPriv ? 'charla privada para evitar conflicto en el grupo' : 'palabra de aliento frente al plantel'}.`
-            : `${foco.nombre} viene cumpliendo bien en los entrenamientos. ¿Cómo preferís manejar su semana antes de la Jornada ${siguienteJornada}?`,
-        sugerencia: esPriv ? 'CHARLA_PRIVADA' : Number(foco.animo || 3) <= 2 ? 'ANIMAR' : 'SATISFECHO',
+        jugador_id: juvSinMin.id,
+        jugador_nombre: juvSinMin.nombre,
+        jugador_personalidad: normalizarAtributosJugador(juvSinMin).personalidad || 'PROFESIONAL',
+        asunto: `Rodaje en Reserva: ${juvSinMin.nombre}`,
+        mensaje: `${juvSinMin.nombre} (${juvSinMin.edad}a) está sumando pocos minutos. Te recomiendo darle rodaje en el Torneo de Reserva para acelerar su desarrollo.`,
+        sugerencia: 'ANIMAR',
         respondido: false,
         respuesta: null,
         efecto_resumen: null,
       });
+      idsYaEnCorreo.add(String(juvSinMin.id));
       huboCambioH = true;
+    } else {
+      const resEnForma = plantelH.find((j) => esGrupoReserva(j, clH) && (Number(j.forma || 3) >= 4 || Number(j.atributos?.res_xp || 0) >= 60 || Number(j.atributos?.res_goles || 0) >= 2) && !estaSilenciadoDT(j) && !idsYaEnCorreo.has(String(j.id)));
+      if (resEnForma) {
+        correosH.unshift({
+          id: uuid(),
+          tipo: 'SUBIR_DE_RESERVA',
+          fecha_jornada: siguienteJornada,
+          dt_nombre: dtH.nombre,
+          dt_estilo: dtH.estilo || 'EQUILIBRADO',
+          jugador_id: resEnForma.id,
+          jugador_nombre: resEnForma.nombre,
+          jugador_personalidad: normalizarAtributosJugador(resEnForma).personalidad || 'PROFESIONAL',
+          asunto: `Listo para subir: ${resEnForma.nombre}`,
+          mensaje: `${resEnForma.nombre} viene destacando en Reserva (PJ ${resEnForma.atributos?.res_pj || 0} · G ${resEnForma.atributos?.res_goles || 0} · XP ${resEnForma.atributos?.res_xp || 0}/100). Está listo para probar en Suplentes o Titulares.`,
+          sugerencia: 'SATISFECHO',
+          respondido: false,
+          respuesta: null,
+          efecto_resumen: null,
+        });
+        idsYaEnCorreo.add(String(resEnForma.id));
+        huboCambioH = true;
+      }
+    }
+
+    // Generar correo de vestuario DT si no hay uno sin responder
+    const hayPendiente = correosH.some((c) => c && !c.respondido);
+    if (!hayPendiente && plantelH.length > 0 && (siguienteJornada % 2 === 0 || correosH.length === 0)) {
+      const ordenAnimo = plantelH
+        .filter((j) => !estaSilenciadoDT(j) && !idsYaEnCorreo.has(String(j.id)))
+        .map(normalizarAtributosJugador)
+        .sort((a, b) => Number(a.animo || 3) - Number(b.animo || 3));
+      const foco = ordenAnimo[0];
+      if (foco) {
+        const esPriv = foco.personalidad === 'TEMPERAMENTAL' || foco.personalidad === 'INDIVIDUALISTA';
+        correosH.unshift({
+          id: uuid(),
+          fecha_jornada: siguienteJornada,
+          dt_nombre: dtH.nombre,
+          dt_estilo: dtH.estilo || 'EQUILIBRADO',
+          jugador_id: foco.id,
+          jugador_nombre: foco.nombre,
+          jugador_personalidad: foco.personalidad || 'PROFESIONAL',
+          asunto: Number(foco.animo || 3) <= 2 ? `Alerta de vestuario: ${foco.nombre}` : `Evaluación de vestuario: ${foco.nombre}`,
+          mensaje:
+            Number(foco.animo || 3) <= 2
+              ? `${foco.nombre} bajó su ánimo tras las últimas fechas. Sugiero una ${esPriv ? 'charla privada para evitar conflicto en el grupo' : 'palabra de aliento frente al plantel'}.`
+              : `${foco.nombre} viene cumpliendo bien en los entrenamientos. ¿Cómo preferís manejar su semana antes de la Jornada ${siguienteJornada}?`,
+          sugerencia: esPriv ? 'CHARLA_PRIVADA' : Number(foco.animo || 3) <= 2 ? 'ANIMAR' : 'SATISFECHO',
+          respondido: false,
+          respuesta: null,
+          efecto_resumen: null,
+        });
+        huboCambioH = true;
+      }
     }
 
     if (huboCambioH) {
@@ -31011,6 +31488,24 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       });
     }
   }
+  // Torneo de Reserva liviano por fecha (solo [clubNombre, pts, pj, dg] en config_competiciones y res_pj/res_goles/res_xp en atributos)
+  try {
+    const resLig = simularFechaReservaLigera({
+      clubes: mundoPost.clubes || [],
+      jugadores: mundoPost.jugadores || [],
+      competiciones: mundoPost.competiciones || [],
+      cfgPrev: cfgSalaAct,
+      jornada: siguienteJornada,
+    });
+    cfgSalaAct.torneo_reserva = resLig.torneo_reserva;
+    mundoPost.sala.config_competiciones = cfgSalaAct;
+    if (resLig.jugadoresUpd.length > 0) {
+      db.actualizarLote('jugadores', resLig.jugadoresUpd).catch(() => {});
+    }
+  } catch {
+    // no bloquear el cierre de jornada si falla simulación ligera de Reserva
+  }
+
   if (updClubesPostExtra.length > 0) {
     await db.actualizarLote('clubes', updClubesPostExtra);
   }
@@ -36536,10 +37031,10 @@ function abrirModalVentaJugador(jug, club, modoInicial = 'VENTA') {
           const ok = await publicarJugadorVidriera(jug, club, modoPubSel, pVal, condInput);
           if (ok) {
             cerrarModal();
-            state.tab = 'mercado';
-            state.mercadoSubtab = 'publicados';
-            await abrirSala(state.sala.id);
-            toast(`${jug.nombre} publicado en ${modoPubSel === 'PRESTAMO' ? 'Préstamo' : 'Venta'} (Esperando interesados) en Mercado > Publicados.`);
+            state.tab = 'plantel';
+            state.plantelSubtab = 'salidas';
+            renderizarTodo();
+            toast(`${jug.nombre} publicado en ${modoPubSel === 'PRESTAMO' ? 'Préstamo' : 'Venta'} (Esperando interesados) en Plantel > Salidas.`);
           }
           return ok;
         },
@@ -41321,6 +41816,7 @@ function renderResumen() {
                               <button type="button" data-correo-id="${esc(cItem.id)}" data-correo-acc="ANIMAR" class="btn-resp-correo-dt min-h-[38px] px-2 rounded-xl bg-sky-600/20 border border-sky-500/40 text-sky-200 text-xs font-semibold">Animar</button>
                               <button type="button" data-correo-id="${esc(cItem.id)}" data-correo-acc="EXIGIR_MAS" class="btn-resp-correo-dt min-h-[38px] px-2 rounded-xl bg-amber-600/20 border border-amber-500/40 text-amber-200 text-xs font-semibold">Exigir más</button>
                               <button type="button" data-correo-id="${esc(cItem.id)}" data-correo-acc="CHARLA_PRIVADA" class="btn-resp-correo-dt min-h-[38px] px-2 rounded-xl bg-violet-600/20 border border-violet-500/40 text-violet-200 text-xs font-semibold">Charla</button>
+                              <button type="button" data-correo-id="${esc(cItem.id)}" data-correo-acc="SILENCIAR_3M" class="col-span-2 sm:col-span-4 btn-resp-correo-dt min-h-[34px] px-2 rounded-xl bg-panel border border-white/15 hover:border-amber-400/45 text-slate-300 hover:text-amber-200 text-[11px] font-semibold">Silenciar 3 meses</button>
                             </div>`
                       }
                     </div>`;
@@ -42011,13 +42507,32 @@ function abrirModalCronicaPartido(partidoId) {
   eventos.sort(ordenarMin);
 
   // Estadísticas comparativas ligeras (sin inventar datos ruidosos)
+  // Respaldo compacto desde resumen_estadisticas si la crónica descargada viene vacía
+  if (golesL.length === 0 && golesV.length === 0 && tarjetasL.length === 0 && tarjetasV.length === 0 && m.resumen_estadisticas && typeof m.resumen_estadisticas === 'object') {
+    const jugPorIdRes = new Map((state.jugadores || []).map((j) => [String(j.id), j]));
+    for (const [kR, vals] of Object.entries(m.resumen_estadisticas)) {
+      if (!Array.isArray(vals)) continue;
+      const jR = jugPorIdRes.get(String(kR));
+      const nomR = jR?.nombre || vals[6] || kR;
+      const cIdR = String(jR?.club_id || vals[7] || m.local_id || '');
+      const esLocR = cIdR === String(m.local_id);
+      const gR = Number(vals[0] || 0);
+      const amR = Number(vals[2] || 0);
+      const roR = Number(vals[3] || 0);
+      for (let gi = 0; gi < gR; gi++) (esLocR ? golesL : golesV).push({ min: 15 * (gi + 1), tipo: 'GOL', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kR });
+      for (let ai = 0; ai < amR; ai++) (esLocR ? tarjetasL : tarjetasV).push({ min: 30 + ai * 12, tipo: 'TARJETA', tarjeta: 'AMARILLA', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kR });
+      for (let ri = 0; ri < roR; ri++) (esLocR ? tarjetasL : tarjetasV).push({ min: 70, tipo: 'TARJETA', tarjeta: 'ROJA', lado: esLocR ? 'L' : 'V', jugador: nomR, jugador_id: jR?.id || kR });
+      if (esLocR) { llegadasRawL += gR + 1; faltasL += amR + roR; }
+      else { llegadasRawV += gR + 1; faltasV += amR + roR; }
+    }
+  }
   const tcL = Number(metaXg?.tiros_claros_local);
   const tfL = Number(metaXg?.tiros_forzados_local);
   const tcV = Number(metaXg?.tiros_claros_vis);
   const tfV = Number(metaXg?.tiros_forzados_vis);
   const tieneMetaTiros = Number.isFinite(tcL) && Number.isFinite(tfL) && Number.isFinite(tcV) && Number.isFinite(tfV);
-  const tirosTotL = tieneMetaTiros ? Math.max(0, tcL + tfL) : llegadasRawL;
-  const tirosTotV = tieneMetaTiros ? Math.max(0, tcV + tfV) : llegadasRawV;
+  const tirosTotL = tieneMetaTiros ? Math.max(0, tcL + tfL) : Math.max(llegadasRawL, Number(m.goles_local || 0) * 2);
+  const tirosTotV = tieneMetaTiros ? Math.max(0, tcV + tfV) : Math.max(llegadasRawV, Number(m.goles_visitante || 0) * 2);
   const tirosClarosL = tieneMetaTiros ? Math.max(0, tcL) : null;
   const tirosClarosV = tieneMetaTiros ? Math.max(0, tcV) : null;
   const xgL = Number.isFinite(Number(metaXg?.xg_local)) ? Number(metaXg.xg_local) : Math.max(Number(m.goles_local || 0) * 0.65, tirosTotL * 0.09);
@@ -42644,6 +43159,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
                 ${!lesTac && !suspTac ? `<span class="text-emerald-400/90">Apto</span>` : ''}
                 ${tieneCont ? `<span class="font-semibold text-amber-300">· Continuidad</span>` : ''}
                 <span class="${rolColorTac} truncate">${esc(compRolTac.rol.nombre)}</span>
+                ${grupo === 'RESERVA' ? `<span class="text-sky-300 font-mono">· Reserva: ${Number(j.atributos?.res_pj || 0)} PJ · ${Number(j.atributos?.res_goles || 0)} G · XP ${Number(j.atributos?.res_xp || 0)}/100</span>` : ''}
               </div>
             </div>
             <div class="flex flex-col items-end shrink-0 tabular-nums">
@@ -44063,8 +44579,9 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
     }
   }
 
-  // Fallback compacto 2: contadores persistidos en public.jugadores para clubes participantes en este torneo
-  if (!algunPartidoConCronica && !algunPartidoConResumen && jugMap.size === 0) {
+  // Lectura directa complementaria desde contadores de public.jugadores (sin requerir cronica/relatos completos)
+  {
+    const yaCubiertosIds = new Set(Array.from(jugMap.values()).map((r) => String(r.id || '')).filter(Boolean));
     const clubesCompIds = new Set(
       (state.participantes || []).filter((p) => p.competicion_id === compId).map((p) => p.club_id)
     );
@@ -44082,18 +44599,18 @@ function obtenerEstadisticasCompeticion(compId, temporadaParam = null) {
       const am = Number(j.amarillas_temporada ?? j.tarjetas_amarillas ?? j.amarillas ?? stAtr.amarillas ?? 0);
       const ro = Number(j.rojas_temporada ?? j.tarjetas_rojas ?? j.rojas ?? stAtr.rojas ?? 0);
       const mv = Number(stAtr.mvps ?? 0);
-      if (g > 0 || a > 0 || am > 0 || ro > 0 || mv > 0) {
+      const atrVal = j.atributos && typeof j.atributos === 'object' ? j.atributos : null;
+      const pjV = Number(atrVal?.pj_val || 0);
+      const sumaV = Number(atrVal?.suma_val || 0);
+      if (g > 0 || a > 0 || am > 0 || ro > 0 || mv > 0 || (pjV > 0 && sumaV > 0)) {
         const r = obtenerRow(j.id, j.nombre, j.club_id, j.posicion);
-        if (r) {
-          r.goles = g;
-          r.asistencias = a;
-          r.amarillas = am;
-          r.rojas = ro;
-          r.mvps = mv;
-          const atrVal = j.atributos && typeof j.atributos === 'object' ? j.atributos : null;
-          const pjV = Number(atrVal?.pj_val || 0);
-          const sumaV = Number(atrVal?.suma_val || 0);
-          if (pjV > 0 && sumaV > 0) {
+        if (r && (!yaCubiertosIds.has(String(j.id)) || (r.goles === 0 && r.asistencias === 0 && r.amarillas === 0 && r.rojas === 0 && r.notasCount === 0))) {
+          r.goles = Math.max(r.goles, g);
+          r.asistencias = Math.max(r.asistencias, a);
+          r.amarillas = Math.max(r.amarillas, am);
+          r.rojas = Math.max(r.rojas, ro);
+          r.mvps = Math.max(r.mvps, mv);
+          if (pjV > 0 && sumaV > 0 && r.notasCount === 0) {
             r.notasCount = pjV;
             r.sumaNotas = sumaV;
           }
@@ -44429,11 +44946,12 @@ function renderCompeticiones() {
                 ? `<tr><td colspan="8" class="py-5 text-center text-slate-400">Sin clubes en esta división de Reserva.</td></tr>`
                 : tablaRes
                     .map((row, idx) => {
-                      const pgR = Math.max(0, Number(row.pg || 0));
-                      const peR = Math.max(0, Number(row.pe || 0));
-                      const ppR = Math.max(0, Number(row.pj || 0) - pgR - peR);
-                      const pjR = pgR + peR + ppR;
-                      const ptsR = pgR * 3 + peR;
+                      const esTuplaCompacta = row.pg == null && row.pe == null && row.pts != null;
+                      const pjR = Math.max(0, Number(row.pj || 0));
+                      const ptsR = esTuplaCompacta ? Math.max(0, Number(row.pts || 0)) : (Math.max(0, Number(row.pg || 0)) * 3 + Math.max(0, Number(row.pe || 0)));
+                      const pgR = esTuplaCompacta ? Math.floor(ptsR / 3) : Math.max(0, Number(row.pg || 0));
+                      const peR = esTuplaCompacta ? (ptsR % 3) : Math.max(0, Number(row.pe || 0));
+                      const ppR = Math.max(0, pjR - pgR - peR);
                       const esMioR = row.club_id === state.miClubId;
                       return `
                         <tr class="${esMioR ? 'bg-emerald-500/15' : idx === 0 ? 'bg-amber-500/10' : 'hover:bg-panel/70'}">
@@ -46671,7 +47189,7 @@ function renderPlantilla() {
                     : ordenPl.startsWith('valor')
                     ? ` · <strong class="text-amber-300">${formatoDinero(j.valor || calcularValorJugador(j.media, j.edad))}</strong>`
                     : ` · ${j.minutos_temporada || 0}'`
-                }
+                }${grpJugPl === 'RESERVA' ? ` · <span class="text-sky-300 font-mono">Reserva: ${Number(j.atributos?.res_pj || 0)} PJ · ${Number(j.atributos?.res_goles || 0)} G · XP ${Number(j.atributos?.res_xp || 0)}/100</span>` : ''}
               </p>
               ${renderInsigniasCesionCopropHTML(j, clubPorIdPl)}
             </div>
