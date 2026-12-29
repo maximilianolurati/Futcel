@@ -3125,6 +3125,76 @@ const PLANES_CAMBIOS_DT = {
   },
 };
 
+const CONDICIONES_CAMBIO_DT = ['SIEMPRE', 'GANANDO', 'EMPATANDO', 'PERDIENDO'];
+const CRITERIOS_SALE_CAMBIO_DT = ['JUGADOR', 'CANSADO', 'POR', 'DEF', 'MED', 'DEL'];
+
+function normalizarPlanCambiosDt(raw, club = null) {
+  const dirFallback = club?.directiva_presidente && typeof club.directiva_presidente === 'object' ? club.directiva_presidente.plan_cambios : null;
+  const fuente = raw !== undefined && raw !== null ? raw : (club?.dt_plan_cambios ?? dirFallback ?? 'CONSERVADOR');
+  if (typeof fuente === 'string') {
+    const est = PLANES_CAMBIOS_DT[fuente] ? fuente : 'CONSERVADOR';
+    return { estilo: est, max_cambios: 5, max_ventanas: 3, reglas: [] };
+  }
+  if (fuente && typeof fuente === 'object') {
+    const estRaw = String(fuente.estilo || fuente.plan || dirFallback || 'CONSERVADOR').toUpperCase();
+    const estilo = PLANES_CAMBIOS_DT[estRaw] ? estRaw : 'CONSERVADOR';
+    const mcRaw = Math.round(Number(fuente.max_cambios ?? 5));
+    const max_cambios = mcRaw >= 3 && mcRaw <= 5 ? mcRaw : 5;
+    const mvRaw = Math.round(Number(fuente.max_ventanas ?? 3));
+    const max_ventanas = mvRaw >= 1 && mvRaw <= 3 ? mvRaw : 3;
+    const reglasRaw = Array.isArray(fuente.reglas) ? fuente.reglas.slice(0, 5) : [];
+    const reglas = reglasRaw
+      .filter((r) => r && typeof r === 'object')
+      .map((r) => {
+        const min = Math.max(1, Math.min(90, Math.round(Number(r.minuto || 60))));
+        const condRaw = String(r.condicion || 'SIEMPRE').toUpperCase();
+        const condicion = CONDICIONES_CAMBIO_DT.includes(condRaw) ? condRaw : 'SIEMPRE';
+        const critRaw = String(r.criterio_sale || (r.sale_jugador_id ? 'JUGADOR' : 'CANSADO')).toUpperCase();
+        const criterio_sale = CRITERIOS_SALE_CAMBIO_DT.includes(critRaw) ? critRaw : (r.sale_jugador_id ? 'JUGADOR' : 'CANSADO');
+        return {
+          minuto: min,
+          sale_jugador_id: r.sale_jugador_id ? String(r.sale_jugador_id) : '',
+          criterio_sale,
+          entra_jugador_id: r.entra_jugador_id ? String(r.entra_jugador_id) : '',
+          condicion,
+        };
+      });
+    return { estilo, max_cambios, max_ventanas, reglas };
+  }
+  return { estilo: 'CONSERVADOR', max_cambios: 5, max_ventanas: 3, reglas: [] };
+}
+
+function normalizarGrupoPlantelAtributo(grupo) {
+  const g = String(grupo || '').toUpperCase();
+  if (g === 'TITULAR') return 'TITULAR';
+  if (g === 'SUPLENTE' || g === 'CONVOCADO') return 'SUPLENTE';
+  return 'RESERVA';
+}
+
+function obtenerOrdenBancoJugador(j) {
+  if (!j) return 999;
+  const raw = j.atributos?.orden_banco ?? j.orden_banco;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : 999;
+}
+
+function actualizarProgresoSimulacion(actual, total, texto = '') {
+  if (typeof document === 'undefined') return;
+  let el = document.getElementById('sim-progreso-toast');
+  if (total <= 0 || actual < 0) {
+    if (el) el.remove();
+    return;
+  }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'sim-progreso-toast';
+    el.className = 'fixed bottom-4 left-1/2 -translate-x-1/2 z-[9999] px-4 py-2 rounded-xl bg-slate-900/95 border border-emerald-500/50 text-xs font-semibold text-emerald-200 shadow-xl backdrop-blur pointer-events-none flex items-center gap-2';
+    document.body.appendChild(el);
+  }
+  const label = texto || `Simulando ${Math.min(actual, total)} / ${total} partidos...`;
+  el.innerHTML = `<span class="inline-block w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span><span>${esc(label)}</span>`;
+}
+
 const ESTILO_AFINIDAD_BONO = 0.8;
 
 const ROLES_TACTICOS = {
@@ -6428,6 +6498,7 @@ const state = {
   solicitudAfiliadoTipo: 'FILIAL',
   jornadaEnCursoLock: false,
   avanceEnCursoLock: false,
+  simulandoFecha: false,
   enviandoOferta: false,
   clavesIdempotenciaOferta: {},
   respondiendoCorreoIds: {},
@@ -7394,17 +7465,26 @@ function fusionarActualizacionJugadorSegura(actual, cambiosRaw) {
 function obtenerGrupoPlantelJugador(j, club, convocadosDefaultSet = null) {
   if (!j) return 'RESERVA';
   const dir = club ? obtenerDirectivaPresidente(club) : {};
-  const gGuardado = String(
-    dir?.grupos_plantel?.[j.id] ??
-      j.grupo_plantel ??
-      j.atributos?.grupo_plantel ??
-      ''
-  ).toUpperCase();
-  if (gGuardado === 'TITULAR' || gGuardado === 'CONVOCADO' || gGuardado === 'RESERVA') {
-    if (gGuardado === 'TITULAR' && !j.titular && !dir?.grupos_plantel?.[j.id]) {
+  // Prioridad estricta a jugador.atributos.grupo_plantel (persistido sin crear columnas nuevas)
+  const rawAtr = String(j.atributos?.grupo_plantel ?? '').toUpperCase();
+  const rawDir = String(dir?.grupos_plantel?.[j.id] ?? '').toUpperCase();
+  const rawCol = String(j.grupo_plantel ?? '').toUpperCase();
+  const mapGrupo = (val) => {
+    if (val === 'TITULAR') return 'TITULAR';
+    if (val === 'SUPLENTE' || val === 'CONVOCADO') return 'CONVOCADO';
+    if (val === 'RESERVA') return 'RESERVA';
+    return '';
+  };
+  const gAtr = mapGrupo(rawAtr);
+  if (gAtr) return gAtr;
+  const gDir = mapGrupo(rawDir);
+  if (gDir) return gDir;
+  const gCol = mapGrupo(rawCol);
+  if (gCol) {
+    if (gCol === 'TITULAR' && !j.titular && !rawDir && !rawAtr) {
       return convocadosDefaultSet?.has(j.id) ? 'CONVOCADO' : 'RESERVA';
     }
-    return gGuardado;
+    return gCol;
   }
   if (j.titular) return 'TITULAR';
   if (convocadosDefaultSet instanceof Set) {
@@ -7805,20 +7885,34 @@ async function cambiarGrupoPlantelJugador(jugadorId, nuevoGrupo, { desdeModal = 
   gruposMap[jugadorId] = target;
   const nextDir = { ...dir, grupos_plantel: gruposMap };
   const esTitularNuevo = target === 'TITULAR';
+  const grupoAtrNuevo = normalizarGrupoPlantelAtributo(target);
+  const supActuales = plantel
+    .filter((x) => x.id !== jugadorId && obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'CONVOCADO')
+    .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b));
+  const ordenBancoNuevo = grupoAtrNuevo === 'SUPLENTE' ? supActuales.length : null;
+  const idxLocal = state.jugadores.findIndex((x) => x.id === jugadorId);
+  const prevAtr = idxLocal !== -1 && state.jugadores[idxLocal].atributos && typeof state.jugadores[idxLocal].atributos === 'object'
+    ? state.jugadores[idxLocal].atributos
+    : {};
+  const nextAtr = {
+    ...prevAtr,
+    grupo_plantel: grupoAtrNuevo,
+    ...(ordenBancoNuevo !== null ? { orden_banco: ordenBancoNuevo } : { orden_banco: null }),
+  };
 
   club.directiva_presidente = nextDir;
-  const idxLocal = state.jugadores.findIndex((x) => x.id === jugadorId);
   if (idxLocal !== -1) {
     state.jugadores[idxLocal] = {
       ...state.jugadores[idxLocal],
       titular: esTitularNuevo,
       grupo_plantel: target,
+      atributos: nextAtr,
     };
   }
 
   try {
-    await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir });
-    await db.actualizarPorId('jugadores', jugadorId, { titular: esTitularNuevo });
+    await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir }, state.sala?.id, null, { returning: 'minimal' });
+    await db.actualizarPorId('jugadores', jugadorId, { titular: esTitularNuevo, atributos: nextAtr }, state.sala?.id, null, { returning: 'minimal' });
   } catch (err) {
     toast(`No se pudo guardar el cambio de grupo: ${err?.message || 'reintentá'}`, 'error');
     return false;
@@ -9675,7 +9769,7 @@ const db = {
     return null;
   },
 
-  async actualizarLote(tabla, listaActualizaciones, salaIdScope = null) {
+  async actualizarLote(tabla, listaActualizaciones, salaIdScope = null, opciones = null) {
     if (!listaActualizaciones || listaActualizaciones.length === 0) return;
     const tablaReal = tabla === 'ofertas_mercado' ? tablaOfertasRemota : tabla;
     const jugMemMap = tablaReal === 'jugadores' ? new Map((state.jugadores || []).map((x) => [x.id, x])) : null;
@@ -9687,7 +9781,16 @@ const db = {
         if (item && item.id) dedupMap.set(item.id, item);
       }
       const listaFinal = Array.from(dedupMap.values());
-      const lote = tablaReal === 'clubes' ? 6 : 30;
+      const loteDefault =
+        tablaReal === 'partidos'
+          ? 25
+          : tablaReal === 'jugadores'
+          ? 50
+          : tablaReal === 'clubes'
+          ? 6
+          : 30;
+      const lote = Math.max(1, Number(opciones?.batchSize || loteDefault));
+      const returningModo = opciones?.returning === 'representation' ? 'representation' : 'minimal';
       for (let i = 0; i < listaFinal.length; i += lote) {
         const slice = listaFinal.slice(i, i + lote);
         await Promise.allSettled(
@@ -9721,7 +9824,7 @@ const db = {
               ? (salaIdScope || _salaScope || cambiosSeg.sala_id || state.sala?.id || null)
               : null;
             const buildQ = (payload) => {
-              let q = sbClient.from(tablaReal).update(payload).eq('id', id);
+              let q = sbClient.from(tablaReal).update(payload, { returning: returningModo }).eq('id', id);
               if (scopeId) q = q.eq('sala_id', scopeId);
               return q;
             };
@@ -11632,8 +11735,8 @@ function guardarHitosLocales(token, hitos) {
 
 function obtenerDirectivaPresidente(club) {
   const raw = club?.directiva_presidente && typeof club.directiva_presidente === 'object' ? club.directiva_presidente : {};
-  const planRaw = club?.dt_plan_cambios || raw.plan_cambios || 'CONSERVADOR';
-  const planCambios = PLANES_CAMBIOS_DT[planRaw] ? planRaw : 'CONSERVADOR';
+  const planNormObj = normalizarPlanCambiosDt(club?.dt_plan_cambios ?? raw.plan_cambios, club);
+  const planCambios = PLANES_CAMBIOS_DT[planNormObj.estilo] ? planNormObj.estilo : 'CONSERVADOR';
   const continuidadIds = Array.isArray(raw.continuidad_ids) ? raw.continuidad_ids.filter(Boolean) : [];
   const crisisJugIds = Array.isArray(raw.crisis_jugadores_ids) ? raw.crisis_jugadores_ids.filter(Boolean) : [];
   const cedidosFilial = Array.isArray(raw.cedidos_a_filial) ? raw.cedidos_a_filial.filter(Boolean) : [];
@@ -11776,13 +11879,56 @@ async function cambiarPlanCambiosDt(nuevoPlan) {
   const club = state.clubes.find((c) => c.id === state.miClubId);
   if (!club || !PLANES_CAMBIOS_DT[nuevoPlan]) return;
   const dir = obtenerDirectivaPresidente(club);
+  const planPrev = normalizarPlanCambiosDt(club.dt_plan_cambios, club);
+  const planNext = { ...planPrev, estilo: nuevoPlan };
   const nuevaDirectiva = { ...dir, plan_cambios: nuevoPlan };
-  await db.actualizarPorId('clubes', club.id, {
-    dt_plan_cambios: nuevoPlan,
-    directiva_presidente: nuevaDirectiva,
-  });
-  await abrirSala(state.sala.id);
-  toast(`Plan de cambios del DT: ${PLANES_CAMBIOS_DT[nuevoPlan].nombre}`);
+  club.dt_plan_cambios = planNext;
+  club.directiva_presidente = nuevaDirectiva;
+  renderTactica();
+  try {
+    await db.actualizarPorId(
+      'clubes',
+      club.id,
+      { dt_plan_cambios: planNext, directiva_presidente: nuevaDirectiva },
+      state.sala?.id,
+      null,
+      { returning: 'minimal' }
+    );
+    toast(`Plan de cambios del DT: ${PLANES_CAMBIOS_DT[nuevoPlan].nombre}`);
+  } catch (err) {
+    toast(`No se pudo guardar el plan: ${err?.message || 'reintentá'}`, 'error');
+  }
+}
+
+async function guardarPlanCambiosDtAvanzado(clubId, planParcial) {
+  const club = state.clubes.find((c) => c.id === (clubId || state.miClubId));
+  if (!club) return false;
+  const planNorm = normalizarPlanCambiosDt(planParcial, club);
+  const dir = obtenerDirectivaPresidente(club);
+  const nuevaDirectiva = { ...dir, plan_cambios: planNorm.estilo };
+  const prevPlan = club.dt_plan_cambios;
+  const prevDir = club.directiva_presidente;
+  club.dt_plan_cambios = planNorm;
+  club.directiva_presidente = nuevaDirectiva;
+  try {
+    await db.actualizarPorId(
+      'clubes',
+      club.id,
+      { dt_plan_cambios: planNorm },
+      state.sala?.id,
+      null,
+      { returning: 'minimal' }
+    );
+    toast(`Plan de cambios guardado (${planNorm.max_cambios} cambios · máx ${planNorm.max_ventanas} ventanas · ${planNorm.reglas.length} reglas).`);
+    renderTactica();
+    return true;
+  } catch (err) {
+    club.dt_plan_cambios = prevPlan;
+    club.directiva_presidente = prevDir;
+    renderTactica();
+    toast(`No se pudo guardar el plan de cambios: ${err?.message || 'reintentá'}`, 'error');
+    return false;
+  }
 }
 
 async function toggleContinuidadJugador(jugadorId) {
@@ -18695,6 +18841,7 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
 
     state.avanceEnCursoLock = true;
     state.jornadaEnCursoLock = true;
+    state.simulandoFecha = true;
     try {
       if (infoHoy.esPretemporada) {
         const preEst = obtenerEstadoPretemporadaSala(state.sala);
@@ -18703,6 +18850,7 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         }
         await ejecutarJornadaPretemporada(true, { lockYaAdquirido: true });
       } else {
+        actualizarProgresoSimulacion(0, infoHoy.partidos.length, `Simulando 0 / ${infoHoy.partidos.length} partidos...`);
         await simularPartidosLote(infoHoy.partidos, true, { lockYaAdquirido: false });
       }
 
@@ -18765,10 +18913,12 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
       if (esManual) avisarBloqueoJornada(`Error al iniciar la jornada: ${errAv?.message || 'reintentá en unos segundos.'}`, 'error');
       return false;
     } finally {
+      state.simulandoFecha = false;
       state.jornadaEnCursoLock = false;
       state.avanceEnCursoLock = false;
       state.dtVirtualClubIds = null;
       state.calendarioAvanceRedistribuir = false;
+      actualizarProgresoSimulacion(-1, 0);
       if (!estaVivoEnPantallaActivo()) {
         restaurarBotonJugarJornada();
       }
@@ -25551,6 +25701,7 @@ function suscribirRealtimeSala(salaId) {
   if (state.realtimeChannel) sbClient.removeChannel(state.realtimeChannel);
   const recargarSalaActiva = () => {
     if (state.sala?.id !== salaId) return;
+    if (state.simulandoFecha || state.jornadaEnCursoLock || state.avanceEnCursoLock) return;
     if (estaVivoEnPantallaActivo()) return;
     if (typeof document !== 'undefined' && document.hidden) {
       state.recargaSalaPendienteVisible = true;
@@ -25558,7 +25709,7 @@ function suscribirRealtimeSala(salaId) {
     }
     if (realtimeDebounceTimer) clearTimeout(realtimeDebounceTimer);
     realtimeDebounceTimer = setTimeout(() => {
-      if (state.sala?.id !== salaId || state.autoSimEnCurso || estaVivoEnPantallaActivo()) return;
+      if (state.sala?.id !== salaId || state.simulandoFecha || state.autoSimEnCurso || estaVivoEnPantallaActivo()) return;
       if (typeof document !== 'undefined' && document.hidden) {
         state.recargaSalaPendienteVisible = true;
         return;
@@ -27945,23 +28096,64 @@ function calcularBalanceLineas(clubId) {
     const poolFinal = aptos.length >= 11 ? aptos : sanos.length >= 7 ? sanos : plantilla;
     if (usarDtVirtual) {
       base = elegirMejorOnceDT(club, poolFinal, state.sala);
+      const idsBaseV = new Set(base.map((j) => j.id));
+      suplentes = poolFinal
+        .filter((j) => !idsBaseV.has(j.id) && !obtenerLesionJugador(j.id))
+        .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || Number(b.media || 0) - Number(a.media || 0));
     } else {
-      const titularesSanos = poolFinal.filter((j) => j.titular && !obtenerLesionJugador(j.id)).slice(0, 11);
-      const idsTit = new Set(titularesSanos.map((j) => j.id));
-      if (titularesSanos.length < 11) {
-        const rellenos = poolFinal
-          .filter((j) => !idsTit.has(j.id) && !obtenerLesionJugador(j.id))
-          .sort((a, b) => b.media - a.media);
-        for (const r of rellenos) {
-          if (titularesSanos.length >= 11) break;
-          titularesSanos.push(r);
+      const dirClubBal = club ? obtenerDirectivaPresidente(club) : {};
+      const tieneGruposGuardados = plantilla.some(
+        (j) => Boolean(j.atributos?.grupo_plantel) || Boolean(dirClubBal?.grupos_plantel?.[j.id])
+      );
+      const titularesGuardados = plantilla.filter((j) => obtenerGrupoPlantelJugador(j, club) === 'TITULAR');
+      const bancoGuardado = plantilla
+        .filter((j) => obtenerGrupoPlantelJugador(j, club) === 'CONVOCADO')
+        .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || Number(b.media || 0) - Number(a.media || 0));
+      const reservaGuardada = plantilla
+        .filter((j) => obtenerGrupoPlantelJugador(j, club) === 'RESERVA')
+        .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
+
+      const esApto = (j) => !obtenerLesionJugador(j.id) && !obtenerSuspensionJugador(j.id);
+      const titularesAptos = (tieneGruposGuardados ? titularesGuardados : poolFinal.filter((j) => j.titular))
+        .filter(esApto)
+        .slice(0, 11);
+      const idsTit = new Set(titularesAptos.map((j) => j.id));
+      const reemplazosAvisos = [];
+
+      if (titularesAptos.length < 11) {
+        const faltantes = 11 - titularesAptos.length;
+        const poolReemplazo = tieneGruposGuardados
+          ? [...bancoGuardado.filter(esApto), ...reservaGuardada.filter(esApto)]
+          : poolFinal.filter((j) => !idsTit.has(j.id) && !obtenerLesionJugador(j.id)).sort((a, b) => b.media - a.media);
+        for (const r of poolReemplazo) {
+          if (titularesAptos.length >= 11) break;
+          if (idsTit.has(r.id)) continue;
+          titularesAptos.push(r);
           idsTit.add(r.id);
+          if (tieneGruposGuardados && club?.id === state.miClubId) {
+            reemplazosAvisos.push(r.nombre);
+          }
+        }
+        if (reemplazosAvisos.length > 0 && faltantes > 0 && state.simulandoFecha && !state._avisadoReemplazoClubIds?.has?.(String(club.id))) {
+          if (!state._avisadoReemplazoClubIds) state._avisadoReemplazoClubIds = new Set();
+          state._avisadoReemplazoClubIds.add(String(club.id));
+          toast(`Hueco cubierto por lesión/suspensión/venta en ${club.nombre}: ${reemplazosAvisos.join(', ')}.`, 'info');
         }
       }
-      base = titularesSanos.length >= 7 ? titularesSanos : poolFinal.slice(0, 11);
+      base = titularesAptos.length >= 7 ? titularesAptos : poolFinal.slice(0, 11);
+      const idsBase = new Set(base.map((j) => j.id));
+      // Respetar estrictamente el banco (SUPLENTE/CONVOCADO) y orden_banco guardados por el mánager humano
+      if (tieneGruposGuardados && bancoGuardado.length > 0) {
+        const bancoApto = bancoGuardado.filter((j) => !idsBase.has(j.id) && esApto(j));
+        suplentes = bancoApto.length > 0
+          ? bancoApto
+          : poolFinal.filter((j) => !idsBase.has(j.id) && !obtenerLesionJugador(j.id));
+      } else {
+        suplentes = poolFinal
+          .filter((j) => !idsBase.has(j.id) && !obtenerLesionJugador(j.id))
+          .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || Number(b.media || 0) - Number(a.media || 0));
+      }
     }
-    const idsBase = new Set(base.map((j) => j.id));
-    suplentes = poolFinal.filter((j) => !idsBase.has(j.id) && !obtenerLesionJugador(j.id));
   } else if (club) {
     const catClub = catalogoClubPorCodigo(club.codigo_externo);
     const { fichados, vendidos } = obtenerConfigSalaCatalogo();
@@ -28104,16 +28296,21 @@ function simularPartidoIndividual(partido) {
     });
     const enCancha = info.plantilla.map((j) => ({ ...conCuota(j), _entroMin: 0 }));
     const banco = info.suplentes.map(conCuota);
-    const plan = PLANES_CAMBIOS_DT[info.entrenador?.plan_cambios]
-      ? info.entrenador.plan_cambios
-      : 'CONSERVADOR';
+    const planCfg = normalizarPlanCambiosDt(info.club?.dt_plan_cambios ?? info.entrenador?.plan_cambios, info.club);
+    const plan = PLANES_CAMBIOS_DT[planCfg.estilo] ? planCfg.estilo : 'CONSERVADOR';
     const estrellas = clampNum(Number(info.entrenador?.estrellas || 2), 1, 5);
+    const maxCambiosPlan = Math.max(3, Math.min(5, Number(planCfg.max_cambios || 5)));
+    const maxVentanasPlan = Math.max(1, Math.min(3, Number(planCfg.max_ventanas || 3)));
+    const reglasPlan = Array.isArray(planCfg.reglas)
+      ? planCfg.reglas.slice(0, 5).map((rg, idx) => ({ ...rg, _idx: idx, _ejecutada: false }))
+      : [];
+
     const maxCambiosBase =
       plan === 'AGRESIVO'
-        ? Math.min(5, 3 + (estrellas >= 3 ? 1 : 0) + (estrellas >= 5 ? 1 : 0))
+        ? Math.min(maxCambiosPlan, 3 + (estrellas >= 3 ? 1 : 0) + (estrellas >= 5 ? 1 : 0))
         : plan === 'CUIDAR_TITULARES'
-        ? Math.min(5, 3 + (estrellas >= 2 ? 1 : 0))
-        : Math.min(3, 2 + (estrellas >= 4 ? 1 : 0));
+        ? Math.min(maxCambiosPlan, 3 + (estrellas >= 2 ? 1 : 0))
+        : Math.min(maxCambiosPlan, 2 + (estrellas >= 4 ? 1 : 0));
 
     // Ventana de cambio entre minutos 46 (cuota MIN_45) y 82
     const minInicio = plan === 'AGRESIVO' ? 55 : plan === 'CUIDAR_TITULARES' ? 58 : 66;
@@ -28133,8 +28330,8 @@ function simularPartidoIndividual(partido) {
     const rotacionCancha = enCancha.filter((j) => j._cuota === 'ROTACION').length;
     const contBancoCount = banco.filter((b) => info.continuidadSet?.has(b.id)).length;
     const cuotaExtras = (hayMin45Banco ? 1 : 0) + revulsivosBanco + rotacionCancha;
-    const maxCambiosTotal = Math.min(5, Math.max(maxCambiosBase, contBancoCount + 1, cuotaExtras));
-    const objMinutos = Math.min(maxCambiosTotal, banco.length, 5);
+    const maxCambiosTotal = Math.min(maxCambiosPlan, Math.max(maxCambiosBase, contBancoCount + 1, cuotaExtras, reglasPlan.length));
+    const objMinutos = Math.min(maxCambiosTotal, banco.length, maxCambiosPlan);
     let intentosMin = 0;
     while (minutosObjetivo.length < objMinutos && intentosMin < 30) {
       const baseM = revulsivosBanco > 0 ? 63 + minutosObjetivo.length * 4 : 56 + minutosObjetivo.length * 5;
@@ -28191,6 +28388,10 @@ function simularPartidoIndividual(partido) {
       plan,
       estrellas,
       maxCambios: Math.min(maxCambiosTotal, banco.length),
+      maxVentanas: maxVentanasPlan,
+      ventanasUsadas: 0,
+      minutosVentanas: [],
+      reglasPlan,
       cambiosHechos: 0,
       minutosObjetivo,
       minutosJugados,
@@ -28275,9 +28476,96 @@ function simularPartidoIndividual(partido) {
     return elegido ? { id: elegido.id || null, nombre: elegido.nombre } : null;
   };
 
+  const registrarVentanaCambio = (eq, min) => {
+    // El entretiempo (45'/46') NO consume ventana reglamentaria
+    if (min === 45 || min === 46) return true;
+    if (eq.minutosVentanas.includes(min)) return true;
+    if (eq.ventanasUsadas >= eq.maxVentanas) return false;
+    eq.ventanasUsadas += 1;
+    eq.minutosVentanas.push(min);
+    return true;
+  };
+
+  const condicionReglaCambioCumple = (cond, difMarcador) => {
+    if (cond === 'GANANDO') return difMarcador > 0;
+    if (cond === 'EMPATANDO') return difMarcador === 0;
+    if (cond === 'PERDIENDO') return difMarcador < 0;
+    return true;
+  };
+
+  const ejecutarCambioEq = (eq, sale, entra, min, motivo, cronica) => {
+    if (!sale || !entra || eq.cambiosHechos >= eq.maxCambios) return false;
+    const idxSale = eq.enCancha.findIndex((j) => j.id === sale.id && j.nombre === sale.nombre);
+    const idxEntra = eq.banco.findIndex((j) => j.id === entra.id && j.nombre === entra.nombre);
+    if (idxSale === -1 || idxEntra === -1) return false;
+    eq.enCancha.splice(idxSale, 1);
+    const entranteObj = { ...entra, _entroMin: min };
+    eq.enCancha.push(entranteObj);
+    eq.banco.splice(idxEntra, 1);
+    eq.cambiosHechos += 1;
+    if (sale.id) eq.minutosJugados.set(sale.id, min);
+    if (entranteObj.id) eq.minutosJugados.set(entranteObj.id, Math.max(1, 90 - min));
+    cronica.push({
+      tipo: 'CAMBIO',
+      min,
+      lado: eq.lado,
+      sale: sale.nombre,
+      entra: entranteObj.nombre,
+      sale_id: sale.id || null,
+      entra_id: entranteObj.id || null,
+      motivo,
+    });
+    return true;
+  };
+
   const evaluarSustitucionMinuto = (eq, min, difMarcador, cronica) => {
-    if (min !== 46 && (min < 55 || min > 82)) return;
     if (eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) return;
+
+    // 1. Prioridad absoluta: reglas preestablecidas por el mánager en clubes.dt_plan_cambios
+    //    Agrupando en la misma ventana los cambios cercanos (<= 4 min) para no superar las 3 ventanas.
+    const reglasPendientes = Array.isArray(eq.reglasPlan)
+      ? eq.reglasPlan.filter((rg) => !rg._ejecutada && condicionReglaCambioCumple(rg.condicion, difMarcador))
+      : [];
+    const reglasDisparo = reglasPendientes.filter((rg) => min >= rg.minuto);
+    if (reglasDisparo.length > 0) {
+      const puedeAbrir = min === 45 || min === 46 || eq.minutosVentanas.includes(min) || eq.ventanasUsadas < eq.maxVentanas;
+      if (puedeAbrir) {
+        const cercanas = reglasPendientes.filter((rg) => rg.minuto <= min + 4);
+        let huboEjecucionPlan = false;
+        for (const rg of cercanas) {
+          if (eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) break;
+          const entraCand = rg.entra_jugador_id
+            ? eq.banco.find((b) => String(b.id) === String(rg.entra_jugador_id))
+            : eq.banco.slice().sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || b.media - a.media)[0];
+          if (!entraCand) { rg._ejecutada = true; continue; }
+          let saleCand = null;
+          if (rg.criterio_sale === 'JUGADOR' && rg.sale_jugador_id) {
+            saleCand = eq.enCancha.find((j) => String(j.id) === String(rg.sale_jugador_id));
+          } else if (['POR', 'DEF', 'MED', 'DEL'].includes(rg.criterio_sale)) {
+            saleCand = eq.enCancha
+              .filter((j) => j.posicion === rg.criterio_sale)
+              .sort((a, b) => (a.forma - b.forma) || (a._entroMin - b._entroMin))[0];
+          }
+          if (!saleCand) {
+            saleCand = eq.enCancha
+              .filter((j) => (entraCand.posicion === 'POR' ? j.posicion === 'POR' : j.posicion !== 'POR'))
+              .sort((a, b) => (a.forma - b.forma) || (a._entroMin - b._entroMin))[0];
+          }
+          if (saleCand && ejecutarCambioEq(eq, saleCand, entraCand, min, `Plan del DT (${rg.condicion})`, cronica)) {
+            huboEjecucionPlan = true;
+          }
+          rg._ejecutada = true;
+        }
+        if (huboEjecucionPlan) {
+          registrarVentanaCambio(eq, min);
+          return;
+        }
+      }
+    }
+
+    if (min !== 46 && (min < 55 || min > 82)) return;
+    const puedeVentanaAuto = min === 46 || eq.minutosVentanas.includes(min) || eq.ventanasUsadas < eq.maxVentanas;
+    if (!puedeVentanaAuto) return;
 
     const min45Banco = min === 46 ? eq.banco.filter((b) => b._cuota === 'MIN_45') : [];
     const revulsivoBanco = min >= 60 && min <= 74 ? eq.banco.filter((b) => b._cuota === 'REVULSIVO_20_30') : [];
@@ -28374,29 +28662,9 @@ function simularPartidoIndividual(partido) {
     const sale = poolSale[0];
     if (!sale) return;
 
-    const idxSale = eq.enCancha.findIndex((j) => j.id === sale.id && j.nombre === sale.nombre);
-    const idxEntra = eq.banco.findIndex((j) => j.id === candidatoEntra.id && j.nombre === candidatoEntra.nombre);
-    if (idxSale === -1 || idxEntra === -1) return;
-
-    eq.enCancha.splice(idxSale, 1);
-    const entranteObj = { ...candidatoEntra, _entroMin: min };
-    eq.enCancha.push(entranteObj);
-    eq.banco.splice(idxEntra, 1);
-    eq.cambiosHechos += 1;
-
-    if (sale.id) eq.minutosJugados.set(sale.id, min);
-    if (entranteObj.id) eq.minutosJugados.set(entranteObj.id, Math.max(1, 90 - min));
-
-    cronica.push({
-      tipo: 'CAMBIO',
-      min,
-      lado: eq.lado,
-      sale: sale.nombre,
-      entra: entranteObj.nombre,
-      sale_id: sale.id || null,
-      entra_id: entranteObj.id || null,
-      motivo,
-    });
+    if (ejecutarCambioEq(eq, sale, candidatoEntra, min, motivo, cronica)) {
+      registrarVentanaCambio(eq, min);
+    }
   };
 
   const evaluarDisciplinaYLesion = (eq, min, cronica) => {
@@ -28502,8 +28770,8 @@ function simularPartidoIndividual(partido) {
         eq.minutosJugados.set(les.id, Math.max(1, minLesion - (les._entroMin || 0)));
 
         const supPool = eq.banco.filter((b) => b.posicion !== 'POR' && !obtenerLesionJugador(b.id));
-        if (eq.cambiosHechos < 5 && supPool.length > 0) {
-          supPool.sort((a, b) => b.media - a.media);
+        if (eq.cambiosHechos < eq.maxCambios && supPool.length > 0) {
+          supPool.sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || b.media - a.media);
           const entra = supPool[0];
           const idxSup = eq.banco.findIndex((b) => b.id === entra.id && b.nombre === entra.nombre);
           if (idxSup !== -1) eq.banco.splice(idxSup, 1);
@@ -29923,6 +30191,8 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
 
   let actualizacionSalaConfirmada = false;
+  state.simulandoFecha = true;
+  state._avisadoReemplazoClubIds = new Set();
   try {
   // Filtrar estrictamente a una sola fecha (salvo lotes sincronizados Apertura Octavos + PN J17 o Clausura + PN J18+)
   const esLoteSincronizado = partidosASimular.some((p) => Boolean(p?._sincronizado));
@@ -29932,7 +30202,17 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     : partidosASimular.filter((p) => Number(p?.jornada || jornadaActual) === jornadaObjetivoSim);
   const loteFinalSim = partidosUnaFecha.length > 0 ? partidosUnaFecha : partidosASimular;
 
-  const actualizadosConMin = loteFinalSim.map(simularPartidoIndividual);
+  // Simular en lotes de 4 partidos cediendo el hilo al navegador entre lotes (cero renderizarTodo adentro del bucle)
+  const actualizadosConMin = [];
+  const totalSimPartidos = loteFinalSim.length;
+  for (let iSim = 0; iSim < totalSimPartidos; iSim += 4) {
+    const subLote = loteFinalSim.slice(iSim, iSim + 4);
+    for (const pSub of subLote) {
+      actualizadosConMin.push(simularPartidoIndividual(pSub));
+    }
+    actualizarProgresoSimulacion(Math.min(totalSimPartidos, iSim + subLote.length), totalSimPartidos);
+    await new Promise((r) => setTimeout(r, 0));
+  }
   const minutosRealesPorJugador = new Map();
   const sustituidoEntradaSet = new Set();
   const sustituidoSalidaSet = new Set();
@@ -30720,7 +31000,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     // no bloquear persistencia de partidos si falla resumen compacto
   }
 
-  await db.actualizarLote('partidos', actualizadosPartidos);
+  await db.actualizarLote('partidos', actualizadosPartidos, state.sala.id, { batchSize: 25, returning: 'minimal' });
   const actualizadosById = new Map(actualizadosPartidos.map((p) => [p.id, p]));
   const partidosMerged = (state.partidos || []).map((p) => actualizadosById.get(p.id) || p);
   for (const pUpd of actualizadosPartidos) {
@@ -30763,9 +31043,9 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
       );
     }
   }
-  await db.actualizarLote('participantes_competicion', participantesRecalculados);
-  if (clubesActualizados.length > 0) await db.actualizarLote('clubes', clubesActualizados);
-  if (jugadoresEstadoUpdates.length > 0) await db.actualizarLote('jugadores', jugadoresEstadoUpdates);
+  await db.actualizarLote('participantes_competicion', participantesRecalculados, state.sala.id, { batchSize: 50, returning: 'minimal' });
+  if (clubesActualizados.length > 0) await db.actualizarLote('clubes', clubesActualizados, state.sala.id, { batchSize: 6, returning: 'minimal' });
+  if (jugadoresEstadoUpdates.length > 0) await db.actualizarLote('jugadores', jugadoresEstadoUpdates, state.sala.id, { batchSize: 50, returning: 'minimal' });
   for (const nCr of noticiasCrisis) {
     await publicarNoticiaChat(state.sala.id, nCr.club, 'Boletín Financiero', nCr.mensaje, 'NEGOCIACION');
   }
@@ -30904,7 +31184,30 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     }
   }
 
-  const mundo = await db.cargarMundoCompleto(state.sala.id);
+  // Sincronizar cambios directamente en memoria (sin cargarMundoCompleto)
+  state.partidos = partidosMerged;
+  if (participantesRecalculados.length > 0) {
+    const partMemMap = new Map(participantesRecalculados.map((p) => [`${p.competicion_id}_${p.club_id}`, p]));
+    state.participantes = (state.participantes || []).map((p) => partMemMap.get(`${p.competicion_id}_${p.club_id}`) || p);
+  }
+  if (clubesActualizados.length > 0) {
+    const clubMemUpd = new Map(clubesActualizados.map((c) => [c.id, c]));
+    state.clubes = (state.clubes || []).map((c) => (clubMemUpd.has(c.id) ? { ...c, ...clubMemUpd.get(c.id) } : c));
+  }
+  if (jugadoresEstadoUpdates.length > 0) {
+    const jugMemUpd = new Map(jugadoresEstadoUpdates.map((j) => [j.id, j]));
+    state.jugadores = (state.jugadores || []).map((j) => (jugMemUpd.has(j.id) ? { ...j, ...jugMemUpd.get(j.id) } : j));
+  }
+  const mundo = {
+    sala: state.sala,
+    competiciones: state.competiciones || [],
+    clubes: state.clubes || [],
+    participantes: state.participantes || [],
+    jugadores: state.jugadores || [],
+    partidos: state.partidos || [],
+    movimientos: state.movimientos || [],
+    ofertas: state.ofertas || [],
+  };
   const clubPostMap = new Map(mundo.clubes.map((c) => [c.id, c]));
   const nuevasCompeticiones = [];
   const nuevosPartidos = [];
@@ -31452,12 +31755,42 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     if (updatesPremio.length > 0) await db.actualizarLote('clubes', updatesPremio);
   }
 
-  if (nuevosParticipantesCopas.length > 0) await db.insertar('participantes_competicion', nuevosParticipantesCopas);
-  if (nuevosMovimientos.length > 0) await db.insertar('movimientos_financieros', nuevosMovimientos);
-  if (nuevosPartidos.length > 0) await db.insertar('partidos', nuevosPartidos);
-  if (nuevasCompeticiones.length > 0) await db.actualizarLote('competiciones', nuevasCompeticiones);
+  if (nuevosParticipantesCopas.length > 0) {
+    await db.insertar('participantes_competicion', nuevosParticipantesCopas);
+    state.participantes = [...(state.participantes || []), ...nuevosParticipantesCopas];
+  }
+  if (nuevosMovimientos.length > 0) {
+    await db.insertar('movimientos_financieros', nuevosMovimientos);
+    state.movimientos = [...nuevosMovimientos, ...(state.movimientos || [])].slice(0, 150);
+  }
+  if (nuevosPartidos.length > 0) {
+    await db.insertar('partidos', nuevosPartidos);
+    state.partidos = [...(state.partidos || []), ...nuevosPartidos];
+  }
+  if (nuevasCompeticiones.length > 0) {
+    await db.actualizarLote('competiciones', nuevasCompeticiones, state.sala.id, { returning: 'minimal' });
+    const compUpdMem = new Map(nuevasCompeticiones.map((c) => [c.id, c]));
+    state.competiciones = (state.competiciones || []).map((c) => (compUpdMem.has(c.id) ? { ...c, ...compUpdMem.get(c.id) } : c));
+  }
+  if (premiosCopaDeltas.size > 0) {
+    const clubPremMap = new Map((state.clubes || []).map((c) => [c.id, c]));
+    state.clubes = (state.clubes || []).map((c) => {
+      const prem = premiosCopaDeltas.get(c.id);
+      return prem && clubPremMap.has(c.id) ? { ...c, presupuesto: (c.presupuesto || 0) + prem } : c;
+    });
+  }
 
-  const mundoPost = await db.cargarMundoCompleto(state.sala.id);
+  // Leer directamente state en memoria en lugar de ejecutar cargarMundoCompleto
+  const mundoPost = {
+    sala: state.sala,
+    competiciones: state.competiciones || [],
+    clubes: state.clubes || [],
+    participantes: state.participantes || [],
+    jugadores: state.jugadores || [],
+    partidos: state.partidos || [],
+    movimientos: state.movimientos || [],
+    ofertas: state.ofertas || [],
+  };
   const partidosPendientesTotales = mundoPost.partidos.filter(
     (p) => p.temporada === mundoPost.sala.temporada_actual && !p.jugado
   );
@@ -32129,8 +32462,10 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   }
 
   if (recargarUI) {
+    // Único renderizarTodo() al finalizar toda la fecha (cero abrirSala / cargarMundoCompleto en cascada)
     if (!estaVivoEnPantallaActivo()) {
-      await abrirSala(state.sala.id);
+      invalidarCacheCalculosPerf();
+      renderizarTodo();
     }
     if (obrasCompletadasMiClub.length > 0) {
       toast(`Obra finalizada en estadio: ${obrasCompletadasMiClub.join(', ')}`);
@@ -32141,18 +32476,11 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     if (mercadoNotifsMiClub.length > 0) {
       toast(mercadoNotifsMiClub[0]);
     }
-  } else {
-    const refrescado = await db.cargarMundoCompleto(state.sala.id);
-    state.sala = refrescado.sala;
-    state.competiciones = refrescado.competiciones;
-    state.clubes = refrescado.clubes;
-    state.participantes = refrescado.participantes;
-    state.jugadores = refrescado.jugadores;
-    state.partidos = refrescado.partidos;
-    state.movimientos = refrescado.movimientos || [];
-    state.ofertas = refrescado.ofertas_mercado || refrescado.ofertas_fichajes || [];
   }
   } finally {
+    state.simulandoFecha = false;
+    state._avisadoReemplazoClubIds = null;
+    actualizarProgresoSimulacion(-1, 0);
     if (!actualizacionSalaConfirmada) {
       await liberarCandadoAvanceSala(salaIdSim, { limpiarVivo: true });
     }
@@ -37683,9 +38011,22 @@ async function moverJugadorTacticaGrupo(jugadorId, nuevoGrupo) {
   const idxLocal = state.jugadores.findIndex((x) => x.id === jugadorId);
   const prevJug = idxLocal !== -1 ? state.jugadores[idxLocal] : null;
   const esTitularNuevo = target === 'TITULAR';
+  const grupoAtrNuevo = normalizarGrupoPlantelAtributo(target);
 
   gruposMap[jugadorId] = target;
   const nextDir = { ...dir, grupos_plantel: gruposMap };
+
+  // Calcular orden_banco persistido en atributos (sin columnas nuevas)
+  const supActuales = plantel
+    .filter((x) => x.id !== jugadorId && obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'CONVOCADO')
+    .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || Number(b.media || 0) - Number(a.media || 0));
+  const ordenBancoNuevo = grupoAtrNuevo === 'SUPLENTE' ? supActuales.length : null;
+  const prevAtr = prevJug?.atributos && typeof prevJug.atributos === 'object' ? prevJug.atributos : {};
+  const nextAtr = {
+    ...prevAtr,
+    grupo_plantel: grupoAtrNuevo,
+    orden_banco: ordenBancoNuevo,
+  };
 
   club.directiva_presidente = nextDir;
   if (idxLocal !== -1) {
@@ -37693,6 +38034,7 @@ async function moverJugadorTacticaGrupo(jugadorId, nuevoGrupo) {
       ...state.jugadores[idxLocal],
       titular: esTitularNuevo,
       grupo_plantel: target,
+      atributos: nextAtr,
     };
   }
   if (state.tacticaSeleccionadoId === jugadorId) {
@@ -37701,8 +38043,8 @@ async function moverJugadorTacticaGrupo(jugadorId, nuevoGrupo) {
   renderTactica();
 
   try {
-    await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir });
-    await db.actualizarPorId('jugadores', jugadorId, { titular: esTitularNuevo });
+    await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir }, state.sala?.id, null, { returning: 'minimal' });
+    await db.actualizarPorId('jugadores', jugadorId, { titular: esTitularNuevo, atributos: nextAtr }, state.sala?.id, null, { returning: 'minimal' });
     toast(`${jug.nombre} → ${etiquetaCortaGrupoPlantel(target)}`);
     return true;
   } catch (err) {
@@ -37711,6 +38053,42 @@ async function moverJugadorTacticaGrupo(jugadorId, nuevoGrupo) {
     renderTactica();
     console.error('Error al mover jugador de grupo:', err);
     toast(`No se pudo mover a ${jug.nombre}: ${err?.message || 'reintentá'}`, 'error');
+    return false;
+  }
+}
+
+async function reordenarSuplenteTactica(jugadorId, dirDelta) {
+  const club = state.clubes.find((c) => c.id === state.miClubId);
+  if (!club || !jugadorId || !dirDelta) return false;
+  const { plantel, convDefaultSet } = obtenerContextoGruposPlantel(club);
+  const suplentesOrd = plantel
+    .filter((x) => obtenerGrupoPlantelJugador(x, club, convDefaultSet) === 'CONVOCADO')
+    .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || Number(b.media || 0) - Number(a.media || 0));
+  const idx = suplentesOrd.findIndex((x) => x.id === jugadorId);
+  const dest = idx + (dirDelta < 0 ? -1 : 1);
+  if (idx === -1 || dest < 0 || dest >= suplentesOrd.length) return false;
+
+  const tmp = suplentesOrd[idx];
+  suplentesOrd[idx] = suplentesOrd[dest];
+  suplentesOrd[dest] = tmp;
+
+  const updates = [];
+  suplentesOrd.forEach((s, ordenIdx) => {
+    const iMem = state.jugadores.findIndex((j) => j.id === s.id);
+    if (iMem === -1) return;
+    const prevAtr = state.jugadores[iMem].atributos && typeof state.jugadores[iMem].atributos === 'object'
+      ? state.jugadores[iMem].atributos
+      : {};
+    const nextAtr = { ...prevAtr, grupo_plantel: 'SUPLENTE', orden_banco: ordenIdx };
+    state.jugadores[iMem] = { ...state.jugadores[iMem], titular: false, grupo_plantel: 'CONVOCADO', atributos: nextAtr };
+    updates.push({ id: s.id, titular: false, atributos: nextAtr });
+  });
+  renderTactica();
+  try {
+    await db.actualizarLote('jugadores', updates, state.sala?.id, { batchSize: 50, returning: 'minimal' });
+    return true;
+  } catch (err) {
+    toast(`No se pudo reordenar el banco: ${err?.message || 'reintentá'}`, 'error');
     return false;
   }
 }
@@ -37753,6 +38131,12 @@ async function intercambiarTitularSuplente(jugadorId) {
 
     const titularOtroNuevo = grupoJug === 'TITULAR';
     const titularJugNuevo = grupoOtro === 'TITULAR';
+    const atrOtroPrev = prevOtro?.atributos && typeof prevOtro.atributos === 'object' ? prevOtro.atributos : {};
+    const atrJugPrev = prevJug?.atributos && typeof prevJug.atributos === 'object' ? prevJug.atributos : {};
+    const ordenOtro = grupoJug === 'CONVOCADO' ? obtenerOrdenBancoJugador(prevJug) : null;
+    const ordenJug = grupoOtro === 'CONVOCADO' ? obtenerOrdenBancoJugador(prevOtro) : null;
+    const atrOtroNext = { ...atrOtroPrev, grupo_plantel: normalizarGrupoPlantelAtributo(grupoJug), orden_banco: ordenOtro !== 999 ? ordenOtro : 0 };
+    const atrJugNext = { ...atrJugPrev, grupo_plantel: normalizarGrupoPlantelAtributo(grupoOtro), orden_banco: ordenJug !== 999 ? ordenJug : 0 };
 
     gruposMap[otro.id] = grupoJug;
     gruposMap[jug.id] = grupoOtro;
@@ -37764,6 +38148,7 @@ async function intercambiarTitularSuplente(jugadorId) {
         ...state.jugadores[idxOtro],
         titular: titularOtroNuevo,
         grupo_plantel: grupoJug,
+        atributos: atrOtroNext,
       };
     }
     if (idxJug !== -1) {
@@ -37771,17 +38156,18 @@ async function intercambiarTitularSuplente(jugadorId) {
         ...state.jugadores[idxJug],
         titular: titularJugNuevo,
         grupo_plantel: grupoOtro,
+        atributos: atrJugNext,
       };
     }
     state.tacticaSeleccionadoId = null;
     renderTactica();
 
     try {
-      await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir });
+      await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir }, state.sala?.id, null, { returning: 'minimal' });
       await db.actualizarLote('jugadores', [
-        { id: otro.id, titular: titularOtroNuevo },
-        { id: jug.id, titular: titularJugNuevo },
-      ]);
+        { id: otro.id, titular: titularOtroNuevo, atributos: atrOtroNext },
+        { id: jug.id, titular: titularJugNuevo, atributos: atrJugNext },
+      ], state.sala?.id, { batchSize: 50, returning: 'minimal' });
       toast(`Intercambio: ${otro.nombre} → ${etiquetaCortaGrupoPlantel(grupoJug)} · ${jug.nombre} → ${etiquetaCortaGrupoPlantel(grupoOtro)}`);
     } catch (err) {
       club.directiva_presidente = prevDir;
@@ -39909,10 +40295,31 @@ async function autoAlinearSegunFormacion() {
     if (!elegidos.has(j.id)) elegidos.add(j.id);
   }
 
-  const cambios = plantilla.map((j) => ({ id: j.id, titular: elegidos.has(j.id) }));
-  await db.actualizarLote('jugadores', cambios);
+  let idxBanco = 0;
+  const cambios = [];
+  const dir = obtenerDirectivaPresidente(club);
+  const nextGruposMap = { ...(dir.grupos_plantel && typeof dir.grupos_plantel === 'object' ? dir.grupos_plantel : {}) };
+  for (const j of plantilla) {
+    const esTit = elegidos.has(j.id);
+    const esSup = !esTit && idxBanco < CUPO_CONVOCADOS_BANCO;
+    const grupoAtr = esTit ? 'TITULAR' : esSup ? 'SUPLENTE' : 'RESERVA';
+    const grupoUi = esTit ? 'TITULAR' : esSup ? 'CONVOCADO' : 'RESERVA';
+    const ordenBanco = esSup ? idxBanco++ : null;
+    const prevAtr = j.atributos && typeof j.atributos === 'object' ? j.atributos : {};
+    const nextAtr = { ...prevAtr, grupo_plantel: grupoAtr, orden_banco: ordenBanco };
+    nextGruposMap[j.id] = grupoUi;
+    const iMem = state.jugadores.findIndex((x) => x.id === j.id);
+    if (iMem !== -1) {
+      state.jugadores[iMem] = { ...state.jugadores[iMem], titular: esTit, grupo_plantel: grupoUi, atributos: nextAtr };
+    }
+    cambios.push({ id: j.id, titular: esTit, atributos: nextAtr });
+  }
+  const nextDir = { ...dir, grupos_plantel: nextGruposMap };
+  club.directiva_presidente = nextDir;
+  await db.actualizarPorId('clubes', club.id, { directiva_presidente: nextDir }, state.sala?.id, null, { returning: 'minimal' });
+  await db.actualizarLote('jugadores', cambios, state.sala?.id, { batchSize: 50, returning: 'minimal' });
   state.tacticaSeleccionadoId = null;
-  await abrirSala(state.sala.id);
+  renderTactica();
   toast(`XI titular optimizado para ${club.tactica}`);
 }
 
@@ -43504,7 +43911,9 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
   });
 
   const titulares = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'TITULAR');
-  const suplentes = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'CONVOCADO');
+  const suplentes = jugadoresClub
+    .filter((j) => grupoJugadorMap.get(j.id) === 'CONVOCADO')
+    .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || b.media - a.media);
   const reserva = jugadoresClub.filter((j) => grupoJugadorMap.get(j.id) === 'RESERVA');
 
   // Asignar los 11 titulares a los 11 sectores tácticos de la formación respetando salas.config_competiciones.alineacion_sectores
@@ -43651,17 +44060,27 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
               </div>`
             : ''
         }
-        <div class="grid grid-cols-2 gap-1.5">
-          ${destinos
-            .map(
-              (d) => `<button
-                type="button"
-                data-tac-jug="${esc(j.id)}"
-                data-tac-destino="${d.destino}"
-                class="btn-tac-mover min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${d.cls}"
-              >${d.label}</button>`
-            )
-            .join('')}
+        <div class="${grupo === 'CONVOCADO' ? 'flex items-center gap-1.5' : ''}">
+          ${
+            grupo === 'CONVOCADO'
+              ? `<div class="flex items-center gap-1 shrink-0">
+                  <button type="button" data-tac-orden-jug="${esc(j.id)}" data-tac-orden-dir="-1" title="Subir en el orden del banco" class="btn-tac-orden min-w-[30px] min-h-[38px] rounded-lg border border-white/15 bg-panel hover:bg-slate-700 text-xs text-slate-200 font-bold">↑</button>
+                  <button type="button" data-tac-orden-jug="${esc(j.id)}" data-tac-orden-dir="1" title="Bajar en el orden del banco" class="btn-tac-orden min-w-[30px] min-h-[38px] rounded-lg border border-white/15 bg-panel hover:bg-slate-700 text-xs text-slate-200 font-bold">↓</button>
+                </div>`
+              : ''
+          }
+          <div class="grid grid-cols-2 gap-1.5 flex-1">
+            ${destinos
+              .map(
+                (d) => `<button
+                  type="button"
+                  data-tac-jug="${esc(j.id)}"
+                  data-tac-destino="${d.destino}"
+                  class="btn-tac-mover min-h-[38px] px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold transition-colors ${d.cls}"
+                >${d.label}</button>`
+              )
+              .join('')}
+          </div>
         </div>
       </div>`;
   };
@@ -43828,7 +44247,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
                 </button>
               </div>
 
-              <div class="pt-2 border-t border-white/10 space-y-2">
+              <div class="pt-2 border-t border-white/10 space-y-2.5">
                 <div class="flex items-center justify-between gap-2">
                   <h3 class="text-xs font-semibold text-slate-300">Plan de Cambios del DT (Min. 55’–80’)</h3>
                   <span class="text-[11px] text-amber-300 tabular-nums">${continuidadSet.size} c/ pedido de continuidad</span>
@@ -43848,6 +44267,67 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
                     .join('')}
                 </div>
                 <p class="text-[11px] text-slate-400">${esc(PLANES_CAMBIOS_DT[planCambiosAct].resumen)}</p>
+
+                ${(() => {
+                  const planAdv = normalizarPlanCambiosDt(club.dt_plan_cambios, club);
+                  const reglasAct = Array.isArray(planAdv.reglas) ? planAdv.reglas : [];
+                  const opcionesSale = [
+                    `<option value="CANSADO">Más cansado</option>`,
+                    `<option value="POR">POR cansado</option>`,
+                    `<option value="DEF">DEF cansado</option>`,
+                    `<option value="MED">MED cansado</option>`,
+                    `<option value="DEL">DEL cansado</option>`,
+                    ...titulares.map((t) => `<option value="J:${esc(t.id)}">${esc(t.nombre)} (${t.posicion})</option>`),
+                  ];
+                  return `
+                    <div class="p-3 rounded-xl bg-canvas/70 border border-white/10 space-y-2">
+                      <div class="flex flex-wrap items-center justify-between gap-2">
+                        <span class="text-[11px] font-bold text-emerald-300">Plan preestablecido (máx ${planAdv.max_ventanas} ventanas · entretiempo no cuenta)</span>
+                        <button id="btn-guardar-plan-avanzado" type="button" class="min-h-[32px] px-2.5 rounded-lg bg-emerald-600/25 hover:bg-emerald-600/40 border border-emerald-500/40 text-[11px] font-semibold text-emerald-200">
+                          Guardar plan
+                        </button>
+                      </div>
+                      <div class="grid grid-cols-2 gap-2">
+                        <label class="text-[11px] text-slate-400 flex items-center justify-between gap-2">
+                          <span>Máx. cambios</span>
+                          <select id="sel-plan-max-cambios" class="min-h-[34px] px-2 rounded-lg bg-panel border border-white/15 text-xs text-white font-mono">
+                            ${[3, 4, 5].map((n) => `<option value="${n}" ${planAdv.max_cambios === n ? 'selected' : ''}>${n}</option>`).join('')}
+                          </select>
+                        </label>
+                        <label class="text-[11px] text-slate-400 flex items-center justify-between gap-2">
+                          <span>Ventanas (reg.)</span>
+                          <select id="sel-plan-max-ventanas" class="min-h-[34px] px-2 rounded-lg bg-panel border border-white/15 text-xs text-white font-mono">
+                            ${[1, 2, 3].map((n) => `<option value="${n}" ${planAdv.max_ventanas === n ? 'selected' : ''}>${n}</option>`).join('')}
+                          </select>
+                        </label>
+                      </div>
+                      <div id="plan-reglas-list" class="space-y-1.5">
+                        ${reglasAct.length === 0
+                          ? `<p class="text-[10px] text-slate-500">Sin reglas fijas. Podés agregar hasta 5 cambios programados.</p>`
+                          : reglasAct.map((rg, idx) => {
+                              const saleSel = rg.criterio_sale === 'JUGADOR' && rg.sale_jugador_id ? `J:${rg.sale_jugador_id}` : rg.criterio_sale;
+                              return `
+                                <div class="plan-regla-row grid grid-cols-12 gap-1 items-center" data-regla-idx="${idx}">
+                                  <input type="number" min="1" max="90" value="${rg.minuto}" class="inp-rg-min col-span-2 min-h-[32px] px-1.5 rounded-lg bg-panel border border-white/15 text-[11px] font-mono text-white" title="Minuto objetivo" />
+                                  <select class="sel-rg-sale col-span-4 min-h-[32px] px-1.5 rounded-lg bg-panel border border-white/15 text-[10px] text-white">
+                                    ${opcionesSale.map((opt) => opt.replace(`value="${saleSel}"`, `value="${saleSel}" selected`)).join('')}
+                                  </select>
+                                  <select class="sel-rg-entra col-span-3 min-h-[32px] px-1.5 rounded-lg bg-panel border border-white/15 text-[10px] text-white">
+                                    <option value="">Auto (banco)</option>
+                                    ${suplentes.map((s) => `<option value="${esc(s.id)}" ${String(rg.entra_jugador_id) === String(s.id) ? 'selected' : ''}>${esc(s.nombre)} (${s.posicion})</option>`).join('')}
+                                  </select>
+                                  <select class="sel-rg-cond col-span-2 min-h-[32px] px-1 rounded-lg bg-panel border border-white/15 text-[10px] text-white">
+                                    ${CONDICIONES_CAMBIO_DT.map((c) => `<option value="${c}" ${rg.condicion === c ? 'selected' : ''}>${c}</option>`).join('')}
+                                  </select>
+                                  <button type="button" data-del-regla="${idx}" class="btn-del-regla col-span-1 min-h-[32px] rounded-lg bg-rose-600/20 hover:bg-rose-600/35 text-rose-300 text-xs font-bold">×</button>
+                                </div>`;
+                            }).join('')}
+                      </div>
+                      ${reglasAct.length < 5
+                        ? `<button id="btn-add-regla-cambio" type="button" class="w-full min-h-[32px] rounded-lg border border-dashed border-white/20 hover:border-emerald-400/50 text-[11px] font-semibold text-slate-300 hover:text-emerald-300">+ Agregar regla de cambio (${reglasAct.length}/5)</button>`
+                        : ''}
+                    </div>`;
+                })()}
               </div>
 
               <div class="pt-3 border-t border-white/10 space-y-2.5">
@@ -44138,6 +44618,66 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
       const jugId = sel.dataset.tacJug;
       const slotDestino = sel.value;
       if (jugId && slotDestino) asignarSectorATitular(jugId, slotDestino);
+    };
+  });
+
+  const leerPlanCambiosForm = () => {
+    const base = normalizarPlanCambiosDt(club.dt_plan_cambios, club);
+    const max_cambios = Number(document.getElementById('sel-plan-max-cambios')?.value || base.max_cambios || 5);
+    const max_ventanas = Number(document.getElementById('sel-plan-max-ventanas')?.value || base.max_ventanas || 3);
+    const reglas = [];
+    document.querySelectorAll('#plan-reglas-list .plan-regla-row').forEach((row) => {
+      const min = Number(row.querySelector('.inp-rg-min')?.value || 60);
+      const saleVal = String(row.querySelector('.sel-rg-sale')?.value || 'CANSADO');
+      const entraVal = String(row.querySelector('.sel-rg-entra')?.value || '');
+      const condVal = String(row.querySelector('.sel-rg-cond')?.value || 'SIEMPRE');
+      const esJug = saleVal.startsWith('J:');
+      reglas.push({
+        minuto: min,
+        criterio_sale: esJug ? 'JUGADOR' : saleVal,
+        sale_jugador_id: esJug ? saleVal.slice(2) : '',
+        entra_jugador_id: entraVal,
+        condicion: condVal,
+      });
+    });
+    return { ...base, max_cambios, max_ventanas, reglas: reglas.slice(0, 5) };
+  };
+
+  const btnGuardarPlanAdv = document.getElementById('btn-guardar-plan-avanzado');
+  if (btnGuardarPlanAdv) {
+    btnGuardarPlanAdv.onclick = async () => {
+      btnGuardarPlanAdv.disabled = true;
+      await guardarPlanCambiosDtAvanzado(club.id, leerPlanCambiosForm());
+    };
+  }
+
+  const btnAddRegla = document.getElementById('btn-add-regla-cambio');
+  if (btnAddRegla) {
+    btnAddRegla.onclick = () => {
+      const actual = leerPlanCambiosForm();
+      if (actual.reglas.length >= 5) return;
+      actual.reglas.push({ minuto: Math.min(85, 60 + actual.reglas.length * 5), criterio_sale: 'CANSADO', sale_jugador_id: '', entra_jugador_id: '', condicion: 'SIEMPRE' });
+      club.dt_plan_cambios = normalizarPlanCambiosDt(actual, club);
+      renderTactica();
+    };
+  }
+
+  document.querySelectorAll('.btn-del-regla').forEach((b) => {
+    b.onclick = () => {
+      const idx = Number(b.dataset.delRegla);
+      const actual = leerPlanCambiosForm();
+      actual.reglas = actual.reglas.filter((_, i) => i !== idx);
+      club.dt_plan_cambios = normalizarPlanCambiosDt(actual, club);
+      renderTactica();
+    };
+  });
+
+  document.querySelectorAll('.btn-tac-orden').forEach((b) => {
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const jugId = b.dataset.tacOrdenJug;
+      const dir = Number(b.dataset.tacOrdenDir || 0);
+      if (jugId && dir) reordenarSuplenteTactica(jugId, dir);
     };
   });
 
