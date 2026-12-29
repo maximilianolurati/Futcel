@@ -205,11 +205,21 @@ export interface MvpPartido {
 }
 
 export interface EstadisticaTorneoJugador {
+  id?: string | null;
   nombre: string;
   clubId: string | null;
   clubNombre: string;
+  pos?: string | null;
+  pj?: number;
   goles: number;
   asistencias: number;
+  amarillas?: number;
+  rojas?: number;
+  sumaVal?: number;
+  pjVal?: number;
+  promedioValoracion?: number;
+  puntajeMvp?: number;
+  tarjetasPuntos?: number;
   mvps: number;
 }
 
@@ -1705,6 +1715,10 @@ export interface ResumenInicioDatos {
   doble_nacionalidad?: boolean | null;
   promedios_tabla?: PromedioClubRegistro[] | null;
   estadisticas_torneo?: EstadisticaTorneoJugador[] | null;
+  partidos?: Array<Record<string, unknown>> | null;
+  jugadores?: Array<Record<string, unknown>> | null;
+  participantes?: Array<Record<string, unknown>> | null;
+  clubes?: Array<Record<string, unknown>> | null;
   plantel_lista?: JugadorPlantelResumen[] | null;
   traspasos_pendientes?: TraspasoPendienteResumen[] | null;
   prestamos_salientes?: PrestamoSalienteResumen[] | null;
@@ -2766,6 +2780,342 @@ export const JUGADORES_SELECT_MIN =
   'id,sala_id,club_id,nombre,posicion,edad,media,potencial,valor,salario,anios_contrato,clausula_rescision,titular,en_mercado,retirado,dorsal,minutos_temporada,atributos,goles_temporada,asistencias_temporada,amarillas_temporada,rojas_temporada,goles,asistencias,amarillas,rojas,tarjetas_amarillas,tarjetas_rojas';
 export const PARTIDOS_SELECT_MIN =
   'id,sala_id,competicion_id,temporada,jornada,fase,grupo,local_id,visitante_id,goles_local,goles_visitante,penales_local,penales_visitante,jugado,fecha_programada,resumen_estadisticas';
+
+interface EntradaResumenNormalizada {
+  key: string;
+  nombre: string;
+  clubId: string | null;
+  goles: number;
+  asistencias: number;
+  amarillas: number;
+  rojas: number;
+  sumaVal: number;
+  pjVal: number;
+  pj: number;
+  mvps: number;
+}
+
+export function obtenerEntradasResumenPartidoTs(resumen: unknown): Array<[string, unknown]> {
+  if (!resumen || typeof resumen !== 'object') return [];
+  if (Array.isArray(resumen)) {
+    const out: Array<[string, unknown]> = [];
+    for (const item of resumen) {
+      if (Array.isArray(item) && item.length >= 2) {
+        out.push([String(item[0] ?? ''), item[1]]);
+      } else if (item && typeof item === 'object') {
+        const obj = item as Record<string, unknown>;
+        out.push([String(obj.jugador_id ?? obj.jugadorId ?? obj.id ?? obj.nombre ?? ''), obj]);
+      }
+    }
+    return out;
+  }
+  return Object.entries(resumen as Record<string, unknown>);
+}
+
+export function parsearEntradaResumenPartidoTs(jugadorKey: string, fila: unknown): EntradaResumenNormalizada | null {
+  if (fila == null) return null;
+  if (Array.isArray(fila)) {
+    const g = Number(fila[0] ?? 0);
+    const a = Number(fila[1] ?? 0);
+    const am = Number(fila[2] ?? 0);
+    const ro = Number(fila[3] ?? 0);
+    const val = Number(fila[4] ?? 0);
+    const pjRaw = fila[5];
+    const pjNum = pjRaw !== undefined && pjRaw !== null && pjRaw !== '' ? Number(pjRaw) : 1;
+    const pjSafe = Number.isFinite(pjNum) && pjNum > 0 ? pjNum : 1;
+    const nombre = fila[6] != null ? String(fila[6]).trim() : '';
+    const clubId = fila[7] != null && fila[7] !== '' ? String(fila[7]) : null;
+    const pjVal = val > 0 ? (pjRaw !== undefined && pjRaw !== null && Number(pjRaw) > 0 ? Number(pjRaw) : 1) : 0;
+    const sumaVal = val > 0 ? (pjVal > 1 && val <= 10 ? val * pjVal : val) : 0;
+    return {
+      key: jugadorKey != null ? String(jugadorKey) : '',
+      nombre,
+      clubId,
+      goles: Number.isFinite(g) ? g : 0,
+      asistencias: Number.isFinite(a) ? a : 0,
+      amarillas: Number.isFinite(am) ? am : 0,
+      rojas: Number.isFinite(ro) ? ro : 0,
+      sumaVal: Number.isFinite(sumaVal) ? sumaVal : 0,
+      pjVal: Number.isFinite(pjVal) ? pjVal : 0,
+      pj: pjSafe,
+      mvps: 0,
+    };
+  }
+  if (typeof fila === 'object') {
+    const o = fila as Record<string, unknown>;
+    const g = Number(o.goles ?? o.g ?? 0);
+    const a = Number(o.asistencias ?? o.asist ?? o.a ?? 0);
+    const am = Number(o.amarillas ?? o.tarjetas_amarillas ?? o.am ?? 0);
+    const ro = Number(o.rojas ?? o.tarjetas_rojas ?? o.ro ?? 0);
+    const pjRaw = o.pj ?? o.pj_val ?? o.pjVal ?? o.notasCount ?? o.notas_count;
+    const pjNum = pjRaw !== undefined && pjRaw !== null && pjRaw !== '' ? Number(pjRaw) : 1;
+    const pjSafe = Number.isFinite(pjNum) && pjNum > 0 ? pjNum : 1;
+    const sumaRaw = o.suma_val ?? o.sumaVal ?? o.sumaNotas ?? o.suma_notas;
+    const valRaw = o.valoracion ?? o.nota ?? o.promedio ?? o.promedioNota ?? o.avgNota;
+    let pjVal = 0;
+    let sumaVal = 0;
+    if (sumaRaw !== undefined && sumaRaw !== null && Number(sumaRaw) > 0) {
+      sumaVal = Number(sumaRaw);
+      pjVal = pjRaw !== undefined && pjRaw !== null && Number(pjRaw) > 0 ? Number(pjRaw) : 1;
+    } else if (valRaw !== undefined && valRaw !== null && Number(valRaw) > 0) {
+      const v = Number(valRaw);
+      pjVal = pjRaw !== undefined && pjRaw !== null && Number(pjRaw) > 0 ? Number(pjRaw) : 1;
+      sumaVal = pjVal > 1 && v <= 10 ? v * pjVal : v;
+    }
+    const nombre = o.nombre ?? o.jugador ?? o.name ?? '';
+    const clubId = o.club_id ?? o.clubId ?? null;
+    const mvps = Number(o.mvps ?? o.mvp ?? 0);
+    return {
+      key: String(o.id ?? o.jugador_id ?? o.jugadorId ?? jugadorKey ?? ''),
+      nombre: nombre != null ? String(nombre).trim() : '',
+      clubId: clubId != null && clubId !== '' ? String(clubId) : null,
+      goles: Number.isFinite(g) ? g : 0,
+      asistencias: Number.isFinite(a) ? a : 0,
+      amarillas: Number.isFinite(am) ? am : 0,
+      rojas: Number.isFinite(ro) ? ro : 0,
+      sumaVal: Number.isFinite(sumaVal) ? sumaVal : 0,
+      pjVal: Number.isFinite(pjVal) ? pjVal : 0,
+      pj: pjSafe,
+      mvps: Number.isFinite(mvps) ? mvps : 0,
+    };
+  }
+  return null;
+}
+
+export function enriquecerEstadisticaTorneoTs(r: EstadisticaTorneoJugador): EstadisticaTorneoJugador {
+  const goles = Number(r.goles || 0);
+  const asistencias = Number(r.asistencias || 0);
+  const amarillas = Number(r.amarillas || 0);
+  const rojas = Number(r.rojas || 0);
+  const pjVal = Number(r.pjVal || 0);
+  const sumaVal = Number(r.sumaVal || 0);
+  const promBase = Number(r.promedioValoracion || 0);
+  const promedioValoracion =
+    pjVal > 0 ? Math.round((sumaVal / pjVal) * 100) / 100 : Math.round(promBase * 100) / 100;
+  const puntajeMvp = Math.round(((goles * 3) + (asistencias * 2) + promedioValoracion) * 100) / 100;
+  const pj = Math.max(Number(r.pj || 0), pjVal);
+  return {
+    ...r,
+    pj,
+    goles,
+    asistencias,
+    amarillas,
+    rojas,
+    sumaVal,
+    pjVal,
+    promedioValoracion,
+    puntajeMvp,
+    tarjetasPuntos: amarillas + rojas * 3,
+    mvps: Number(r.mvps || 0),
+  };
+}
+
+export function calcularEstadisticasCompeticionTs(params: {
+  compId: string | null | undefined;
+  temporada: number;
+  partidos?: Array<Record<string, unknown>> | null;
+  jugadores?: Array<Record<string, unknown>> | null;
+  participantes?: Array<Record<string, unknown>> | null;
+  clubes?: Array<Record<string, unknown>> | null;
+  configCompeticiones?: Record<string, unknown> | null;
+  estadisticasPrecalculadas?: EstadisticaTorneoJugador[] | null;
+}): { rows: EstadisticaTorneoJugador[]; partidosConResumen: number } {
+  const { compId, temporada, partidos, jugadores, participantes, clubes, configCompeticiones, estadisticasPrecalculadas } = params;
+  const compStr = compId != null ? String(compId).trim() : '';
+  const jugList = Array.isArray(jugadores) ? jugadores : [];
+  const clubList = Array.isArray(clubes) ? clubes : [];
+  const partList = Array.isArray(partidos) ? partidos : [];
+  const inscrList = Array.isArray(participantes) ? participantes : [];
+
+  const jugPorId = new Map<string, Record<string, unknown>>();
+  for (const j of jugList) {
+    if (j && j.id != null) jugPorId.set(String(j.id), j);
+  }
+  const clubPorId = new Map<string, Record<string, unknown>>();
+  for (const c of clubList) {
+    if (c && c.id != null) clubPorId.set(String(c.id), c);
+  }
+
+  const partidosComp = compStr
+    ? partList.filter((p) => {
+        if (!p || !p.jugado) return false;
+        const pComp = String(p.competicion_id ?? '').trim();
+        const pTemp = Number(p.temporada ?? temporada);
+        return pComp === compStr && pTemp === Number(temporada);
+      })
+    : [];
+
+  const jugMap = new Map<string, {
+    id: string | null;
+    nombre: string;
+    clubId: string | null;
+    clubNombre: string;
+    pos: string;
+    pj: number;
+    goles: number;
+    asistencias: number;
+    amarillas: number;
+    rojas: number;
+    sumaVal: number;
+    pjVal: number;
+    mvps: number;
+  }>();
+
+  const obtenerRow = (id: unknown, nombre: unknown, clubId: unknown, pos: unknown = 'MED') => {
+    const idStr = id != null && id !== '' ? String(id) : '';
+    const jugReal = idStr ? jugPorId.get(idStr) : undefined;
+    const nombreFinal = String(jugReal?.nombre ?? nombre ?? '').trim();
+    const clubIdFinal = jugReal?.club_id != null
+      ? String(jugReal.club_id)
+      : (clubId != null && clubId !== '' ? String(clubId) : null);
+    const clave = jugReal?.id != null
+      ? String(jugReal.id)
+      : (idStr || `${clubIdFinal || ''}|${nombreFinal.toLowerCase()}`);
+    if (!clave || !nombreFinal) return null;
+    if (!jugMap.has(clave)) {
+      const clubObj = clubIdFinal ? clubPorId.get(clubIdFinal) : undefined;
+      jugMap.set(clave, {
+        id: jugReal?.id != null ? String(jugReal.id) : (idStr || null),
+        nombre: nombreFinal,
+        clubId: clubIdFinal,
+        clubNombre: clubObj?.nombre != null ? String(clubObj.nombre) : '',
+        pos: String(jugReal?.posicion ?? pos ?? 'MED'),
+        pj: 0,
+        goles: 0,
+        asistencias: 0,
+        amarillas: 0,
+        rojas: 0,
+        sumaVal: 0,
+        pjVal: 0,
+        mvps: 0,
+      });
+    }
+    return jugMap.get(clave)!;
+  };
+
+  let algunPartidoConResumen = false;
+  let partidosConResumen = 0;
+
+  for (const m of partidosComp) {
+    const entradas = obtenerEntradasResumenPartidoTs(m.resumen_estadisticas);
+    if (entradas.length > 0) {
+      algunPartidoConResumen = true;
+      partidosConResumen += 1;
+      for (const [kRes, fila] of entradas) {
+        const pRes = parsearEntradaResumenPartidoTs(kRes, fila);
+        if (!pRes) continue;
+        const jObj = pRes.key ? jugPorId.get(pRes.key) : undefined;
+        const r = obtenerRow(
+          jObj?.id ?? pRes.key,
+          jObj?.nombre ?? (pRes.nombre || pRes.key),
+          jObj?.club_id ?? pRes.clubId ?? m.local_id,
+          jObj?.posicion ?? 'MED'
+        );
+        if (!r) continue;
+        r.pj += pRes.pj > 0 ? pRes.pj : 1;
+        r.goles += pRes.goles;
+        r.asistencias += pRes.asistencias;
+        r.amarillas += pRes.amarillas;
+        r.rojas += pRes.rojas;
+        r.mvps += pRes.mvps;
+        if (pRes.pjVal > 0 && pRes.sumaVal > 0) {
+          r.sumaVal += pRes.sumaVal;
+          r.pjVal += pRes.pjVal;
+        }
+      }
+    }
+  }
+
+  // Respaldo 1: resumen_estadisticas guardado en config_competiciones
+  const resCfgRoot = configCompeticiones?.resumen_estadisticas as Record<string, unknown> | undefined;
+  const resCfgTemp = resCfgRoot?.[String(temporada)] as Record<string, unknown> | undefined;
+  const resCfgComp = compStr ? (resCfgTemp?.[compStr] as Record<string, unknown> | undefined) : undefined;
+  if (jugMap.size === 0 && resCfgComp && typeof resCfgComp === 'object') {
+    for (const [kJug, arr] of Object.entries(resCfgComp)) {
+      if (!Array.isArray(arr)) continue;
+      const r = obtenerRow(kJug.includes('|') ? '' : kJug, arr[0], arr[1], arr[2]);
+      if (!r) continue;
+      r.goles += Number(arr[3] || 0);
+      r.asistencias += Number(arr[4] || 0);
+      r.amarillas += Number(arr[5] || 0);
+      r.rojas += Number(arr[6] || 0);
+      r.mvps += Number(arr[7] || 0);
+      const sn = Number(arr[8] || 0) / 10;
+      const nc = Number(arr[9] || 0);
+      r.sumaVal += sn;
+      r.pjVal += nc;
+      r.pj = Math.max(r.pj, nc);
+    }
+  }
+
+  // Respaldo 2: jugador.atributos (stats_temporada, pj_val, suma_val) y columnas de temporada
+  if ((!algunPartidoConResumen || jugMap.size === 0) && jugList.length > 0) {
+    const clubesCompIds = new Set<string>(
+      inscrList
+        .filter((p) => String(p?.competicion_id ?? '') === compStr)
+        .map((p) => String(p?.club_id ?? ''))
+        .filter(Boolean)
+    );
+    for (const m of partidosComp) {
+      if (m.local_id) clubesCompIds.add(String(m.local_id));
+      if (m.visitante_id) clubesCompIds.add(String(m.visitante_id));
+    }
+    for (const j of jugList) {
+      if (!j || j.retirado) continue;
+      if (clubesCompIds.size > 0 && !clubesCompIds.has(String(j.club_id ?? ''))) continue;
+      const atr = j.atributos && typeof j.atributos === 'object' ? (j.atributos as Record<string, unknown>) : null;
+      const stAtr = atr?.stats_temporada && typeof atr.stats_temporada === 'object'
+        ? (atr.stats_temporada as Record<string, unknown>)
+        : {};
+      const g = Number(j.goles_temporada ?? stAtr.goles ?? j.goles ?? 0);
+      const a = Number(j.asistencias_temporada ?? stAtr.asistencias ?? j.asistencias ?? 0);
+      const am = Number(j.amarillas_temporada ?? stAtr.amarillas ?? j.tarjetas_amarillas ?? j.amarillas ?? 0);
+      const ro = Number(j.rojas_temporada ?? stAtr.rojas ?? j.tarjetas_rojas ?? j.rojas ?? 0);
+      const mv = Number(stAtr.mvps ?? 0);
+      const pjV = Number(atr?.pj_val ?? stAtr.pj_val ?? stAtr.pj ?? 0);
+      const sumaV = Number(atr?.suma_val ?? stAtr.suma_val ?? 0);
+      if (g > 0 || a > 0 || am > 0 || ro > 0 || mv > 0 || (pjV > 0 && sumaV > 0)) {
+        const r = obtenerRow(j.id, j.nombre, j.club_id, j.posicion);
+        if (r && (r.goles === 0 && r.asistencias === 0 && r.amarillas === 0 && r.rojas === 0 && r.pjVal === 0)) {
+          r.goles = Math.max(r.goles, g);
+          r.asistencias = Math.max(r.asistencias, a);
+          r.amarillas = Math.max(r.amarillas, am);
+          r.rojas = Math.max(r.rojas, ro);
+          r.mvps = Math.max(r.mvps, mv);
+          if (pjV > 0 && sumaV > 0 && r.pjVal === 0) {
+            r.pjVal = pjV;
+            r.sumaVal = sumaV;
+          }
+          r.pj = Math.max(r.pj, r.pjVal);
+        }
+      }
+    }
+  }
+
+  if (jugMap.size > 0) {
+    const rows = Array.from(jugMap.values()).map((r) =>
+      enriquecerEstadisticaTorneoTs({
+        id: r.id,
+        nombre: r.nombre,
+        clubId: r.clubId,
+        clubNombre: r.clubNombre,
+        pos: r.pos,
+        pj: r.pj,
+        goles: r.goles,
+        asistencias: r.asistencias,
+        amarillas: r.amarillas,
+        rojas: r.rojas,
+        sumaVal: r.sumaVal,
+        pjVal: r.pjVal,
+        mvps: r.mvps,
+      })
+    );
+    return { rows, partidosConResumen };
+  }
+
+  const pre = Array.isArray(estadisticasPrecalculadas) ? estadisticasPrecalculadas.map(enriquecerEstadisticaTorneoTs) : [];
+  return { rows: pre, partidosConResumen: 0 };
+}
 
 export function debeEjecutarRefrescoAutomatico(
   ultimaCargaMs: number,
@@ -4713,6 +5063,7 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
   const [compSubTab, setCompSubTab] = useState<'tabla' | 'fixture' | 'estadisticas' | 'salon_fama'>('tabla');
+  const [compStatsSubTab, setCompStatsSubTab] = useState<'goleadores' | 'asistencias' | 'mvp' | 'valoracion' | 'tarjetas'>('goleadores');
   const [hallSubTab, setHallSubTab] = useState<'podios' | 'historial_primera' | 'records'>('podios');
   const [histPrimeraTempSel, setHistPrimeraTempSel] = useState<string>('ACUMULADO');
   const [competicionActivaId, setCompeticionActivaId] = useState<string>('');
@@ -4809,7 +5160,9 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
   }, [inicioDatos?.promedios_tabla]);
 
   const estadisticasTorneoMemo = useMemo(() => {
-    const rows = Array.isArray(inicioDatos?.estadisticas_torneo) ? inicioDatos.estadisticas_torneo : [];
+    const rows = Array.isArray(inicioDatos?.estadisticas_torneo)
+      ? inicioDatos.estadisticas_torneo.map(enriquecerEstadisticaTorneoTs)
+      : [];
     return rows.slice().sort((a, b) => Number(b?.goles || 0) - Number(a?.goles || 0) || Number(b?.asistencias || 0) - Number(a?.asistencias || 0));
   }, [inicioDatos?.estadisticas_torneo]);
 
@@ -4859,10 +5212,68 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
     return filtrados.slice().sort((a, b) => Number(a?.jornada || 0) - Number(b?.jornada || 0));
   }, [tab, compSubTab, competicionSeleccionadaMemo, inicioDatos?.mi_calendario]);
 
+  const torneosEstadisticasCalcMemo = useMemo(() => {
+    if (tab !== 'competiciones' || compSubTab !== 'estadisticas' || !competicionSeleccionadaMemo) {
+      return { rows: [] as EstadisticaTorneoJugador[], partidosConResumen: 0 };
+    }
+    return calcularEstadisticasCompeticionTs({
+      compId: competicionSeleccionadaMemo.id,
+      temporada: Number(inicioDatos?.temporada_actual || 1),
+      partidos: inicioDatos?.partidos,
+      jugadores: inicioDatos?.jugadores,
+      participantes: inicioDatos?.participantes,
+      clubes: inicioDatos?.clubes,
+      configCompeticiones: inicioDatos?.config_competiciones || null,
+      estadisticasPrecalculadas: estadisticasTorneoMemo,
+    });
+  }, [
+    tab,
+    compSubTab,
+    competicionSeleccionadaMemo,
+    inicioDatos?.temporada_actual,
+    inicioDatos?.partidos,
+    inicioDatos?.jugadores,
+    inicioDatos?.participantes,
+    inicioDatos?.clubes,
+    inicioDatos?.config_competiciones,
+    estadisticasTorneoMemo,
+  ]);
+
   const torneosEstadisticasMemo = useMemo(() => {
-    if (tab !== 'competiciones' || compSubTab !== 'estadisticas' || !competicionSeleccionadaMemo) return [];
-    return estadisticasTorneoMemo;
-  }, [tab, compSubTab, competicionSeleccionadaMemo, estadisticasTorneoMemo]);
+    const { rows, partidosConResumen } = torneosEstadisticasCalcMemo;
+    if (compStatsSubTab === 'goleadores') {
+      return rows
+        .filter((r) => Number(r.goles || 0) > 0)
+        .sort((a, b) => Number(b.goles || 0) - Number(a.goles || 0) || Number(b.asistencias || 0) - Number(a.asistencias || 0) || Number(b.promedioValoracion || 0) - Number(a.promedioValoracion || 0))
+        .slice(0, 20);
+    }
+    if (compStatsSubTab === 'asistencias') {
+      return rows
+        .filter((r) => Number(r.asistencias || 0) > 0)
+        .sort((a, b) => Number(b.asistencias || 0) - Number(a.asistencias || 0) || Number(b.goles || 0) - Number(a.goles || 0) || Number(b.promedioValoracion || 0) - Number(a.promedioValoracion || 0))
+        .slice(0, 20);
+    }
+    if (compStatsSubTab === 'mvp') {
+      return rows
+        .filter((r) => Number(r.goles || 0) > 0 || Number(r.asistencias || 0) > 0 || Number(r.promedioValoracion || 0) > 0 || Number(r.mvps || 0) > 0)
+        .sort((a, b) => Number(b.puntajeMvp || 0) - Number(a.puntajeMvp || 0) || Number(b.promedioValoracion || 0) - Number(a.promedioValoracion || 0) || Number(b.goles || 0) - Number(a.goles || 0))
+        .slice(0, 20);
+    }
+    if (compStatsSubTab === 'valoracion') {
+      const minPjVal = partidosConResumen >= 5 ? 2 : 1;
+      const conMin = rows.filter((r) => Number(r.pjVal || r.pj || 0) >= minPjVal && Number(r.promedioValoracion || 0) > 0);
+      const base = conMin.length > 0
+        ? conMin
+        : rows.filter((r) => Number(r.pjVal || r.pj || 0) >= 1 && Number(r.promedioValoracion || 0) > 0);
+      return base
+        .sort((a, b) => Number(b.promedioValoracion || 0) - Number(a.promedioValoracion || 0) || Number(b.pjVal || 0) - Number(a.pjVal || 0) || Number(b.goles || 0) - Number(a.goles || 0))
+        .slice(0, 20);
+    }
+    return rows
+      .filter((r) => Number(r.amarillas || 0) > 0 || Number(r.rojas || 0) > 0)
+      .sort((a, b) => Number(b.tarjetasPuntos || 0) - Number(a.tarjetasPuntos || 0) || Number(b.rojas || 0) - Number(a.rojas || 0) || Number(b.amarillas || 0) - Number(a.amarillas || 0))
+      .slice(0, 20);
+  }, [torneosEstadisticasCalcMemo, compStatsSubTab]);
 
   const salonFamaCompactoMemo = useMemo(() => {
     if (tab !== 'competiciones' || compSubTab !== 'salon_fama') return null;
@@ -6438,17 +6849,66 @@ export default function App({ perfil, inicioDatos, onRecargarDatos, onGuardarAli
                   )}
                 </div>
               ) : compSubTab === 'estadisticas' ? (
-                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-1.5 text-xs">
-                  <p className="font-bold text-emerald-400">
-                    Estadísticas · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
-                  </p>
+                <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-2.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="font-bold text-emerald-400">
+                      Estadísticas · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
+                    </p>
+                    <div className="flex flex-wrap gap-1 rounded-lg bg-black/25 p-1">
+                      {([
+                        { k: 'goleadores', lbl: 'Goleadores' },
+                        { k: 'asistencias', lbl: 'Asistencias' },
+                        { k: 'mvp', lbl: 'Figura del Torneo (MVP)' },
+                        { k: 'valoracion', lbl: 'Mejor valoración' },
+                        { k: 'tarjetas', lbl: 'Tarjetas' },
+                      ] as const).map((st) => (
+                        <button
+                          key={st.k}
+                          type="button"
+                          onClick={() => startTransition(() => setCompStatsSubTab(st.k))}
+                          className={`min-h-[30px] rounded-md px-2 text-[11px] font-semibold transition-colors ${
+                            compStatsSubTab === st.k
+                              ? 'bg-emerald-600 text-white'
+                              : 'text-slate-300 hover:text-white'
+                          }`}
+                        >
+                          {st.lbl}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                   {torneosEstadisticasMemo.length === 0 ? (
                     <p className="text-slate-400">Sin registros estadísticos todavía.</p>
                   ) : (
                     torneosEstadisticasMemo.map((est, idx) => (
-                      <div key={`${est?.clubId || 'c'}-${est?.nombre || 'j'}-${idx}`} className="flex items-center justify-between border-b border-white/5 py-1.5">
-                        <span data-jugador-nombre={est?.nombre || ''} className="text-white truncate cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">{idx + 1}. {est?.nombre || 'Jugador'}</span>
-                        <span className="font-mono text-emerald-300">{est?.goles ?? 0}G · {est?.asistencias ?? 0}A</span>
+                      <div key={`${est?.id || est?.clubId || 'c'}-${est?.nombre || 'j'}-${idx}`} className="flex items-center justify-between gap-2 border-b border-white/5 py-1.5">
+                        <div className="min-w-0">
+                          <span data-jugador-id={est?.id || ''} data-jugador-nombre={est?.nombre || ''} className="text-white truncate cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">
+                            {idx + 1}. {est?.nombre || 'Jugador'}
+                          </span>
+                          {est?.clubNombre ? (
+                            <span className="ml-1.5 text-[10px] text-slate-400">{est.clubNombre}</span>
+                          ) : null}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0 font-mono">
+                          <span className="text-[10px] text-slate-400">{est?.pj || est?.pjVal || '—'} PJ</span>
+                          {compStatsSubTab === 'goleadores' ? (
+                            <span className="font-bold text-emerald-300">{est?.goles ?? 0} G</span>
+                          ) : compStatsSubTab === 'asistencias' ? (
+                            <span className="font-bold text-sky-300">{est?.asistencias ?? 0} A</span>
+                          ) : compStatsSubTab === 'mvp' ? (
+                            <span className="font-bold text-amber-300">
+                              {Number(est?.puntajeMvp || 0).toFixed(2)} pts ({est?.goles ?? 0}G·{est?.asistencias ?? 0}A·{Number(est?.promedioValoracion || 0).toFixed(2)})
+                            </span>
+                          ) : compStatsSubTab === 'valoracion' ? (
+                            <span className="font-bold text-amber-300">{Number(est?.promedioValoracion || 0).toFixed(2)}</span>
+                          ) : (
+                            <span>
+                              <span className="text-amber-300">{est?.amarillas ?? 0}A</span>{' '}
+                              <span className="text-rose-400">{est?.rojas ?? 0}R</span>
+                            </span>
+                          )}
+                        </div>
                       </div>
                     ))
                   )}
