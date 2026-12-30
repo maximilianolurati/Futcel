@@ -12863,17 +12863,20 @@ function expandirRelatoEventoCliente(ev, partido, locClub, visClub, clima = null
     const entra = esc(ev.entra || '');
     const sale = esc(ev.sale || '');
     return {
-      titulo: `🔄 Ajuste táctico del DT (${clubEv})`,
-      texto: `Ingresa ${entra} en reemplazo de ${sale}. ${ev.motivo ? esc(ev.motivo) : 'Busca aire fresco y variantes tácticas.'}`,
+      titulo: `⇄ Sale ${sale} · Entra ${entra}`,
+      texto: `${clubEv}${ev.motivo ? ` · ${esc(ev.motivo)}` : ' · Ajuste táctico del DT.'}`,
     };
   }
 
   if (tipo === 'TARJETA') {
     const jug = esc(ev.jugador || 'Jugador');
     if (ev.tarjeta === 'ROJA') {
+      const esDobleAm = ev.sub === 'DOBLE_AMARILLA' || /2[ªa]\s*amarilla|doble/i.test(String(ev.motivo || ''));
       return {
-        titulo: `🟥 ¡EXPULSADO EN ${clubEv.toUpperCase()}!`,
-        texto: `${jug} ve la tarjeta roja (${esc(ev.motivo || 'falta grave')}) y deja a ${clubEv} con un hombre menos.`,
+        titulo: esDobleAm ? `🟥 2ª amarilla · ${jug} (${clubEv})` : `🟥 ¡EXPULSADO EN ${clubEv.toUpperCase()}!`,
+        texto: esDobleAm
+          ? `${jug} recibe la segunda amarilla y se va expulsado sin reemplazo. ${clubEv} queda con uno menos.`
+          : `${jug} ve la tarjeta roja directa (${esc(ev.motivo || 'falta grave')}) y deja a ${clubEv} con un hombre menos.`,
       };
     }
     return {
@@ -26612,14 +26615,381 @@ function obtenerSuspensionesSala(sala = state.sala) {
   return raw && typeof raw === 'object' ? raw : {};
 }
 
-function obtenerSuspensionJugador(jugId, sala = state.sala) {
-  if (!jugId) return null;
-  const info = obtenerSuspensionesSala(sala)[jugId];
-  if (!info || Number(info.fechas || 0) <= 0) return null;
+// ============================================================================
+// REGLAMENTO AFA DE SANCIONES POR MISMA COMPETICIÓN (en jugador.atributos.sanciones_por_comp)
+// Cero columnas nuevas en Supabase.
+// ============================================================================
+function obtenerSancionPorComp(jugador, compId) {
+  if (!jugador || !compId) return { suspensiones: 0, motivo: '', amarillas: 0, reincidente_roja: false };
+  const raw = jugador?.atributos?.sanciones_por_comp?.[String(compId)];
+  if (!raw || typeof raw !== 'object') {
+    return { suspensiones: 0, motivo: '', amarillas: 0, reincidente_roja: false };
+  }
   return {
-    fechas: Math.max(1, Math.round(Number(info.fechas))),
-    motivo: info.motivo || 'Expulsión (roja)',
+    suspensiones: Math.max(0, Math.round(Number(raw.suspensiones || 0))),
+    motivo: String(raw.motivo || ''),
+    amarillas: Math.max(0, Math.round(Number(raw.amarillas || 0))),
+    reincidente_roja: Boolean(raw.reincidente_roja),
   };
+}
+
+function obtenerCompeticionProximaClub(clubId, partidos = state.partidos) {
+  if (!clubId || !Array.isArray(partidos)) return null;
+  const pend = partidos
+    .filter((p) => p && !p.jugado && (String(p.local_id) === String(clubId) || String(p.visitante_id) === String(clubId)))
+    .sort((a, b) => Number(a.jornada || 0) - Number(b.jornada || 0));
+  return pend[0]?.competicion_id || null;
+}
+
+function obtenerSuspensionJugador(jugId, sala = state.sala, competicionId = null, jugadorObj = null) {
+  if (!jugId) return null;
+  const jObj = jugadorObj || (Array.isArray(state.jugadores) ? state.jugadores.find((x) => String(x?.id) === String(jugId)) : null);
+  const compKey = competicionId ? String(competicionId) : null;
+  if (compKey && jObj) {
+    const sComp = obtenerSancionPorComp(jObj, compKey);
+    if (sComp.suspensiones > 0) {
+      return {
+        fechas: sComp.suspensiones,
+        motivo: sComp.motivo || 'Sanción disciplinaria',
+        competicion_id: compKey,
+        amarillas: sComp.amarillas,
+        reincidente_roja: sComp.reincidente_roja,
+      };
+    }
+    // Regla estricta: si se evalúa una competición específica, NO bloquear por sanciones de otra competición
+    return null;
+  }
+  // Vista general sin competición específica: mostrar si tiene sanción en su próximo torneo o la mayor activa
+  const mapComp = jObj?.atributos?.sanciones_por_comp;
+  if (mapComp && typeof mapComp === 'object') {
+    const compProx = jObj?.club_id ? obtenerCompeticionProximaClub(jObj.club_id) : null;
+    if (compProx && Number(mapComp[compProx]?.suspensiones || 0) > 0) {
+      const sP = obtenerSancionPorComp(jObj, compProx);
+      return { fechas: sP.suspensiones, motivo: sP.motivo || 'Sanción AFA', competicion_id: compProx };
+    }
+    let mejor = null;
+    for (const [cid, info] of Object.entries(mapComp)) {
+      const n = Math.max(0, Math.round(Number(info?.suspensiones || 0)));
+      if (n > 0 && (!mejor || n > mejor.fechas)) {
+        mejor = { fechas: n, motivo: String(info?.motivo || 'Sanción AFA'), competicion_id: cid };
+      }
+    }
+    if (mejor) return mejor;
+  }
+  return null;
+}
+
+function clasificarRojaDirectaAfa(reincidentePrevia = false, roll = Math.random()) {
+  if (roll < 0.22) {
+    const fechas = 3 + (roll < 0.08 ? 1 : 0);
+    return { fechas, motivo: `Agresión física (${fechas} fechas)`, esViolenta: true };
+  }
+  if (roll < 0.56) {
+    return { fechas: 2, motivo: 'Juego brusco grave (2 fechas)', esViolenta: false };
+  }
+  if (reincidentePrevia) {
+    return { fechas: 2, motivo: 'Roja directa reincidente (2 fechas)', esViolenta: false };
+  }
+  return { fechas: 1, motivo: 'Roja directa táctica / exceso verbal (1 fecha)', esViolenta: false };
+}
+
+function calcularPenalizacionInferioridad(rojasProp, rojasRiv, minuto = 0, ordenActiva = null) {
+  const diff = Math.max(0, Number(rojasProp || 0) - Number(rojasRiv || 0));
+  if (diff <= 0) return { multAtaque: 1, extraFatiga: 0, pctAtaque: 0, pctFatiga: 0 };
+  if (String(ordenActiva || '') === 'CUIDAR_RESULTADO') {
+    const pctAtaque = 0.06;
+    const pctFatiga = 0.05;
+    return { multAtaque: Math.max(0.7, 1 - pctAtaque), extraFatiga: pctFatiga, pctAtaque: 6, pctFatiga: 5 };
+  }
+  const tarde = Number(minuto || 0) >= 61;
+  const pctAtaque = tarde ? 0.14 : 0.10;
+  const pctFatiga = tarde ? 0.12 : 0.08;
+  return {
+    multAtaque: Math.max(0.65, 1 - pctAtaque),
+    extraFatiga: pctFatiga,
+    pctAtaque: tarde ? 14 : 10,
+    pctFatiga: tarde ? 12 : 8,
+  };
+}
+
+function esUltimaFechaFaseRegular(partido, allPartidos = state.partidos) {
+  if (!partido || !partido.competicion_id) return false;
+  const fase = String(partido.fase || '').toUpperCase();
+  if (['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL', 'REDUCIDO'].includes(fase)) return false;
+  const temp = Number(partido.temporada || 1);
+  const jor = Number(partido.jornada || 0);
+  const mismos = (allPartidos || []).filter(
+    (p) =>
+      p &&
+      String(p.competicion_id) === String(partido.competicion_id) &&
+      Number(p.temporada || 1) === temp &&
+      !['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL', 'REDUCIDO'].includes(String(p.fase || '').toUpperCase())
+  );
+  if (mismos.length === 0) return false;
+  const maxJor = Math.max(...mismos.map((p) => Number(p.jornada || 0)));
+  return jor >= maxJor && maxJor > 0;
+}
+
+function esFaseEliminatoriaAfa(fase) {
+  return ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL', 'REDUCIDO'].includes(String(fase || '').toUpperCase());
+}
+
+function aplicarSancionesPostPartidoPorComp(partidosFin, jugadoresLista = state.jugadores, allPartidos = state.partidos) {
+  const jMap = new Map((jugadoresLista || []).filter(Boolean).map((j) => [String(j.id), j]));
+  const updatesById = new Map();
+
+  const asegurarAtrMutable = (jId) => {
+    const k = String(jId);
+    const jBase = jMap.get(k);
+    if (!jBase) return null;
+    if (!updatesById.has(k)) {
+      const atr = jBase.atributos && typeof jBase.atributos === 'object' ? { ...jBase.atributos } : {};
+      const sancPrev = atr.sanciones_por_comp && typeof atr.sanciones_por_comp === 'object' ? { ...atr.sanciones_por_comp } : {};
+      atr.sanciones_por_comp = sancPrev;
+      updatesById.set(k, { id: jBase.id, atributos: atr });
+    }
+    return updatesById.get(k);
+  };
+
+  for (const p of Array.isArray(partidosFin) ? partidosFin : []) {
+    const compId = String(p?.competicion_id || '');
+    if (!compId) continue;
+    const clubesPartido = new Set([String(p.local_id || ''), String(p.visitante_id || '')].filter(Boolean));
+    const esUltimaReg = esUltimaFechaFaseRegular(p, allPartidos);
+    const esElim = esFaseEliminatoriaAfa(p.fase);
+
+    // 1. Cumplir 1 fecha de suspensión SOLO para jugadores cuyos clubes jugaron en ESTA misma competición
+    for (const j of jugadoresLista || []) {
+      if (!j || !j.id || !clubesPartido.has(String(j.club_id || ''))) continue;
+      const sc = obtenerSancionPorComp(j, compId);
+      const tuvoLimpiezaElim = esElim && sc.amarillas > 0 && !sc.suspensiones;
+      if (sc.suspensiones > 0 || tuvoLimpiezaElim) {
+        const u = asegurarAtrMutable(j.id);
+        if (!u) continue;
+        const cur = u.atributos.sanciones_por_comp[compId]
+          ? { ...u.atributos.sanciones_por_comp[compId] }
+          : { ...sc };
+        const nextSusp = Math.max(0, Math.round(Number(cur.suspensiones || 0)) - 1);
+        cur.suspensiones = nextSusp;
+        if (nextSusp === 0) cur.motivo = '';
+        if (esElim && cur.amarillas > 0) cur.amarillas = 0;
+        u.atributos.sanciones_por_comp[compId] = cur;
+      }
+    }
+
+    // 2. Recopilar eventos de tarjeta de ESTE partido (separando doble amarilla de amarillas simples)
+    const amPorJug = new Map();
+    const dobleAmSet = new Set();
+    const rojaDirectaSet = new Set();
+    const rojaDirectaInfo = new Map();
+
+    for (const ev of Array.isArray(p?.cronica) ? p.cronica : []) {
+      if (!ev || ev.tipo !== 'TARJETA' || !ev.jugador_id) continue;
+      const jid = String(ev.jugador_id);
+      if (ev.tarjeta === 'AMARILLA') {
+        amPorJug.set(jid, (amPorJug.get(jid) || 0) + 1);
+      } else if (ev.tarjeta === 'ROJA') {
+        const esDoble = ev.sub === 'DOBLE_AMARILLA' || /2[ªa]\s*amarilla|doble/i.test(String(ev.motivo || ''));
+        if (esDoble) {
+          dobleAmSet.add(jid);
+        } else {
+          rojaDirectaSet.add(jid);
+          rojaDirectaInfo.set(jid, ev);
+        }
+      }
+    }
+
+    // Detectar doble amarilla implícita si vino como 2 amarillas sin sub
+    for (const [jid, cnt] of amPorJug.entries()) {
+      if (cnt >= 2) dobleAmSet.add(jid);
+    }
+
+    // 3. Aplicar doble amarilla: 1 fecha en ESTA comp, NO suma amarillas, NO marca reincidente_roja
+    for (const jid of dobleAmSet) {
+      const u = asegurarAtrMutable(jid);
+      if (!u) continue;
+      const jBase = jMap.get(jid);
+      const prev = u.atributos.sanciones_por_comp[compId] || obtenerSancionPorComp(jBase, compId);
+      const cur = { ...prev };
+      cur.suspensiones = Math.max(Number(cur.suspensiones || 0), 1);
+      cur.motivo = '2ª amarilla (doble amonestación)';
+      // Mantener cur.amarillas intacto (las 2 amarillas del partido NO cuentan para acumulación de 5)
+      // Mantener cur.reincidente_roja intacto (la doble amarilla no genera reincidencia de roja directa)
+      u.atributos.sanciones_por_comp[compId] = cur;
+    }
+
+    // 4. Aplicar roja directa: 1 / 2 / 3-4 fechas y marcar reincidente_roja = true
+    for (const jid of rojaDirectaSet) {
+      const u = asegurarAtrMutable(jid);
+      if (!u) continue;
+      const jBase = jMap.get(jid);
+      const prev = u.atributos.sanciones_por_comp[compId] || obtenerSancionPorComp(jBase, compId);
+      const cur = { ...prev };
+      const evR = rojaDirectaInfo.get(jid);
+      const fechasRaw = Number(evR?.fechas_sancion || 0);
+      const clasif = fechasRaw >= 1
+        ? { fechas: fechasRaw, motivo: String(evR?.motivo || `Roja directa (${fechasRaw} fechas)`) }
+        : clasificarRojaDirectaAfa(Boolean(cur.reincidente_roja));
+      cur.suspensiones = Math.max(Number(cur.suspensiones || 0), clasif.fechas);
+      cur.motivo = clasif.motivo;
+      cur.reincidente_roja = true;
+      u.atributos.sanciones_por_comp[compId] = cur;
+    }
+
+    // 5. Acumulación de amarillas (solo si NO tuvo doble amarilla en este partido)
+    for (const [jid, cnt] of amPorJug.entries()) {
+      if (dobleAmSet.has(jid) || cnt <= 0) continue;
+      const u = asegurarAtrMutable(jid);
+      if (!u) continue;
+      const jBase = jMap.get(jid);
+      const prev = u.atributos.sanciones_por_comp[compId] || obtenerSancionPorComp(jBase, compId);
+      const cur = { ...prev };
+      const totAm = Math.max(0, Number(cur.amarillas || 0)) + cnt;
+      cur.amarillas = totAm;
+      if (totAm === 5) {
+        cur.suspensiones = Math.max(Number(cur.suspensiones || 0), 1);
+        cur.motivo = 'Acumulación de 5 amarillas (1 fecha)';
+      } else if (totAm >= 10 && totAm % 5 === 0) {
+        const fechasAm = totAm === 10 ? 2 : 1;
+        cur.suspensiones = Math.max(Number(cur.suspensiones || 0), fechasAm);
+        cur.motivo = `Acumulación de ${totAm} amarillas (${fechasAm} fechas)`;
+      }
+      // Al finalizar fase regular, se limpian amarillas salvo que haya alcanzado la 5ª/10ª en esta última fecha
+      if (esUltimaReg && totAm % 5 !== 0) {
+        cur.amarillas = 0;
+      }
+      u.atributos.sanciones_por_comp[compId] = cur;
+    }
+  }
+
+  return Array.from(updatesById.values());
+}
+
+// Contraste WCAG simplificado y variables de tema por club (--club-primario / --club-secundario)
+function _hexToRgbSafe(hex) {
+  const s = String(hex || '').trim().replace('#', '');
+  if (!/^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(s)) return null;
+  const full = s.length === 3 ? s.split('').map((c) => c + c).join('') : s;
+  const n = parseInt(full, 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+
+function _luminanciaRelativa(rgb) {
+  if (!rgb) return 0;
+  const ch = [rgb.r, rgb.g, rgb.b].map((v) => {
+    const x = v / 255;
+    return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+  });
+  return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+}
+
+function _ratioContraste(hexA, hexB) {
+  const lA = _luminanciaRelativa(_hexToRgbSafe(hexA));
+  const lB = _luminanciaRelativa(_hexToRgbSafe(hexB));
+  const max = Math.max(lA, lB);
+  const min = Math.min(lA, lB);
+  return (max + 0.05) / (min + 0.05);
+}
+
+function resolverTemaColoresClub(club) {
+  const FALLBACK_PRIM = '#10b981';
+  const FALLBACK_SEC = '#e2e8f0';
+  const rawPrim = club?.colores?.camiseta?.primario || club?.color_primario || club?.camiseta_color_primario || '';
+  const rawSec = club?.colores?.camiseta?.secundario || club?.color_secundario || club?.camiseta_color_secundario || '';
+  const primValido = _hexToRgbSafe(rawPrim) && _ratioContraste(rawPrim, '#0b111a') >= 3.0 ? rawPrim : FALLBACK_PRIM;
+  const secValido = _hexToRgbSafe(rawSec) && _ratioContraste(rawSec, '#0b111a') >= 2.6 ? rawSec : FALLBACK_SEC;
+  const textoPrim = _ratioContraste(primValido, '#ffffff') >= 3.0 ? '#ffffff' : '#0b111a';
+  return { primario: primValido, secundario: secValido, textoPrimario: textoPrim };
+}
+
+function aplicarTemaYMarcaAguaClub(club, activo = true) {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const tema = activo && club ? resolverTemaColoresClub(club) : { primario: '#10b981', secundario: '#e2e8f0', textoPrimario: '#ffffff' };
+  root.style.setProperty('--club-primario', tema.primario);
+  root.style.setProperty('--club-secundario', tema.secundario);
+  root.style.setProperty('--club-texto-primario', tema.textoPrimario);
+
+  if (!document.getElementById('futcel-club-theme-style')) {
+    const st = document.createElement('style');
+    st.id = 'futcel-club-theme-style';
+    st.textContent = `
+      :root { --club-primario: #10b981; --club-secundario: #e2e8f0; --club-texto-primario: #ffffff; }
+      .nav-tab-btn[data-active="true"] {
+        background-color: var(--club-primario) !important;
+        color: var(--club-texto-primario) !important;
+      }
+      .mobile-tab-btn[data-active="true"] {
+        color: var(--club-primario) !important;
+      }
+      .mobile-tab-btn[data-active="true"]::before {
+        content: '';
+        position: absolute;
+        top: 0;
+        left: 22%;
+        right: 22%;
+        height: 2px;
+        background-color: var(--club-primario);
+        border-radius: 999px;
+      }
+      .mobile-tab-btn { position: relative; }
+      .btn-subtab-activa, [data-subtab-activa="true"] {
+        background-color: var(--club-primario) !important;
+        border-color: var(--club-secundario) !important;
+        color: var(--club-texto-primario) !important;
+      }
+      .btn-primario-club,
+      #btn-vivo-sig-tramo,
+      #btn-auto-xi {
+        background-color: var(--club-primario) !important;
+        border-color: var(--club-secundario) !important;
+        color: var(--club-texto-primario) !important;
+      }
+      #header-title {
+        white-space: normal !important;
+        overflow: visible !important;
+        line-height: 1.08 !important;
+      }
+      #futcel-club-watermark {
+        position: fixed;
+        inset: 0;
+        z-index: 0;
+        pointer-events: none;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        overflow: hidden;
+      }
+      #futcel-club-watermark img {
+        width: min(72vw, 460px);
+        height: min(72vw, 460px);
+        object-fit: contain;
+        opacity: 0.05;
+        pointer-events: none;
+        user-select: none;
+      }
+      #app-main { position: relative; z-index: 1; }
+    `;
+    document.head.appendChild(st);
+  }
+
+  let wm = document.getElementById('futcel-club-watermark');
+  const srcEscudo = activo && club ? (club.escudo_base64 || club.escudo_url || '') : '';
+  if (!srcEscudo) {
+    if (wm) wm.remove();
+    return;
+  }
+  if (!wm) {
+    wm = document.createElement('div');
+    wm.id = 'futcel-club-watermark';
+    wm.setAttribute('aria-hidden', 'true');
+    document.body.prepend(wm);
+  }
+  const safeSrc = String(srcEscudo);
+  const existingImg = wm.querySelector('img');
+  if (!existingImg || existingImg.getAttribute('src') !== safeSrc) {
+    wm.innerHTML = `<img alt="" src="${esc(safeSrc)}" />`;
+  }
 }
 
 function elegirMejorOnceDT(club, plantilla, sala = state.sala) {
@@ -28202,7 +28572,7 @@ async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = [
   }
 }
 
-function calcularBalanceLineas(clubId) {
+function calcularBalanceLineas(clubId, competicionId = null) {
   let club = state.clubes.find((c) => c.id === clubId) || null;
   if (!club && String(clubId || '').startsWith('cat::')) {
     const codCat = String(clubId).slice(5);
@@ -28239,7 +28609,7 @@ function calcularBalanceLineas(clubId) {
   if (plantilla.length > 0) {
     const usarDtVirtual = Boolean(state.dtVirtualClubIds && state.dtVirtualClubIds.has(String(clubId)));
     const sanos = plantilla.filter((j) => !obtenerLesionJugador(j.id));
-    const aptos = sanos.filter((j) => !obtenerSuspensionJugador(j.id));
+    const aptos = sanos.filter((j) => !obtenerSuspensionJugador(j.id, state.sala, competicionId, j));
     // Excluir SIEMPRE lesionados previos del once inicial y banco (local y visitante)
     const poolFinal = aptos.length >= 11 ? aptos : sanos.length >= 7 ? sanos : plantilla;
     if (usarDtVirtual) {
@@ -28261,7 +28631,7 @@ function calcularBalanceLineas(clubId) {
         .filter((j) => obtenerGrupoPlantelJugador(j, club) === 'RESERVA')
         .sort((a, b) => Number(b.media || 0) - Number(a.media || 0));
 
-      const esApto = (j) => !obtenerLesionJugador(j.id) && !obtenerSuspensionJugador(j.id);
+      const esApto = (j) => !obtenerLesionJugador(j.id) && !obtenerSuspensionJugador(j.id, state.sala, competicionId, j);
       const titularesAptos = (tieneGruposGuardados ? titularesGuardados : poolFinal.filter((j) => j.titular))
         .filter(esApto)
         .slice(0, 11);
@@ -28420,8 +28790,8 @@ function aplicarEfectosCompraEnDirectiva(clubBuyer, clubSeller, jug, dirBuyerBas
 }
 
 function simularPartidoIndividual(partido) {
-  const loc = calcularBalanceLineas(partido.local_id);
-  const vis = calcularBalanceLineas(partido.visitante_id);
+  const loc = calcularBalanceLineas(partido.local_id, partido.competicion_id);
+  const vis = calcularBalanceLineas(partido.visitante_id, partido.competicion_id);
   const bpLoc = obtenerBalonParadoClub(loc.club, [...loc.plantilla, ...loc.suplentes]);
   const bpVis = obtenerBalonParadoClub(vis.club, [...vis.plantilla, ...vis.suplentes]);
 
@@ -28848,15 +29218,32 @@ function simularPartidoIndividual(partido) {
           const idxExp = eq.enCancha.findIndex((j) => j.id === ponderado.id && j.nombre === ponderado.nombre);
           if (idxExp !== -1) eq.enCancha.splice(idxExp, 1);
           if (ponderado.id) eq.minutosJugados.set(ponderado.id, Math.max(1, min - (ponderado._entroMin || 0)));
-          cronica.push({
-            tipo: 'TARJETA',
-            min,
-            lado: eq.lado,
-            tarjeta: 'ROJA',
-            jugador: ponderado.nombre,
-            jugador_id: ponderado.id || null,
-            motivo: esDobleAmarilla ? 'Doble amonestación' : 'Roja directa',
-          });
+          if (esDobleAmarilla) {
+            cronica.push({
+              tipo: 'TARJETA',
+              sub: 'DOBLE_AMARILLA',
+              min,
+              lado: eq.lado,
+              tarjeta: 'ROJA',
+              jugador: ponderado.nombre,
+              jugador_id: ponderado.id || null,
+              motivo: '2ª amarilla (doble amonestación)',
+            });
+          } else {
+            const sancPre = obtenerSancionPorComp(ponderado, partido.competicion_id);
+            const clasifR = clasificarRojaDirectaAfa(Boolean(sancPre.reincidente_roja));
+            cronica.push({
+              tipo: 'TARJETA',
+              sub: clasifR.esViolenta ? 'ROJA_VIOLENTA' : 'ROJA_DIRECTA',
+              min,
+              lado: eq.lado,
+              tarjeta: 'ROJA',
+              jugador: ponderado.nombre,
+              jugador_id: ponderado.id || null,
+              fechas_sancion: clasifR.fechas,
+              motivo: clasifR.motivo,
+            });
+          }
         } else {
           if (st) st.amarillas += 1;
           cronica.push({
@@ -29223,20 +29610,21 @@ function simularPartidoIndividual(partido) {
     const riesgoContraLoc = bpLoc.postura === 'SUBIR_CENTRALES' ? 0.35 : bpLoc.postura === 'CUBRIR_CONTRAGOLPE' ? -0.4 : 0;
     const riesgoContraVis = bpVis.postura === 'SUBIR_CENTRALES' ? 0.35 : bpVis.postura === 'CUBRIR_CONTRAGOLPE' ? -0.4 : 0;
 
-    const penExpulsados = (eqVis.rojas - eqLoc.rojas) * 4.5;
+    const penInfL = calcularPenalizacionInferioridad(eqLoc.rojas, eqVis.rojas, min, null);
+    const penInfV = calcularPenalizacionInferioridad(eqVis.rojas, eqLoc.rojas, min, null);
     const difLocal =
-      (pLoc.poderAtaque + eqLoc.lecturaMod.ata + bonoEstadio + bonoRivIntensidad + caidaAnimoLoc - (pVis.poderDefensa + eqVis.lecturaMod.def - riesgoContraLoc)) * 0.8 +
-      (pLoc.poderMedio + eqLoc.lecturaMod.med - (pVis.poderMedio + eqVis.lecturaMod.med)) * 0.4 +
-      penExpulsados +
+      (pLoc.poderAtaque * penInfL.multAtaque + eqLoc.lecturaMod.ata + bonoEstadio + bonoRivIntensidad + caidaAnimoLoc - (pVis.poderDefensa + eqVis.lecturaMod.def - riesgoContraLoc)) * 0.8 +
+      (pLoc.poderMedio + eqLoc.lecturaMod.med - (pVis.poderMedio + eqVis.lecturaMod.med)) * 0.4 -
+      penInfL.extraFatiga * 8 +
       azarLoc * 0.2;
     const difVis =
-      (pVis.poderAtaque + eqVis.lecturaMod.ata + bonoRivIntensidad + caidaAnimoVis - (pLoc.poderDefensa + eqLoc.lecturaMod.def - riesgoContraVis)) * 0.8 +
+      (pVis.poderAtaque * penInfV.multAtaque + eqVis.lecturaMod.ata + bonoRivIntensidad + caidaAnimoVis - (pLoc.poderDefensa + eqLoc.lecturaMod.def - riesgoContraVis)) * 0.8 +
       (pVis.poderMedio + eqVis.lecturaMod.med - (pLoc.poderMedio + eqLoc.lecturaMod.med)) * 0.4 -
-      penExpulsados +
+      penInfV.extraFatiga * 8 +
       azarVis * 0.2;
 
-    const lambdaLocal = clampNum((esPartidoCopaArgNeutral ? 1.19 : 1.26) + difLocal * 0.088, 0.28, 4.1);
-    const lambdaVis = clampNum((esPartidoCopaArgNeutral ? 1.19 : 1.12) + difVis * 0.088, 0.24, 3.8);
+    const lambdaLocal = clampNum(((esPartidoCopaArgNeutral ? 1.19 : 1.26) + difLocal * 0.088) * penInfL.multAtaque, 0.28, 4.1);
+    const lambdaVis = clampNum(((esPartidoCopaArgNeutral ? 1.19 : 1.12) + difVis * 0.088) * penInfV.multAtaque, 0.24, 3.8);
 
     // Eventos explícitos de Pelota Parada (Tiro Libre, Córner, Penal)
     const bpGolLoc = resolverBalonParado(eqLoc, eqVis, bpLoc, pLoc, pVis, bonoBpMesaLoc, min, golesLocal, cronica);
@@ -29496,8 +29884,15 @@ function construirRelatosDesdeCronica(cronica) {
     if (!ev || ev.tipo === 'VALORACIONES' || ev.tipo === 'META_XG' || ev.tipo === 'META_FORMACIONES' || ev.tipo === 'META_ESTADIO') continue;
     if (ev.texto) out.push(`${ev.min || 0}' ${ev.texto}`);
     else if (ev.tipo === 'GOL') out.push(`${ev.min}' ¡GOL! ${ev.jugador || 'Jugador'}${ev.asistencia ? ` (asist. ${ev.asistencia})` : ''}`);
-    else if (ev.tipo === 'CAMBIO') out.push(`${ev.min}' Cambio: entra ${ev.entra || '?'} por ${ev.sale || '?'}`);
-    else if (ev.tipo === 'TARJETA') out.push(`${ev.min}' ${ev.tarjeta === 'ROJA' ? 'Roja' : 'Amarilla'} para ${ev.jugador || 'Jugador'}`);
+    else if (ev.tipo === 'CAMBIO') out.push(`${ev.min}' ⇄ Sale ${ev.sale || '?'} · Entra ${ev.entra || '?'}${ev.motivo ? ` (${ev.motivo})` : ''}`);
+    else if (ev.tipo === 'TARJETA') {
+      if (ev.tarjeta === 'ROJA') {
+        const esDoble = ev.sub === 'DOBLE_AMARILLA' || /2[ªa]\s*amarilla|doble/i.test(String(ev.motivo || ''));
+        out.push(`${ev.min}' ${esDoble ? '🟥 2ª amarilla' : '🟥 Roja'} para ${ev.jugador || 'Jugador'}${ev.motivo ? ` (${ev.motivo})` : ''}`);
+      } else {
+        out.push(`${ev.min}' Amarilla para ${ev.jugador || 'Jugador'}`);
+      }
+    }
     else if (ev.tipo === 'LESION') out.push(`${ev.min}' Lesión de ${ev.jugador || 'Jugador'}`);
   }
   return out;
@@ -29546,8 +29941,8 @@ function construirResumenEstadisticasPartido(partido) {
 }
 
 function crearMotorPartidoEnVivo(partido) {
-  const loc = calcularBalanceLineas(partido.local_id);
-  const vis = calcularBalanceLineas(partido.visitante_id);
+  const loc = calcularBalanceLineas(partido.local_id, partido.competicion_id);
+  const vis = calcularBalanceLineas(partido.visitante_id, partido.competicion_id);
   const compMatch = state.competiciones.find((c) => c.id === partido.competicion_id) || null;
   const datosEstadio = calcularDatosEstadioPartido(loc.club, vis.club, {
     comp: compMatch,
@@ -29556,11 +29951,11 @@ function crearMotorPartidoEnVivo(partido) {
   });
   const crearEq = (info, lado) => {
     const planCfg = normalizarPlanCambiosDt(info.club?.dt_plan_cambios, info.club);
-    const enCancha = info.plantilla.map((j) => ({ ...j, _entroMin: 0 }));
+    const enCancha = info.plantilla.map((j) => ({ ...j, _entroMin: 0, _fatiga: 0, _notaLive: 6.4 }));
     const banco = info.suplentes
       .slice()
       .sort((a, b) => obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || b.media - a.media)
-      .map((j) => ({ ...j }));
+      .map((j) => ({ ...j, _fatiga: 0, _notaLive: 6.5 }));
     const minutosJugados = new Map();
     const statsJug = new Map();
     for (const j of [...enCancha, ...banco]) {
@@ -29686,45 +30081,94 @@ function simularTramoPartidoEnVivo(motor, minHasta, ordenOverride = null, miClub
     const base = pool.length > 0 ? pool : lista;
     return base[Math.floor(Math.random() * base.length)] || { id: null, nombre: 'Jugador', posicion: 'MED' };
   };
-  const evalCambioTramo = (eq, min, dif) => {
+  const evalCambioTramo = (eq, min, dif, permitirAuto = false) => {
     if (eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) return;
     const condOk = (c) => (c === 'GANANDO' ? dif > 0 : c === 'EMPATANDO' ? dif === 0 : c === 'PERDIENDO' ? dif < 0 : true);
-    const pendientes = eq.reglasPlan.filter((rg) => !rg._ejecutada && condOk(rg.condicion) && min >= rg.minuto);
-    if (pendientes.length === 0) return;
     const esBreak = min === 45 || min === 46 || min === 105 || min === 106;
-    if (!esBreak && !eq.minutosVentanas.includes(min) && eq.ventanasUsadas >= eq.maxVentanas) return;
+    const puedeVentana = esBreak || eq.minutosVentanas.includes(min) || eq.ventanasUsadas < eq.maxVentanas;
+    if (!puedeVentana) return;
+
+    const aplicarCambio = (sale, entra, motivoTxt) => {
+      if (!sale || !entra || eq.cambiosHechos >= eq.maxCambios) return false;
+      eq.enCancha = eq.enCancha.filter((j) => j !== sale);
+      eq.banco = eq.banco.filter((b) => b !== entra);
+      eq.enCancha.push({ ...entra, _entroMin: min, _fatiga: 0, _notaLive: 6.5 });
+      eq.cambiosHechos += 1;
+      motor.cronica.push({
+        tipo: 'CAMBIO',
+        min,
+        lado: eq.lado,
+        sale: sale.nombre,
+        entra: entra.nombre,
+        sale_id: sale.id || null,
+        entra_id: entra.id || null,
+        motivo: motivoTxt,
+      });
+      return true;
+    };
+
+    const pendientes = eq.reglasPlan.filter((rg) => !rg._ejecutada && condOk(rg.condicion) && min >= rg.minuto);
     let hubo = false;
-    for (const rg of eq.reglasPlan.filter((x) => !x._ejecutada && condOk(x.condicion) && x.minuto <= min + 4)) {
-      if (eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) break;
-      const entra = rg.entra_jugador_id
-        ? eq.banco.find((b) => String(b.id) === String(rg.entra_jugador_id))
-        : eq.banco[0];
-      if (!entra) { rg._ejecutada = true; continue; }
-      const sale = rg.criterio_sale === 'JUGADOR' && rg.sale_jugador_id
-        ? eq.enCancha.find((j) => String(j.id) === String(rg.sale_jugador_id))
-        : ['POR', 'DEF', 'MED', 'DEL'].includes(rg.criterio_sale)
-        ? eq.enCancha.find((j) => j.posicion === rg.criterio_sale)
-        : eq.enCancha.find((j) => j.posicion !== 'POR');
-      if (sale) {
-        eq.enCancha = eq.enCancha.filter((j) => j !== sale);
-        eq.banco = eq.banco.filter((b) => b !== entra);
-        eq.enCancha.push({ ...entra, _entroMin: min });
-        eq.cambiosHechos += 1;
-        motor.cronica.push({
-          tipo: 'CAMBIO',
-          min,
-          lado: eq.lado,
-          sale: sale.nombre,
-          entra: entra.nombre,
-          sale_id: sale.id || null,
-          entra_id: entra.id || null,
-          motivo: `Plan del DT (${rg.condicion})`,
-        });
-        hubo = true;
+    if (pendientes.length > 0) {
+      for (const rg of eq.reglasPlan.filter((x) => !x._ejecutada && condOk(x.condicion) && x.minuto <= min + 4)) {
+        if (eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) break;
+        const entra = rg.entra_jugador_id
+          ? eq.banco.find((b) => String(b.id) === String(rg.entra_jugador_id))
+          : eq.banco[0];
+        if (!entra) { rg._ejecutada = true; continue; }
+        const sale = rg.criterio_sale === 'JUGADOR' && rg.sale_jugador_id
+          ? eq.enCancha.find((j) => String(j.id) === String(rg.sale_jugador_id))
+          : ['POR', 'DEF', 'MED', 'DEL'].includes(rg.criterio_sale)
+          ? eq.enCancha.find((j) => j.posicion === rg.criterio_sale)
+          : rg.criterio_sale === 'CANSADO'
+          ? eq.enCancha.filter((j) => j.posicion !== 'POR').sort((a, b) => Number(b._fatiga || 0) - Number(a._fatiga || 0))[0]
+          : eq.enCancha.find((j) => (entra.posicion === 'POR' ? j.posicion === 'POR' : j.posicion !== 'POR'));
+        if (sale && aplicarCambio(sale, entra, `Plan del DT (${rg.condicion})`)) {
+          hubo = true;
+        }
+        rg._ejecutada = true;
       }
-      rg._ejecutada = true;
+      if (hubo && !esBreak && !eq.minutosVentanas.includes(min)) {
+        eq.ventanasUsadas += 1;
+        eq.minutosVentanas.push(min);
+      }
+      return;
     }
-    if (hubo && !esBreak && !eq.minutosVentanas.includes(min)) {
+
+    // Cambios automáticos coherentes por posición desde el 60' si quedan cupos y ventanas
+    if (!permitirAuto || min < 60 || eq.cambiosHechos >= eq.maxCambios || eq.banco.length === 0) return;
+    const candidatosSale = eq.enCancha
+      .filter((j) => j.posicion !== 'POR' && Number(j._entroMin || 0) === 0)
+      .map((j) => {
+        const stJ = eq.statsJug.get(j.id || j.nombre);
+        const am = Number(stJ?.amarillas || 0);
+        const fat = Number(j._fatiga || 0);
+        const nota = Number(j._notaLive || 6.4);
+        const urgencia = (am >= 1 ? 30 : 0) + (fat >= 0.42 ? fat * 45 : 0) + (nota < 6.1 ? (6.4 - nota) * 35 : 0) + (5 - Number(j.forma || 3)) * 5;
+        return { j, am, fat, nota, urgencia };
+      })
+      .filter((x) => x.am >= 1 || x.fat >= 0.42 || x.nota < 6.15 || min >= 75)
+      .sort((a, b) => b.urgencia - a.urgencia);
+    if (candidatosSale.length === 0) return;
+    const eleg = candidatosSale[0];
+    const bancoPos = eq.banco.filter((b) => b.posicion === eleg.j.posicion);
+    const bancoCampo = eq.banco.filter((b) => b.posicion !== 'POR');
+    const poolEntra = bancoPos.length > 0 ? bancoPos : bancoCampo;
+    if (poolEntra.length === 0) return;
+    const entraAuto = poolEntra.slice().sort((a, b) => {
+      if (dif > 0 && a.posicion === 'DEF' && b.posicion !== 'DEF') return -1;
+      if (dif < 0 && a.posicion === 'DEL' && b.posicion !== 'DEL') return -1;
+      return obtenerOrdenBancoJugador(a) - obtenerOrdenBancoJugador(b) || Number(b.media || 0) - Number(a.media || 0);
+    })[0];
+    if (!entraAuto) return;
+    const motivoAuto = eleg.am >= 1
+      ? 'Cambio automático (amonestado en riesgo)'
+      : eleg.fat >= 0.42
+      ? 'Cambio automático (fatiga)'
+      : eleg.nota < 6.15
+      ? 'Cambio automático (bajo rendimiento)'
+      : 'Cambio automático (refresco táctico)';
+    if (aplicarCambio(eleg.j, entraAuto, motivoAuto) && !esBreak && !eq.minutosVentanas.includes(min)) {
       eq.ventanasUsadas += 1;
       eq.minutosVentanas.push(min);
     }
@@ -29749,22 +30193,76 @@ function simularTramoPartidoEnVivo(motor, minHasta, ordenOverride = null, miClub
     });
   }
 
-  motor.cansancioL = clampNum(motor.cansancioL + efL.fatiga, 0, 1);
-  motor.cansancioV = clampNum(motor.cansancioV + efV.fatiga, 0, 1);
+  const penInfL = calcularPenalizacionInferioridad(motor.eqLoc.rojas, motor.eqVis.rojas, target, motor.ordenActivaL);
+  const penInfV = calcularPenalizacionInferioridad(motor.eqVis.rojas, motor.eqLoc.rojas, target, motor.ordenActivaV);
+  const fatDeltaL = efL.fatiga + penInfL.extraFatiga;
+  const fatDeltaV = efV.fatiga + penInfV.extraFatiga;
+
+  motor.cansancioL = clampNum(motor.cansancioL + fatDeltaL, 0, 1);
+  motor.cansancioV = clampNum(motor.cansancioV + fatDeltaV, 0, 1);
+  for (const j of motor.eqLoc.enCancha) j._fatiga = clampNum(Number(j._fatiga || 0) + fatDeltaL, 0, 1);
+  for (const j of motor.eqVis.enCancha) j._fatiga = clampNum(Number(j._fatiga || 0) + fatDeltaV, 0, 1);
   if (motor.datosEstadio) {
     motor.datosEstadio.posesion_local = clampNum(Number(motor.datosEstadio.posesion_local ?? 50) + efL.pos - efV.pos, 28, 72);
   }
 
   const ratL = (motor.eqLoc.enCancha.reduce((s, j) => s + Number(j.media || 68), 0) / Math.max(1, motor.eqLoc.enCancha.length)) - motor.cansancioL * 6 + (efL.ata + efL.med * 0.5) * 8;
   const ratV = (motor.eqVis.enCancha.reduce((s, j) => s + Number(j.media || 68), 0) / Math.max(1, motor.eqVis.enCancha.length)) - motor.cansancioV * 6 + (efV.ata + efV.med * 0.5) * 8;
-  const lamL = clampNum(1.22 + (ratL - ratV) * 0.055 + efL.ata * 0.55 + efV.riesgoDef * 0.45 - motor.eqLoc.rojas * 0.35 + motor.eqVis.rojas * 0.4, 0.35, 3.6);
-  const lamV = clampNum(1.08 + (ratV - ratL) * 0.055 + efV.ata * 0.55 + efL.riesgoDef * 0.45 - motor.eqVis.rojas * 0.35 + motor.eqLoc.rojas * 0.4, 0.3, 3.4);
+  const lamL = clampNum((1.22 + (ratL - ratV) * 0.055 + efL.ata * 0.55 + efV.riesgoDef * 0.45) * penInfL.multAtaque, 0.35, 3.6);
+  const lamV = clampNum((1.08 + (ratV - ratL) * 0.055 + efV.ata * 0.55 + efL.riesgoDef * 0.45) * penInfV.multAtaque, 0.3, 3.4);
+
+  const procesarTarjetaTramo = (eq, lado, min, riesgoExtra) => {
+    if (eq.enCancha.length <= 7) return;
+    if (Math.random() >= (riesgoExtra > 0 ? 0.022 : 0.015)) return;
+    const jT = elegirJ(eq.enCancha, ['DEF', 'MED']);
+    const stT = eq.statsJug.get(jT.id || jT.nombre);
+    const yaAmonestado = Boolean(stT && stT.amarillas >= 1);
+    const esDobleAm = yaAmonestado && Math.random() < 0.72;
+    const esRojaDirecta = !esDobleAm && Math.random() < 0.06;
+    if (esDobleAm) {
+      eq.rojas += 1;
+      if (stT) { stT.amarillas += 1; stT.rojas += 1; }
+      eq.enCancha = eq.enCancha.filter((j) => j !== jT);
+      motor.cronica.push({
+        tipo: 'TARJETA',
+        sub: 'DOBLE_AMARILLA',
+        min,
+        lado,
+        tarjeta: 'ROJA',
+        jugador: jT.nombre,
+        jugador_id: jT.id || null,
+        motivo: '2ª amarilla (doble amonestación)',
+      });
+    } else if (esRojaDirecta) {
+      eq.rojas += 1;
+      if (stT) stT.rojas += 1;
+      eq.enCancha = eq.enCancha.filter((j) => j !== jT);
+      const sancPre = obtenerSancionPorComp(jT, motor.partido.competicion_id);
+      const clasifR = clasificarRojaDirectaAfa(Boolean(sancPre.reincidente_roja));
+      motor.cronica.push({
+        tipo: 'TARJETA',
+        sub: clasifR.esViolenta ? 'ROJA_VIOLENTA' : 'ROJA_DIRECTA',
+        min,
+        lado,
+        tarjeta: 'ROJA',
+        jugador: jT.nombre,
+        jugador_id: jT.id || null,
+        fechas_sancion: clasifR.fechas,
+        motivo: clasifR.motivo,
+      });
+    } else {
+      eq.amarillas += 1;
+      if (stT) stT.amarillas += 1;
+      motor.cronica.push({ tipo: 'TARJETA', min, lado, tarjeta: 'AMARILLA', jugador: jT.nombre, jugador_id: jT.id || null });
+    }
+  };
 
   for (let m = minIni; m <= target; m++) {
     for (const j of motor.eqLoc.enCancha) if (j.id) motor.eqLoc.minutosJugados.set(j.id, (motor.eqLoc.minutosJugados.get(j.id) || 0) + 1);
     for (const j of motor.eqVis.enCancha) if (j.id) motor.eqVis.minutosJugados.set(j.id, (motor.eqVis.minutosJugados.get(j.id) || 0) + 1);
-    evalCambioTramo(motor.eqLoc, m, motor.golesLocal - motor.golesVis);
-    evalCambioTramo(motor.eqVis, m, motor.golesVis - motor.golesLocal);
+    const esCheckAuto = m === 60 || m === 75 || m === 82 || m === 106;
+    evalCambioTramo(motor.eqLoc, m, motor.golesLocal - motor.golesVis, esCheckAuto);
+    evalCambioTramo(motor.eqVis, m, motor.golesVis - motor.golesLocal, esCheckAuto);
 
     const zL = efL.zona === 'BANDA' ? (m % 2 === 0 ? 0 : 2) : efL.zona;
     const zV = efV.zona === 'BANDA' ? (m % 2 === 0 ? 0 : 2) : efV.zona;
@@ -29774,7 +30272,8 @@ function simularTramoPartidoEnVivo(motor, minHasta, ordenOverride = null, miClub
       const g = elegirJ(motor.eqLoc.enCancha, ['DEL', 'MED']);
       const a = Math.random() < 0.72 ? elegirJ(motor.eqLoc.enCancha.filter((x) => x !== g), ['MED', 'DEL']) : null;
       const stG = motor.eqLoc.statsJug.get(g.id || g.nombre); if (stG) stG.goles += 1;
-      if (a) { const stA = motor.eqLoc.statsJug.get(a.id || a.nombre); if (stA) stA.asistencias += 1; }
+      g._notaLive = clampNum(Number(g._notaLive || 6.4) + 0.9, 4.8, 10);
+      if (a) { const stA = motor.eqLoc.statsJug.get(a.id || a.nombre); if (stA) stA.asistencias += 1; a._notaLive = clampNum(Number(a._notaLive || 6.4) + 0.5, 4.8, 10); }
       motor.xgStats.xgL += 0.32; motor.xgStats.tcL += 1;
       motor.cronica.push({ tipo: 'GOL', min: m, lado: 'L', jugador: g.nombre, jugador_id: g.id, asistencia: a?.nombre || null, asistencia_id: a?.id || null, zona_ajuste: zL });
     } else if (Math.random() < (lamL / 90) * 1.45) {
@@ -29788,7 +30287,8 @@ function simularTramoPartidoEnVivo(motor, minHasta, ordenOverride = null, miClub
       const g = elegirJ(motor.eqVis.enCancha, ['DEL', 'MED']);
       const a = Math.random() < 0.72 ? elegirJ(motor.eqVis.enCancha.filter((x) => x !== g), ['MED', 'DEL']) : null;
       const stG = motor.eqVis.statsJug.get(g.id || g.nombre); if (stG) stG.goles += 1;
-      if (a) { const stA = motor.eqVis.statsJug.get(a.id || a.nombre); if (stA) stA.asistencias += 1; }
+      g._notaLive = clampNum(Number(g._notaLive || 6.4) + 0.9, 4.8, 10);
+      if (a) { const stA = motor.eqVis.statsJug.get(a.id || a.nombre); if (stA) stA.asistencias += 1; a._notaLive = clampNum(Number(a._notaLive || 6.4) + 0.5, 4.8, 10); }
       motor.xgStats.xgV += 0.32; motor.xgStats.tcV += 1;
       motor.cronica.push({ tipo: 'GOL', min: m, lado: 'V', jugador: g.nombre, jugador_id: g.id, asistencia: a?.nombre || null, asistencia_id: a?.id || null, zona_ajuste: zV });
     } else if (Math.random() < (lamV / 90) * 1.45) {
@@ -29797,20 +30297,12 @@ function simularTramoPartidoEnVivo(motor, minHasta, ordenOverride = null, miClub
       motor.cronica.push({ tipo: 'OCASION', min: m, lado: 'V', sub: Math.random() < 0.3 ? 'PALO' : 'ATAJADA', jugador: r.nombre, jugador_id: r.id, zona_ajuste: zV });
     }
 
-    if (Math.random() < (efL.riesgoDef > 0 ? 0.022 : 0.015)) {
-      const jT = elegirJ(motor.eqLoc.enCancha, ['DEF', 'MED']);
-      const esR = Math.random() < 0.07;
-      if (esR) motor.eqLoc.rojas += 1; else motor.eqLoc.amarillas += 1;
-      const stT = motor.eqLoc.statsJug.get(jT.id || jT.nombre); if (stT) { if (esR) stT.rojas += 1; else stT.amarillas += 1; }
-      motor.cronica.push({ tipo: 'TARJETA', min: m, lado: 'L', tarjeta: esR ? 'ROJA' : 'AMARILLA', jugador: jT.nombre, jugador_id: jT.id });
-    }
-    if (Math.random() < (efV.riesgoDef > 0 ? 0.022 : 0.015)) {
-      const jT = elegirJ(motor.eqVis.enCancha, ['DEF', 'MED']);
-      const esR = Math.random() < 0.07;
-      if (esR) motor.eqVis.rojas += 1; else motor.eqVis.amarillas += 1;
-      const stT = motor.eqVis.statsJug.get(jT.id || jT.nombre); if (stT) { if (esR) stT.rojas += 1; else stT.amarillas += 1; }
-      motor.cronica.push({ tipo: 'TARJETA', min: m, lado: 'V', tarjeta: esR ? 'ROJA' : 'AMARILLA', jugador: jT.nombre, jugador_id: jT.id });
-    }
+    procesarTarjetaTramo(motor.eqLoc, 'L', m, efL.riesgoDef);
+    procesarTarjetaTramo(motor.eqVis, 'V', m, efV.riesgoDef);
+  }
+  // Pequeña fluctuación de nota en cancha para detección realista de bajo rendimiento
+  for (const j of [...motor.eqLoc.enCancha, ...motor.eqVis.enCancha]) {
+    j._notaLive = clampNum(Number(j._notaLive || 6.4) + (Math.random() - 0.52) * 0.45, 4.8, 10);
   }
 
   motor.minuto = target;
@@ -29944,6 +30436,19 @@ async function persistirCierreMotoresVivoSiPendiente() {
         };
       }
       jugUpd.push(u);
+    }
+    const sancUpds = aplicarSancionesPostPartidoPorComp(finPartidos, state.jugadores || [], state.partidos || []);
+    const sancMap = new Map(sancUpds.map((su) => [String(su.id), su.atributos]));
+    for (const [jid, atrSanc] of sancMap.entries()) {
+      const ex = jugUpd.find((u) => String(u.id) === jid);
+      if (ex) {
+        ex.atributos = { ...(ex.atributos && typeof ex.atributos === 'object' ? ex.atributos : {}), sanciones_por_comp: atrSanc.sanciones_por_comp };
+      } else {
+        const jr = jMap.get(jid);
+        if (jr && tablaJugadoresTieneColumnaReal('atributos', jr)) {
+          jugUpd.push({ id: jr.id, atributos: atrSanc });
+        }
+      }
     }
     if (jugUpd.length > 0) {
       await db.actualizarLote('jugadores', jugUpd, state.sala.id, { batchSize: 50, returning: 'minimal' });
@@ -33024,37 +33529,13 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     mundoPost.sala.config_competiciones = cfgSalaAct;
   }
 
-  // Actualizar suspensiones por tarjeta roja (1 fecha de sanción automática)
-  const suspAct = {
-    ...(cfgSalaAct.suspensiones_activas && typeof cfgSalaAct.suspensiones_activas === 'object'
-      ? cfgSalaAct.suspensiones_activas
-      : {}),
-  };
-  let cambioSusp = false;
-  for (const [jid, infoSusp] of Object.entries(suspAct)) {
-    const rem = Number(infoSusp?.fechas || 0) - 1;
-    if (rem <= 0) {
-      delete suspAct[jid];
-    } else {
-      suspAct[jid] = { ...infoSusp, fechas: rem };
-    }
-    cambioSusp = true;
-  }
-  for (const mAct of actualizadosPartidos) {
-    for (const ev of Array.isArray(mAct.cronica) ? mAct.cronica : []) {
-      if (ev?.tipo === 'TARJETA' && ev.tarjeta === 'ROJA' && ev.jugador_id) {
-        suspAct[ev.jugador_id] = {
-          fechas: 1,
-          motivo: ev.motivo || 'Expulsión (roja)',
-          desde_jornada: mAct.jornada || mundoPost.sala.jornada_actual || 1,
-        };
-        cambioSusp = true;
-      }
-    }
-  }
-  if (cambioSusp) {
-    cfgSalaAct.suspensiones_activas = suspAct;
-    mundoPost.sala.config_competiciones = cfgSalaAct;
+  // Actualizar sanciones por misma competición según reglamento AFA (cero columnas nuevas)
+  const sancLoteUpd = aplicarSancionesPostPartidoPorComp(actualizadosPartidos, mundoPost.jugadores || [], state.partidos || []);
+  if (sancLoteUpd.length > 0) {
+    await db.actualizarLote('jugadores', sancLoteUpd, state.sala.id, { batchSize: 50, returning: 'minimal' });
+    const smL = new Map(sancLoteUpd.map((u) => [String(u.id), u.atributos]));
+    mundoPost.jugadores = (mundoPost.jugadores || []).map((j) => (smL.has(String(j.id)) ? { ...j, atributos: smL.get(String(j.id)) } : j));
+    state.jugadores = (state.jugadores || []).map((j) => (smL.has(String(j.id)) ? { ...j, atributos: smL.get(String(j.id)) } : j));
   }
 
   let cambioRivalidades = false;
@@ -39712,6 +40193,21 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         </div>
       </div>
 
+      <div class="grid grid-cols-4 gap-1 p-1 rounded-xl bg-canvas border border-white/10" role="tablist" aria-label="Secciones de la ficha">
+        ${[
+          { k: 'perfil', l: 'Perfil' },
+          { k: 'juego', l: 'Juego' },
+          { k: 'estado', l: 'Estado' },
+          { k: 'contrato', l: 'Contrato' },
+        ]
+          .map((t) => {
+            const act = (state._fichaJugadorSubtab || 'perfil') === t.k;
+            return `<button type="button" role="tab" aria-selected="${act ? 'true' : 'false'}" data-ficha-subtab="${t.k}" ${act ? 'data-subtab-activa="true"' : ''} class="btn-ficha-subtab min-h-[38px] px-2 rounded-lg text-xs font-semibold transition-colors ${act ? 'bg-emerald-600 text-white btn-subtab-activa' : 'text-slate-300 hover:text-white hover:bg-white/5'}">${t.l}</button>`;
+          })
+          .join('')}
+      </div>
+
+      <div data-ficha-panel="perfil" class="space-y-4 ${((state._fichaJugadorSubtab || 'perfil') !== 'perfil') ? 'hidden' : ''}">
       ${
         esMio
           ? `<div class="p-3.5 rounded-2xl bg-panel/80 border border-emerald-500/25 space-y-3">
@@ -39848,6 +40344,9 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         }
       </div>
 
+      </div>
+
+      <div data-ficha-panel="juego" class="space-y-4 ${((state._fichaJugadorSubtab || 'perfil') !== 'juego') ? 'hidden' : ''}">
       <!-- Movimientos Preferidos (Hábitos de Cancha) -->
       <div class="p-4 rounded-2xl bg-panel/70 border border-white/10 space-y-2.5">
         <div class="flex items-center justify-between gap-2">
@@ -40004,6 +40503,9 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
         }
       </div>
 
+      </div>
+
+      <div data-ficha-panel="estado" class="space-y-4 ${((state._fichaJugadorSubtab || 'perfil') !== 'estado') ? 'hidden' : ''}">
       <!-- Indicadores de Forma Física y Estado de Ánimo -->
       <div class="grid grid-cols-2 gap-3">
         <div class="p-3.5 rounded-xl bg-panel/60 border border-white/10 space-y-1">
@@ -40135,6 +40637,9 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
           </div>`;
       })()}
 
+      </div>
+
+      <div data-ficha-panel="contrato" class="space-y-4 ${((state._fichaJugadorSubtab || 'perfil') !== 'contrato') ? 'hidden' : ''}">
       <!-- Valor, Cláusula, Contrato y Salario -->
       <div class="p-3.5 rounded-xl bg-canvas/80 border border-white/10 grid grid-cols-2 sm:grid-cols-4 gap-2.5 tabular-nums">
         <div>
@@ -40421,11 +40926,29 @@ function abrirModalFichaJugador(jugadorOrId, { catClub = null, esCatalogo = fals
               }`
         }
       </div>
+      </div>
     </div>
   `;
 
   abrirModal(html);
   document.getElementById('cerrar-modal-ficha').onclick = cerrarModal;
+  const aplicarSubtabFicha = (sub) => {
+    const dest = ['perfil', 'juego', 'estado', 'contrato'].includes(sub) ? sub : 'perfil';
+    state._fichaJugadorSubtab = dest;
+    document.querySelectorAll('[data-ficha-panel]').forEach((el) => {
+      el.classList.toggle('hidden', el.getAttribute('data-ficha-panel') !== dest);
+    });
+    document.querySelectorAll('.btn-ficha-subtab').forEach((btn) => {
+      const act = btn.getAttribute('data-ficha-subtab') === dest;
+      btn.setAttribute('aria-selected', act ? 'true' : 'false');
+      if (act) btn.setAttribute('data-subtab-activa', 'true');
+      else btn.removeAttribute('data-subtab-activa');
+      btn.className = `btn-ficha-subtab min-h-[38px] px-2 rounded-lg text-xs font-semibold transition-colors ${act ? 'bg-emerald-600 text-white btn-subtab-activa' : 'text-slate-300 hover:text-white hover:bg-white/5'}`;
+    });
+  };
+  document.querySelectorAll('.btn-ficha-subtab').forEach((btn) => {
+    btn.onclick = () => aplicarSubtabFicha(btn.getAttribute('data-ficha-subtab'));
+  });
 
   const btnVerClub = document.getElementById('btn-ficha-ver-club');
   if (btnVerClub && visorClubDestino) {
@@ -42022,15 +42545,73 @@ function programarRenderPlantilla() {
   }, 'tab');
 }
 
+const ORDEN_TABS_PRINCIPALES = ['plantilla', 'mercado', 'resumen', 'club', 'competiciones'];
+
+function organizarNavYBotonesHeader() {
+  if (typeof document === 'undefined') return;
+  const reordenarNav = (navEl) => {
+    if (!navEl) return;
+    const byTab = new Map();
+    navEl.querySelectorAll('[data-tab]').forEach((b) => byTab.set(b.dataset.tab, b));
+    for (const k of ORDEN_TABS_PRINCIPALES) {
+      const el = byTab.get(k);
+      if (el) navEl.appendChild(el);
+    }
+    const btnPart = byTab.get('resumen');
+    if (btnPart) {
+      const span = btnPart.querySelector('span');
+      if (span) span.textContent = 'Partido';
+      else btnPart.textContent = 'Partido';
+      const svg = btnPart.querySelector('svg');
+      if (svg) {
+        svg.innerHTML = `<circle cx="12" cy="12" r="9" /><path stroke-linecap="round" stroke-linejoin="round" d="M12 7.5l3.5 2.5-1.3 4H9.8L8.5 10 12 7.5zM12 3v4.5M15.5 10l4.3-1.4M14.2 14l2.7 3.7M9.8 14l-2.7 3.7M8.5 10L4.2 8.6" />`;
+      }
+    }
+  };
+  reordenarNav(document.getElementById('desktop-nav'));
+  reordenarNav(document.getElementById('mobile-nav'));
+
+  // Botones neutros compactos de ícono a la derecha del encabezado (Chat, Sincronizar, Salas)
+  const neutralBtnCls =
+    'relative min-h-[38px] min-w-[38px] w-9 h-9 p-0 rounded-lg bg-panel/80 hover:bg-slate-700 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center transition-colors shrink-0';
+  const btnChat = document.getElementById('btn-chat-liga');
+  if (btnChat && !btnChat.dataset.iconizado) {
+    btnChat.dataset.iconizado = '1';
+    btnChat.setAttribute('aria-label', 'Chat de la Liga');
+    btnChat.title = 'Chat';
+    btnChat.classList.remove('px-2.5', 'border-emerald-500/35', 'text-emerald-300', 'shadow-lg', 'shadow-black/30', 'gap-1.5');
+    btnChat.classList.add('w-9', 'h-9', 'p-0', 'border-white/10', 'text-slate-300');
+    btnChat.querySelectorAll('span:not(#chat-unread-badge)').forEach((s) => s.classList.add('hidden'));
+  }
+  const btnSync = document.getElementById('btn-sync');
+  if (btnSync && !btnSync.dataset.iconizado) {
+    btnSync.dataset.iconizado = '1';
+    btnSync.setAttribute('aria-label', 'Sincronizar sala');
+    btnSync.title = 'Sincronizar';
+    btnSync.className = neutralBtnCls;
+    btnSync.querySelectorAll('span').forEach((s) => s.classList.add('hidden'));
+  }
+  const btnSalas = document.getElementById('btn-salas');
+  if (btnSalas && !btnSalas.dataset.iconizado) {
+    btnSalas.dataset.iconizado = '1';
+    btnSalas.setAttribute('aria-label', 'Salas');
+    btnSalas.title = 'Salas';
+    btnSalas.className = neutralBtnCls;
+    btnSalas.innerHTML = `<svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4 6a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2V6zm10 0a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V6zM4 16a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2H6a2 2 0 01-2-2v-2zm10 0a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2v-2z" /></svg>`;
+  }
+}
+
 function sincronizarClasesNavRapido(tabActiva, enJuego = true) {
   document.querySelectorAll('.nav-tab-btn').forEach((btn) => {
     const activo = enJuego && btn.dataset.tab === tabActiva;
+    btn.setAttribute('data-active', activo ? 'true' : 'false');
     btn.className = `nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg whitespace-nowrap transition-colors ${
       activo ? 'bg-panel text-emerald-400' : enJuego ? 'text-slate-300 hover:text-white' : 'text-slate-600 pointer-events-none'
     }`;
   });
   document.querySelectorAll('.mobile-tab-btn').forEach((btn) => {
     const activo = enJuego && btn.dataset.tab === tabActiva;
+    btn.setAttribute('data-active', activo ? 'true' : 'false');
     btn.className = `mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 transition-colors ${
       activo ? 'text-emerald-400' : enJuego ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 pointer-events-none'
     }`;
@@ -42187,11 +42768,12 @@ function actualizarHeaderYNav() {
   } else {
     crestEl.innerHTML = renderEscudoHTML(club, 'w-7 h-7');
     titleEl.textContent = club?.nombre || state.sala?.nombre || 'FutCel';
+    titleEl.className = 'font-display text-sm sm:text-base font-bold tracking-wide text-white leading-tight';
     const corteHdr = obtenerCorteJornadaOficial(state.sala, state.partidos, state.competiciones);
     const jActivaHdr = esEtapaPretemporadaActiva(state.sala, state.partidos)
       ? `Pre J${obtenerEstadoPretemporadaSala(state.sala)?.jornada_pre || 1}/5`
       : `Jor ${obtenerJornadaActivaUi(state.sala, state.partidos, state.miClubId)}`;
-    subEl.textContent = `Sala ${state.sala?.codigo || '-'} · Temp ${corteHdr.temporada} · ${jActivaHdr}`;
+    subEl.textContent = `${state.sala?.codigo || '-'} · T${corteHdr.temporada} · ${jActivaHdr}`;
     if (club?.id) {
       const abrirMiPerfil = () => abrirModalVisorClub(club.id, 'info');
       if (btnPerfil) {
@@ -42206,19 +42788,9 @@ function actualizarHeaderYNav() {
     }
   }
 
-  document.querySelectorAll('.nav-tab-btn').forEach((btn) => {
-    const activo = enJuego && btn.dataset.tab === state.tab;
-    btn.className = `nav-tab-btn px-3 py-2 text-sm font-medium rounded-lg whitespace-nowrap transition-colors ${
-      activo ? 'bg-panel text-emerald-400' : enJuego ? 'text-slate-300 hover:text-white' : 'text-slate-600 pointer-events-none'
-    }`;
-  });
-
-  document.querySelectorAll('.mobile-tab-btn').forEach((btn) => {
-    const activo = enJuego && btn.dataset.tab === state.tab;
-    btn.className = `mobile-tab-btn h-full flex flex-col items-center justify-center gap-1 transition-colors ${
-      activo ? 'text-emerald-400' : enJuego ? 'text-slate-400 hover:text-slate-200' : 'text-slate-600 pointer-events-none'
-    }`;
-  });
+  organizarNavYBotonesHeader();
+  aplicarTemaYMarcaAguaClub(club, enJuego);
+  sincronizarClasesNavRapido(state.tab, enJuego);
 
   actualizarBotonChatHeader();
 }
@@ -44757,7 +45329,10 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
     const aArrow = indicadorFlechaEstado(j.animo, 'animo');
     const tieneCont = Boolean(j.pedir_continuidad || continuidadSet.has(j.id));
     const lesTac = obtenerLesionJugador(j.id);
-    const suspTac = typeof obtenerSuspensionJugador === 'function' ? obtenerSuspensionJugador(j.id) : null;
+    const compProxTac = obtenerCompeticionProximaClub(club.id);
+    const suspTac = typeof obtenerSuspensionJugador === 'function' ? obtenerSuspensionJugador(j.id, state.sala, compProxTac, j) : null;
+    const dorsalTacVal = Number(j.dorsal || j.atributos?.dorsal || 0);
+    const dorsalTacTxt = dorsalTacVal >= 1 && dorsalTacVal <= 99 ? `#${Math.round(dorsalTacVal)}` : '—';
     const compRolTac = evaluarCompatibilidadRolJugador(j, bal.estiloKey);
     const esCapTac = Boolean(j.es_capitan || (capTacId && j.id === capTacId));
     const rolColorTac =
@@ -44802,6 +45377,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
           >
             <div class="min-w-0">
               <div class="flex items-center gap-1.5 min-w-0">
+                <span class="font-mono text-[10px] font-bold px-1 py-0.5 rounded bg-canvas border border-white/15 text-slate-200 shrink-0 tabular-nums">${dorsalTacTxt}</span>
                 <span class="font-mono text-xs font-bold w-8 shrink-0 ${esTitular ? 'text-emerald-400' : grupo === 'CONVOCADO' ? 'text-sky-300' : 'text-slate-400'}">${j.posicion}</span>
                 ${esCapTac ? '<span title="Capitán" class="px-1.5 py-0.5 rounded bg-amber-500 text-slate-950 font-mono text-[10px] font-extrabold leading-none shrink-0">C</span>' : ''}
                 <span data-jugador-id="${esc(j.id)}" data-jugador-nombre="${esc(j.nombre)}" class="text-sm font-medium ${esTitular ? 'text-white' : 'text-slate-200'} truncate cursor-pointer hover:text-emerald-300 underline decoration-white/15 underline-offset-2">${esc(j.nombre)}</span>
@@ -44812,7 +45388,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
                 <span title="Forma física: ${esc(fArrow.etiqueta)}" class="font-mono font-bold ${fArrow.color}">F${fArrow.simbolo}</span>
                 <span title="Estado de ánimo: ${esc(aArrow.etiqueta)}" class="font-mono font-bold ${aArrow.color}">A${aArrow.simbolo}</span>
                 ${lesTac ? `<span class="font-semibold text-rose-400">Lesión ${lesTac.fechas}f</span>` : ''}
-                ${suspTac ? `<span class="font-semibold text-amber-300">Susp. ${suspTac.fechas}f</span>` : ''}
+                ${suspTac ? `<span class="font-semibold text-rose-300" title="${esc(suspTac.motivo || 'Sanción AFA')}">🟥 Susp. (${suspTac.fechas})</span>` : ''}
                 ${!lesTac && !suspTac ? `<span class="text-emerald-400/90">Apto</span>` : ''}
                 ${tieneCont ? `<span class="font-semibold text-amber-300">· Continuidad</span>` : ''}
                 <span class="${rolColorTac} truncate">${esc(compRolTac.rol.nombre)}</span>
@@ -45186,6 +45762,7 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
                         class="relative w-9 h-9 rounded-full border-2 flex items-center justify-center font-mono text-xs font-bold shadow-lg ${isSel ? 'ring-4 ring-emerald-400/60 scale-110' : ''} transition-transform"
                       >
                         ${jugador ? jugador.media : '--'}
+                        ${jugador ? `<span class="absolute -top-1.5 -left-1.5 px-1 h-4 min-w-[16px] rounded bg-canvas border border-white/25 text-white font-mono text-[9px] font-bold flex items-center justify-center tabular-nums shadow">${Number(jugador.dorsal || jugador.atributos?.dorsal || 0) >= 1 && Number(jugador.dorsal || jugador.atributos?.dorsal || 0) <= 99 ? `#${Math.round(Number(jugador.dorsal || jugador.atributos?.dorsal))}` : '—'}</span>` : ''}
                         ${esCapNodo ? '<span class="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-amber-400 text-slate-950 font-mono text-[9px] font-black flex items-center justify-center shadow">C</span>' : ''}
                       </span>
                       <span class="px-1.5 py-0.5 rounded bg-canvas/90 text-[10px] font-semibold ${afinidad?.clave === 'FUERA' ? 'text-rose-300' : afinidad?.clave === 'ADAPTADO' ? 'text-sky-300' : 'text-white'} whitespace-nowrap max-w-[78px] truncate shadow">
@@ -45198,65 +45775,18 @@ function renderTactica(targetSelector = '#plantel-tactica-host') {
           </div>
         </section>
 
-        <!-- Columna Derecha: Sectores de la Estrategia y Asignación en 3 bloques (Titulares, Suplentes, Reserva) -->
+        <!-- Columna Derecha: Asignación en 3 bloques (Titulares, Suplentes, Reserva) -->
         <section class="lg:col-span-6 space-y-4">
           ${
             jugSel
               ? `<div class="p-3.5 rounded-xl bg-emerald-950/50 border border-emerald-500/40 flex items-center justify-between gap-2 text-xs">
                   <span class="text-emerald-200">
-                    Seleccionado: <strong>${esc(jugSel.nombre)}</strong> (${esc(etiquetaCortaGrupoPlantel(grupoSel))}${secJugSel ? ` · ${esc(secJugSel.label)}` : ''}). ${grupoSel === 'TITULAR' ? 'Tocá otro sector de la estrategia o un titular para intercambiar.' : 'Tocá otro jugador de otro grupo para intercambiarlos.'}
+                    Seleccionado: <strong>${esc(jugSel.nombre)}</strong> (${esc(etiquetaCortaGrupoPlantel(grupoSel))}${secJugSel ? ` · ${esc(secJugSel.label)}` : ''}). ${grupoSel === 'TITULAR' ? 'Tocá otro sector en la cancha o un titular para intercambiar.' : 'Tocá otro jugador de otro grupo para intercambiarlos.'}
                   </span>
                   <button id="btn-cancelar-sel-tac" type="button" class="px-2.5 py-1 rounded-lg bg-panel text-slate-200 shrink-0">Cancelar</button>
                 </div>`
-              : `<p class="text-[11px] text-slate-400 px-1">Tocá un casillero o titular y luego otro sector (ocupado o libre) para intercambiar al instante, o usá el selector rápido de cada fila.</p>`
+              : `<p class="text-[11px] text-slate-400 px-1">Tocá un jugador en la cancha o en las listas para intercambiar, o usá el selector rápido de cada titular.</p>`
           }
-
-          <div class="p-4 rounded-2xl bg-surface border border-emerald-500/25 space-y-3">
-            <div class="flex items-center justify-between gap-2">
-              <h3 class="text-sm font-bold text-emerald-400">Sectores de la Estrategia · ${esc(bal.formKey)}</h3>
-              <span class="font-mono text-[11px] text-slate-400">11 casilleros</span>
-            </div>
-            <div class="space-y-2.5">
-              ${lineasAgrupadas
-                .map(
-                  (lg) => `
-                  <div class="space-y-1.5">
-                    <p class="text-[10px] font-bold uppercase tracking-wider text-slate-400">${esc(lg.linea)}</p>
-                    <div class="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                      ${lg.items
-                        .map((sec) => {
-                          const occ = asigSectores.porSlot[sec.slot] || null;
-                          const af = occ ? evaluarAfinidadSector(occ, sec) : null;
-                          const esSelSec = Boolean(occ && occ.id === selId);
-                          return `
-                            <button
-                              type="button"
-                              data-tac-sector="${esc(sec.slot)}"
-                              class="btn-tac-sector min-h-[54px] p-2 rounded-xl border text-left transition-colors flex flex-col justify-between gap-1 ${
-                                esSelSec
-                                  ? 'bg-emerald-500/20 border-emerald-400 ring-1 ring-emerald-400/50'
-                                  : occ
-                                  ? 'bg-canvas/75 border-white/10 hover:border-emerald-400/50'
-                                  : 'bg-canvas/40 border-dashed border-white/15 hover:border-emerald-400/50'
-                              }"
-                            >
-                              <div class="flex items-center justify-between gap-1">
-                                <span class="font-mono text-[11px] font-bold text-emerald-300">${esc(sec.label)}</span>
-                                ${occ ? `<span class="font-mono text-[11px] font-bold text-white tabular-nums">${occ.media}</span>` : `<span class="text-[10px] text-slate-500">Libre</span>`}
-                              </div>
-                              <div class="min-w-0">
-                                <p class="text-xs font-medium ${occ ? 'text-slate-100' : 'text-slate-500'} truncate">${occ ? esc(occ.nombre) : 'Sin asignar'}</p>
-                                ${af ? `<span class="inline-block mt-0.5 px-1.5 py-0.2 rounded border text-[9px] font-semibold ${af.badgeCls}">${esc(af.label)}</span>` : ''}
-                              </div>
-                            </button>`;
-                        })
-                        .join('')}
-                    </div>
-                  </div>`
-                )
-                .join('')}
-            </div>
-          </div>
 
           <div class="p-4 rounded-2xl bg-surface border border-emerald-500/25 space-y-2.5">
             <div class="flex items-center justify-between">
@@ -54183,12 +54713,57 @@ function recibirMensajeChatRealtime(msg) {
 // INICIALIZACIÓN Y EVENTOS GLOBALES
 // ============================================================================
 document.addEventListener('DOMContentLoaded', async () => {
+  organizarNavYBotonesHeader();
   document.querySelectorAll('[data-tab]').forEach((btn) => {
     btn.onclick = () => {
       if (!puedeEntrarAlJuego() || !state.sala || state.sala.fase_estado === 'LOBBY') return;
       cambiarTabInstantaneo(btn.dataset.tab);
     };
   });
+
+  // Navegación por deslizamiento horizontal (swipe >= 65px) entre pestañas principales
+  let _swipeStartX = 0;
+  let _swipeStartY = 0;
+  let _swipeActivo = false;
+  const esZonaSinSwipe = (el) => {
+    if (!el || !(el instanceof Element)) return false;
+    if (el.closest('input, select, textarea, [contenteditable="true"], [role="dialog"], #modal-root, #chat-drawer, [data-heatmap], .heatmap-svg')) {
+      return true;
+    }
+    let cur = el;
+    while (cur && cur !== document.body) {
+      const cls = typeof cur.className === 'string' ? cur.className : '';
+      if (cls.includes('overflow-x-auto') || cls.includes('overflow-x-scroll')) return true;
+      if (cur.tagName === 'TABLE' && cur.parentElement && cur.parentElement.scrollWidth > cur.parentElement.clientWidth + 4) return true;
+      if (cur.scrollWidth > cur.clientWidth + 8 && cur.getAttribute('id') !== 'app-main' && cur.tagName !== 'MAIN') return true;
+      cur = cur.parentElement;
+    }
+    return false;
+  };
+  document.addEventListener('touchstart', (e) => {
+    _swipeActivo = false;
+    if (!puedeEntrarAlJuego() || !state.sala || state.sala.fase_estado === 'LOBBY') return;
+    if (!e.touches || e.touches.length !== 1) return;
+    const modalRoot = document.getElementById('modal-root');
+    if (modalRoot && !modalRoot.classList.contains('hidden')) return;
+    if (esZonaSinSwipe(e.target)) return;
+    _swipeStartX = e.touches[0].clientX;
+    _swipeStartY = e.touches[0].clientY;
+    _swipeActivo = true;
+  }, { passive: true });
+  document.addEventListener('touchend', (e) => {
+    if (!_swipeActivo) return;
+    _swipeActivo = false;
+    if (!e.changedTouches || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - _swipeStartX;
+    const dy = e.changedTouches[0].clientY - _swipeStartY;
+    if (Math.abs(dx) < 65 || Math.abs(dx) <= Math.abs(dy) * 1.35) return;
+    const idxAct = ORDEN_TABS_PRINCIPALES.indexOf(state.tab);
+    if (idxAct === -1) return;
+    const idxSig = dx < 0 ? idxAct + 1 : idxAct - 1;
+    if (idxSig < 0 || idxSig >= ORDEN_TABS_PRINCIPALES.length) return;
+    cambiarTabInstantaneo(ORDEN_TABS_PRINCIPALES[idxSig]);
+  }, { passive: true });
 
   document.getElementById('btn-salas').onclick = () => {
     if (!puedeEntrarAlJuego()) return;
