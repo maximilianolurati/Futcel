@@ -2995,6 +2995,7 @@ export function obtenerEntradasResumenPartidoTs(resumen: unknown): Array<[string
     const out: Array<[string, unknown]> = [];
     for (const item of resumen) {
       if (Array.isArray(item) && item.length >= 2) {
+        if (String(item[0] ?? '') === '_inc') continue;
         out.push([String(item[0] ?? ''), item[1]]);
       } else if (item && typeof item === 'object') {
         const obj = item as Record<string, unknown>;
@@ -3003,7 +3004,68 @@ export function obtenerEntradasResumenPartidoTs(resumen: unknown): Array<[string
     }
     return out;
   }
-  return Object.entries(resumen as Record<string, unknown>);
+  return Object.entries(resumen as Record<string, unknown>).filter(([k]) => k !== '_inc');
+}
+
+export function reconstruirCronicaDesdeIncTs(
+  resumen: unknown,
+  localId?: string,
+  visitanteId?: string
+): EventoCronicaPartido[] {
+  if (!resumen || typeof resumen !== 'object' || Array.isArray(resumen)) return [];
+  const rawInc = (resumen as Record<string, unknown>)._inc;
+  if (!Array.isArray(rawInc) || rawInc.length === 0) return [];
+  const out: EventoCronicaPartido[] = [];
+  const locStr = String(localId ?? '');
+  const visStr = String(visitanteId ?? '');
+  for (const t of rawInc) {
+    if (!Array.isArray(t) || t.length < 5) continue;
+    const min = Math.max(0, Number(t[0] ?? 0));
+    const tipoC = String(t[1] ?? '').toUpperCase();
+    const clubId = String(t[2] ?? '');
+    const jugNom = String(t[4] ?? 'Jugador');
+    const det = t[5] != null ? String(t[5]) : '';
+    const lado: 'L' | 'V' = clubId && visStr && clubId === visStr ? 'V' : clubId && locStr && clubId === locStr ? 'L' : 'L';
+    if (tipoC === 'G') {
+      const esPen = det.toLowerCase() === 'pen.';
+      out.push({
+        tipo: 'GOL',
+        min,
+        lado,
+        jugador: jugNom,
+        asistencia: esPen || !det ? undefined : det,
+        ...(esPen ? { sub: 'PENAL' } : {}),
+      });
+    } else if (tipoC === 'TA') {
+      out.push({ tipo: 'TARJETA', tarjeta: 'AMARILLA', min, lado, jugador: jugNom });
+    } else if (tipoC === 'DA') {
+      out.push({
+        tipo: 'TARJETA',
+        tarjeta: 'ROJA',
+        sub: 'DOBLE_AMARILLA',
+        min,
+        lado,
+        jugador: jugNom,
+        motivo: '2ª amarilla (doble amonestación)',
+      });
+    } else if (tipoC === 'TR') {
+      const fNum = Number(det);
+      const fechasOk = Number.isFinite(fNum) && fNum >= 1 ? Math.round(fNum) : 0;
+      out.push({
+        tipo: 'TARJETA',
+        tarjeta: 'ROJA',
+        sub: 'ROJA_DIRECTA',
+        min,
+        lado,
+        jugador: jugNom,
+        motivo: fechasOk ? `Roja directa (${fechasOk} fecha${fechasOk > 1 ? 's' : ''})` : 'Roja directa',
+      });
+    } else if (tipoC === 'LES') {
+      out.push({ tipo: 'LESION', min, lado, jugador: jugNom, motivo: det || 'Lesión en partido' });
+    }
+  }
+  out.sort((a, b) => Number(a.min ?? 0) - Number(b.min ?? 0));
+  return out;
 }
 
 export function parsearEntradaResumenPartidoTs(jugadorKey: string, fila: unknown): EntradaResumenNormalizada | null {
@@ -4167,6 +4229,7 @@ export interface PartidoFichaClasicaInput {
   fase?: string;
   jornada?: number;
   cronica?: EventoCronicaPartido[] | null;
+  resumen_estadisticas?: Record<string, unknown> | null;
 }
 
 const REGEX_FALSA_LESION_INICIO = /alarma\s+m[eé]dica|siente\s+una\s+molestia/i;
@@ -4269,7 +4332,10 @@ export function FichaClasicaPartido({
   const [cronologiaAbierta, setCronologiaAbierta] = useState(false);
 
   const resumen = useMemo(() => {
-    const raw = Array.isArray(partido.cronica) ? partido.cronica : [];
+    const raw =
+      Array.isArray(partido.cronica) && partido.cronica.length > 0
+        ? partido.cronica
+        : reconstruirCronicaDesdeIncTs(partido.resumen_estadisticas, partido.local_id, partido.visitante_id);
     let metaEstadio: EventoCronicaPartido | null = null;
     let metaXg: EventoCronicaPartido | null = null;
     let metaFormaciones: EventoCronicaPartido | null = null;
