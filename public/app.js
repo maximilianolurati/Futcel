@@ -18051,18 +18051,51 @@ function calcularSiguienteTickEnFranja(ahoraMs = Date.now(), intervaloMin = CALE
   };
 }
 
-function determinarTipoDiaVirtual(diaSemanaIdx) {
-  // Mié (2) = Copa · Sáb (5) o Dom (6) = Liga · Resto = Entreno / Recuperación
+function obtenerDiaObjetivoLiga(jornada = 1) {
+  const jNum = Math.max(1, Math.round(Number(jornada || 1)));
+  return jNum % 2 === 1 ? 'SAB' : 'DOM';
+}
+
+function obtenerDiaObjetivoLigaIdx(jornada = 1) {
+  return obtenerDiaObjetivoLiga(jornada) === 'SAB' ? 5 : 6;
+}
+
+function calcularDiasHastaObjetivoLiga(diaSemanaIdx, jornada = 1) {
+  const diaIdx = ((Math.round(Number(diaSemanaIdx || 0)) % 7) + 7) % 7;
+  const objIdx = obtenerDiaObjetivoLigaIdx(jornada);
+  if (diaIdx >= objIdx) return 1;
+  return Math.max(1, objIdx - diaIdx);
+}
+
+function obtenerJornadaLigaPendienteRef(sala = state.sala, partidos = state.partidos, competiciones = state.competiciones) {
+  if (!sala) return 1;
+  const compMap = new Map((competiciones || []).map((c) => [c.id, c]));
+  const temp = Number(sala.temporada_actual || 1);
+  const pendientesLiga = (partidos || []).filter(
+    (p) => p && Number(p.temporada || 1) === temp && !p.jugado && !esCompeticionCopaCalendario(compMap.get(p.competicion_id))
+  );
+  if (pendientesLiga.length === 0) return Math.max(1, Number(sala.jornada_actual || 1));
+  return Math.max(1, Math.min(...pendientesLiga.map((p) => Number(p.jornada || 1))));
+}
+
+function determinarTipoDiaVirtual(diaSemanaIdx, jornadaLiga = null, ultimaLigaSemana = 0, semanaVirtual = 1) {
+  // Mié (2) = Copa · Sáb (5) O Dom (6) = Liga (una sola fecha por fin de semana según paridad de jornada) · Resto = Entreno
   if (diaSemanaIdx === 2) return 'COPA';
-  if (diaSemanaIdx === 6 || diaSemanaIdx === 5) return 'LIGA';
+  const yaJugoLiga = Number(ultimaLigaSemana || 0) > 0 && Number(ultimaLigaSemana) === Number(semanaVirtual || 1);
+  if (yaJugoLiga && (diaSemanaIdx === 5 || diaSemanaIdx === 6)) return 'ENTRENO';
+  const jRef = jornadaLiga != null ? jornadaLiga : obtenerJornadaLigaPendienteRef();
+  if (diaSemanaIdx === obtenerDiaObjetivoLigaIdx(jRef)) return 'LIGA';
   return 'ENTRENO';
 }
 
 function obtenerPartidosDelDiaVirtual(cal, sala = state.sala, partidos = state.partidos, competiciones = state.competiciones) {
-  if (!sala) return { tipo: 'ENTRENO', partidos: [], jornadaRef: null, esPretemporada: false, esMiniPretemporada: false };
+  if (!sala) return { tipo: 'ENTRENO', partidos: [], jornadaRef: null, esPretemporada: false, esMiniPretemporada: false, dia_objetivo_liga: 'SAB', dia_objetivo_liga_idx: 5 };
   const diaIdx = Number(cal?.dia_semana_idx ?? 0);
+  const semanaVirt = Math.max(1, Number(cal?.semana_virtual || 1));
+  const yaJugoLigaEstaSemana =
+    Number(cal?.ultima_liga_semana || 0) > 0 && Number(cal?.ultima_liga_semana) === semanaVirt;
   const esDiaCopa = diaIdx === 2;
-  const esDiaLiga = diaIdx === 6 || diaIdx === 5;
+  const esDiaFinde = diaIdx === 6 || diaIdx === 5;
   if (typeof esEtapaMiniPretemporadaActiva === 'function' && esEtapaMiniPretemporadaActiva(sala)) {
     const miniEst = obtenerEstadoMiniPretemporadaSala(sala);
     if (diaIdx === 2) {
@@ -18087,7 +18120,7 @@ function obtenerPartidosDelDiaVirtual(cal, sala = state.sala, partidos = state.p
       }
       return { tipo: 'ENTRENO', partidos: [], jornadaRef: Number(preEst?.jornada_pre || 1), esPretemporada: true, esMiniPretemporada: false };
     }
-    if (esDiaLiga || esDiaCopa) {
+    if (esDiaFinde || esDiaCopa) {
       return { tipo: 'LIGA', partidos: [], jornadaRef: Number(preEst?.jornada_pre || 1), esPretemporada: true, esMiniPretemporada: false };
     }
     return { tipo: 'ENTRENO', partidos: [], jornadaRef: Number(preEst?.jornada_pre || 1), esPretemporada: true, esMiniPretemporada: false };
@@ -18131,61 +18164,57 @@ function obtenerPartidosDelDiaVirtual(cal, sala = state.sala, partidos = state.p
       esMiniPretemporada: false,
     };
   }
-  if (esDiaLiga && deLiga.length > 0) {
+  // Determinar la próxima jornada de liga pendiente y su único día objetivo (impar -> 'SAB', par -> 'DOM')
+  let proximaLiga = null;
+  if (deLiga.length > 0) {
     // 1. Si Octavos de Apertura y PN J17 están pendientes juntos -> misma fecha en paralelo!
     if (apOctPend.length > 0 && pnJ17Pend.length > 0) {
       const idsSync = new Set([...apOctPend.map((p) => p.id), ...pnJ17Pend.map((p) => p.id)]);
       const combinados = deLiga.filter((p) => idsSync.has(p.id)).map((p) => ({ ...p, _sincronizado: true }));
-      return {
-        tipo: 'LIGA',
-        partidos: combinados,
-        jornadaRef: 17,
-        esPretemporada: false,
-        esMiniPretemporada: false,
-      };
-    }
-    // 2. Si Playoffs de Apertura están en curso (Cuartos/Semi/Final), disputar esa ronda dejando PN J18 en espera
-    if (apPlayoffPend.length > 0) {
+      proximaLiga = { partidos: combinados, jornadaRef: 17 };
+    } else if (apPlayoffPend.length > 0) {
+      // 2. Si Playoffs de Apertura están en curso (Cuartos/Semi/Final), disputar esa ronda dejando PN J18 en espera
       const minJAp = Math.min(...apPlayoffPend.map((p) => Number(p.jornada || 1)));
-      return {
-        tipo: 'LIGA',
-        partidos: apPlayoffPend.filter((p) => Number(p.jornada || 1) === minJAp),
-        jornadaRef: minJAp,
-        esPretemporada: false,
-        esMiniPretemporada: false,
-      };
+      proximaLiga = { partidos: apPlayoffPend.filter((p) => Number(p.jornada || 1) === minJAp), jornadaRef: minJAp };
+    } else {
+      // 3. Si Apertura ya finalizó (y Mini Pretemporada también), coordinar Clausura (J20+) con PN (J18+)
+      const apPendAny = compAp ? deLiga.filter((p) => p.competicion_id === compAp.id) : [];
+      const clPend = compCl ? deLiga.filter((p) => p.competicion_id === compCl.id) : [];
+      const pnPendPost = compPn ? deLiga.filter((p) => p.competicion_id === compPn.id && Number(p.jornada || 0) >= 18) : [];
+      if (apPendAny.length === 0 && !pnJ18EnEspera && clPend.length > 0 && pnPendPost.length > 0) {
+        const minJCl = Math.min(...clPend.map((p) => Number(p.jornada || 20)));
+        const minJPn = Math.min(...pnPendPost.map((p) => Number(p.jornada || 18)));
+        const otrosLiga = deLiga.filter((p) => p.competicion_id !== compCl.id && p.competicion_id !== compPn.id && Number(p.jornada || 1) === minJCl);
+        const combo = [
+          ...clPend.filter((p) => Number(p.jornada || 20) === minJCl),
+          ...pnPendPost.filter((p) => Number(p.jornada || 18) === minJPn),
+          ...otrosLiga,
+        ].map((p) => ({ ...p, _sincronizado: true }));
+        proximaLiga = { partidos: combo, jornadaRef: minJCl };
+      } else {
+        const minJ = Math.min(...deLiga.map((p) => Number(p.jornada || 1)));
+        proximaLiga = { partidos: deLiga.filter((p) => Number(p.jornada || 1) === minJ), jornadaRef: minJ };
+      }
     }
-    // 3. Si Apertura ya finalizó (y Mini Pretemporada también), coordinar Clausura (J20+) con PN (J18+)
-    const apPendAny = compAp ? deLiga.filter((p) => p.competicion_id === compAp.id) : [];
-    const clPend = compCl ? deLiga.filter((p) => p.competicion_id === compCl.id) : [];
-    const pnPendPost = compPn ? deLiga.filter((p) => p.competicion_id === compPn.id && Number(p.jornada || 0) >= 18) : [];
-    if (apPendAny.length === 0 && !pnJ18EnEspera && clPend.length > 0 && pnPendPost.length > 0) {
-      const minJCl = Math.min(...clPend.map((p) => Number(p.jornada || 20)));
-      const minJPn = Math.min(...pnPendPost.map((p) => Number(p.jornada || 18)));
-      const otrosLiga = deLiga.filter((p) => p.competicion_id !== compCl.id && p.competicion_id !== compPn.id && Number(p.jornada || 1) === minJCl);
-      const combo = [
-        ...clPend.filter((p) => Number(p.jornada || 20) === minJCl),
-        ...pnPendPost.filter((p) => Number(p.jornada || 18) === minJPn),
-        ...otrosLiga,
-      ].map((p) => ({ ...p, _sincronizado: true }));
-      return {
-        tipo: 'LIGA',
-        partidos: combo,
-        jornadaRef: minJCl,
-        esPretemporada: false,
-        esMiniPretemporada: false,
-      };
-    }
-    const minJ = Math.min(...deLiga.map((p) => Number(p.jornada || 1)));
+  }
+
+  const jObjRef = proximaLiga ? proximaLiga.jornadaRef : Number(cal?.ultima_liga_jornada || sala.jornada_actual || 1);
+  const diaObjetivoLiga = obtenerDiaObjetivoLiga(jObjRef);
+  const diaObjetivoLigaIdx = obtenerDiaObjetivoLigaIdx(jObjRef);
+
+  // Regla estricta: una sola jornada de liga por semana (en SAB o DOM), nunca sábado y domingo en la misma semana.
+  if (proximaLiga && !yaJugoLigaEstaSemana && diaIdx === diaObjetivoLigaIdx) {
     return {
       tipo: 'LIGA',
-      partidos: deLiga.filter((p) => Number(p.jornada || 1) === minJ),
-      jornadaRef: minJ,
+      partidos: proximaLiga.partidos,
+      jornadaRef: proximaLiga.jornadaRef,
       esPretemporada: false,
       esMiniPretemporada: false,
+      dia_objetivo_liga: diaObjetivoLiga,
+      dia_objetivo_liga_idx: diaObjetivoLigaIdx,
     };
   }
-  if (diaIdx === 6 && deLiga.length === 0 && deCopa.length > 0) {
+  if (diaIdx === 6 && !yaJugoLigaEstaSemana && deLiga.length === 0 && deCopa.length > 0) {
     const minJ = Math.min(...deCopa.map((p) => Number(p.jornada || 1)));
     return {
       tipo: 'COPA',
@@ -18193,9 +18222,19 @@ function obtenerPartidosDelDiaVirtual(cal, sala = state.sala, partidos = state.p
       jornadaRef: minJ,
       esPretemporada: false,
       esMiniPretemporada: false,
+      dia_objetivo_liga: diaObjetivoLiga,
+      dia_objetivo_liga_idx: diaObjetivoLigaIdx,
     };
   }
-  return { tipo: 'ENTRENO', partidos: [], jornadaRef: null, esPretemporada: false, esMiniPretemporada: false };
+  return {
+    tipo: 'ENTRENO',
+    partidos: [],
+    jornadaRef: proximaLiga ? proximaLiga.jornadaRef : null,
+    esPretemporada: false,
+    esMiniPretemporada: false,
+    dia_objetivo_liga: diaObjetivoLiga,
+    dia_objetivo_liga_idx: diaObjetivoLigaIdx,
+  };
 }
 
 function normalizarCalendarioSala(sala = state.sala, competiciones = state.competiciones, partidos = state.partidos) {
@@ -18236,9 +18275,14 @@ function normalizarCalendarioSala(sala = state.sala, competiciones = state.compe
     en_pausa_nocturna: enPausaNocturna,
     redistribuido_en_dia: base.redistribuido_en_dia || null,
     redistribuido: Boolean(base.redistribuido),
-    tipo_dia: determinarTipoDiaVirtual(diaIdx),
+    ultima_liga_semana: Number(base.ultima_liga_semana || 0) || 0,
+    ultima_liga_jornada: Number(base.ultima_liga_jornada || 0) || 0,
+    tipo_dia: 'ENTRENO',
   };
   const infoDia = obtenerPartidosDelDiaVirtual(cal, sala, partidos, competiciones);
+  const jObjLiga = infoDia.jornadaRef || obtenerJornadaLigaPendienteRef(sala, partidos, competiciones);
+  cal.dia_objetivo_liga = infoDia.dia_objetivo_liga || obtenerDiaObjetivoLiga(jObjLiga);
+  cal.dia_objetivo_liga_idx = infoDia.dia_objetivo_liga_idx ?? obtenerDiaObjetivoLigaIdx(jObjLiga);
   cal.tipo_dia = infoDia.tipo;
   cal.jornada_dia = infoDia.jornadaRef;
   cal.partidos_hoy_count = infoDia.partidos.length;
@@ -18289,10 +18333,8 @@ function redistribuirCalendarioAlAdelantar(calActual, ahoraMs = Date.now(), { di
     cal.redistribuido = false;
   } else {
     const minutosRestantes = Math.max(0, Number(minutosHastaCorteAutoAR(ahoraSeguro)) || 0);
-    // Si recién terminó Dom (dia_semana_idx ahora es 0 = Lun), repartir entre los 7 días virtuales pendientes hasta las 22:00 GMT-3
-    const diaIdxSeguro = ((Math.round(Number(cal.dia_semana_idx)) % 7) + 7) % 7;
-    const diasRestantesSemana = diaIdxSeguro === 0 ? 7 : 7 - diaIdxSeguro;
-    const diasRestantes = Math.max(1, Number(diasRestantesSemana) || 1);
+    const jLigaObj = Number(cal.jornada_dia || 0) > 0 ? Number(cal.jornada_dia) : obtenerJornadaLigaPendienteRef();
+    const diasRestantes = calcularDiasHastaObjetivoLiga(cal.dia_semana_idx, jLigaObj);
     const intervaloCalc = Math.floor(minutosRestantes / diasRestantes);
     const intervalo = Math.max(
       CALENDARIO_INTERVALO_MIN,
@@ -18308,16 +18350,26 @@ function redistribuirCalendarioAlAdelantar(calActual, ahoraMs = Date.now(), { di
     cal.redistribuido = sig.intervalo_min < CALENDARIO_INTERVALO_BASE_MIN;
     cal.redistribuido_en_dia = pAr.ymd;
   }
-  cal.tipo_dia = determinarTipoDiaVirtual(cal.dia_semana_idx);
+  const jLigaTipo = Number(cal.jornada_dia || 0) > 0 ? Number(cal.jornada_dia) : obtenerJornadaLigaPendienteRef();
+  cal.dia_objetivo_liga = obtenerDiaObjetivoLiga(jLigaTipo);
+  cal.dia_objetivo_liga_idx = obtenerDiaObjetivoLigaIdx(jLigaTipo);
+  cal.tipo_dia = determinarTipoDiaVirtual(cal.dia_semana_idx, jLigaTipo, cal.ultima_liga_semana, cal.semana_virtual);
   return cal;
 }
 
-function recalcularHorarioHasta22GMT3(calActual, ahoraMs = Date.now()) {
+function recalcularHorarioHasta22GMT3(calActual, ahoraMs = Date.now(), jornadaLigaOverride = null) {
   const cal = { ...(calActual && typeof calActual === 'object' ? calActual : {}) };
   const ahoraSeguro = Number.isFinite(Number(ahoraMs)) ? Number(ahoraMs) : Date.now();
   const diaIdx = ((Math.round(Number(cal.dia_semana_idx ?? 0)) % 7) + 7) % 7;
-  // Días virtuales restantes hasta el domingo de fecha (Lun=0 -> 6, ..., Sáb=5 -> 1, Dom=6 -> 1)
-  const diasVirtualesHastaDomingo = diaIdx >= 6 ? 1 : Math.max(1, 6 - diaIdx);
+  const jLigaRef = jornadaLigaOverride != null
+    ? Number(jornadaLigaOverride)
+    : Number(cal.jornada_dia || 0) > 0
+    ? Number(cal.jornada_dia)
+    : obtenerJornadaLigaPendienteRef();
+  const diaObjetivoLiga = obtenerDiaObjetivoLiga(jLigaRef);
+  const diaObjetivoLigaIdx = obtenerDiaObjetivoLigaIdx(jLigaRef);
+  // Días virtuales restantes hasta el único diaObjetivoLiga (SAB=5 o DOM=6) de esa jornada
+  const diasVirtualesHastaObjetivo = calcularDiasHastaObjetivoLiga(diaIdx, jLigaRef);
   const pAr = obtenerPartesHoraArgentina(ahoraSeguro);
   let enPausaNocturna = false;
   let intervaloMin = CALENDARIO_INTERVALO_BASE_MIN;
@@ -18331,7 +18383,7 @@ function recalcularHorarioHasta22GMT3(calActual, ahoraMs = Date.now()) {
   } else {
     const minutosRestantes = Math.max(0, Number(minutosHastaCorteAutoAR(ahoraSeguro)) || 0);
     const horasRestantes = minutosRestantes / 60;
-    const horasPorDia = horasRestantes / diasVirtualesHastaDomingo;
+    const horasPorDia = horasRestantes / diasVirtualesHastaObjetivo;
     intervaloMin = Math.max(5, Math.min(CALENDARIO_INTERVALO_BASE_MIN, Math.round(horasPorDia * 60) || 5));
     const sig = calcularSiguienteTickEnFranja(ahoraSeguro, intervaloMin);
     const tsSig = Date.parse(sig.iso);
@@ -18345,8 +18397,19 @@ function recalcularHorarioHasta22GMT3(calActual, ahoraMs = Date.now()) {
   cal.proximo_tick_en = horarioIso;
   cal.en_pausa_nocturna = enPausaNocturna;
   cal.redistribuido = !enPausaNocturna && intervaloMin < CALENDARIO_INTERVALO_BASE_MIN;
-  cal.tipo_dia = determinarTipoDiaVirtual(diaIdx);
-  return { cal, horarioIso, intervaloMin, diasVirtualesHastaDomingo, enPausaNocturna };
+  cal.dia_objetivo_liga = diaObjetivoLiga;
+  cal.dia_objetivo_liga_idx = diaObjetivoLigaIdx;
+  cal.tipo_dia = determinarTipoDiaVirtual(diaIdx, jLigaRef, cal.ultima_liga_semana, cal.semana_virtual);
+  return {
+    cal,
+    horarioIso,
+    intervaloMin,
+    diasVirtualesHastaObjetivo,
+    diasVirtualesHastaDomingo: diasVirtualesHastaObjetivo,
+    diaObjetivoLiga,
+    diaObjetivoLigaIdx,
+    enPausaNocturna,
+  };
 }
 
 function obtenerHoraFicticiaPartido(tipo = 'LIGA', fase = '', diaIdx = 6) {
@@ -19005,22 +19068,49 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         await simularPartidosLote(infoHoy.partidos, true, { lockYaAdquirido: false });
       }
 
+      const jugoLigaHoy = !infoHoy.esPretemporada && infoHoy.tipo === 'LIGA';
+      const semLigaJugada = jugoLigaHoy ? Number(calAct.semana_virtual || 1) : Number(calAct.ultima_liga_semana || 0);
+      const jLigaJugada = jugoLigaHoy ? Number(infoHoy.jornadaRef || state.sala?.jornada_actual || 1) : Number(calAct.ultima_liga_jornada || 0);
+      // Si se jugó el único día de liga (Sáb o Dom), marcar la semana y pasar directo al lunes de la semana siguiente para no duplicar fechas.
       const cerroDomingoVirtual = Number(calAct.dia_semana_idx) === 6;
-      const calAvanzado = usarRedistribucion || cerroDomingoVirtual
-        ? redistribuirCalendarioAlAdelantar(calAct, Date.now(), { diasAvanzados: 1 })
+      const saltarASemanaSiguiente = jugoLigaHoy && (Number(calAct.dia_semana_idx) === 5 || cerroDomingoVirtual);
+      const calBasePost = {
+        ...calAct,
+        ultima_liga_semana: semLigaJugada,
+        ultima_liga_jornada: jLigaJugada,
+      };
+      const calAvanzado = saltarASemanaSiguiente
+        ? (() => {
+            const diasSalto = Number(calAct.dia_semana_idx) === 5 ? 2 : 1;
+            const calRoll = {
+              ...calBasePost,
+              dia_semana_idx: 0,
+              semana_virtual: Math.max(1, Number(calAct.semana_virtual || 1) + 1),
+              fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, diasSalto),
+            };
+            return usarRedistribucion || cerroDomingoVirtual
+              ? redistribuirCalendarioAlAdelantar(calRoll, Date.now(), { diasAvanzados: 0 })
+              : calRoll;
+          })()
+        : usarRedistribucion || cerroDomingoVirtual
+        ? redistribuirCalendarioAlAdelantar(calBasePost, Date.now(), { diasAvanzados: 1 })
         : (() => {
             const idxBase = Number.isFinite(Number(calAct.dia_semana_idx)) ? Number(calAct.dia_semana_idx) : 0;
             const rawIdx = idxBase + 1;
             return {
-              ...calAct,
+              ...calBasePost,
               dia_semana_idx: ((rawIdx % 7) + 7) % 7,
               semana_virtual: Math.max(1, (Number.isFinite(Number(calAct.semana_virtual)) ? Number(calAct.semana_virtual) : 1) + Math.floor(Math.max(0, rawIdx) / 7)),
               fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, 1),
             };
           })();
-      const recHorPost = recalcularHorarioHasta22GMT3(calAvanzado, Date.now());
+      const jProxSig = obtenerJornadaLigaPendienteRef(state.sala, state.partidos, state.competiciones);
+      const recHorPost = recalcularHorarioHasta22GMT3(calAvanzado, Date.now(), jProxSig);
       const calNuevo = recHorPost.cal;
-      calNuevo.tipo_dia = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones).tipo;
+      const infoPost = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones);
+      calNuevo.tipo_dia = infoPost.tipo;
+      calNuevo.dia_objetivo_liga = infoPost.dia_objetivo_liga || recHorPost.diaObjetivoLiga;
+      calNuevo.dia_objetivo_liga_idx = infoPost.dia_objetivo_liga_idx ?? recHorPost.diaObjetivoLigaIdx;
       state.ultimaEvalRelojAutoTs = Date.now();
       await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
         cfg.calendario = calNuevo;
@@ -19076,10 +19166,23 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
     }
   }
 
-  // Día actual sin partidos: avanzar estrictamente +1 día virtual y recalcular reparto horario hasta las 22:00 GMT-3.
+  // Día actual sin partidos: avanzar +1 día virtual (o si ya se jugó liga este finde y hoy es Sáb/Dom, pasar directo al Lun siguiente).
   await aplicarRecuperacionDiaEntreno();
   const nowEntrenoMs = Date.now();
-  const calBaseEnt = usarRedistribucion
+  const yaJugoLigaSemAct = Number(calAct.ultima_liga_semana || 0) > 0 && Number(calAct.ultima_liga_semana) === Number(calAct.semana_virtual || 1);
+  const saltarCicloSig = yaJugoLigaSemAct && (Number(calAct.dia_semana_idx) === 5 || Number(calAct.dia_semana_idx) === 6);
+  const calBaseEnt = saltarCicloSig
+    ? (() => {
+        const dSalto = Number(calAct.dia_semana_idx) === 5 ? 2 : 1;
+        const cRoll = {
+          ...calAct,
+          dia_semana_idx: 0,
+          semana_virtual: Math.max(1, Number(calAct.semana_virtual || 1) + 1),
+          fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, dSalto),
+        };
+        return usarRedistribucion ? redistribuirCalendarioAlAdelantar(cRoll, nowEntrenoMs, { diasAvanzados: 0 }) : cRoll;
+      })()
+    : usarRedistribucion
     ? redistribuirCalendarioAlAdelantar(calAct, nowEntrenoMs, { diasAvanzados: 1 })
     : (() => {
         const idxBase = Number.isFinite(Number(calAct.dia_semana_idx)) ? Number(calAct.dia_semana_idx) : 0;
@@ -19091,10 +19194,13 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
           fecha_virtual_iso: sumarDiasFechaYMD(calAct.fecha_virtual_iso, 1),
         };
       })();
-  const recHorEnt = recalcularHorarioHasta22GMT3(calBaseEnt, nowEntrenoMs);
+  const jLigaEnt = obtenerJornadaLigaPendienteRef(state.sala, state.partidos, state.competiciones);
+  const recHorEnt = recalcularHorarioHasta22GMT3(calBaseEnt, nowEntrenoMs, jLigaEnt);
   const calNuevo = recHorEnt.cal;
   const infoAlcanzado = obtenerPartidosDelDiaVirtual(calNuevo, state.sala, state.partidos, state.competiciones);
   calNuevo.tipo_dia = infoAlcanzado.tipo;
+  calNuevo.dia_objetivo_liga = infoAlcanzado.dia_objetivo_liga || recHorEnt.diaObjetivoLiga;
+  calNuevo.dia_objetivo_liga_idx = infoAlcanzado.dia_objetivo_liga_idx ?? recHorEnt.diaObjetivoLigaIdx;
   state.ultimaEvalRelojAutoTs = Date.now();
   if (state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object') {
     state.sala.config_competiciones = {
@@ -19128,6 +19234,31 @@ async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVenc
         await ejecutarJornadaPretemporada(true, { lockYaAdquirido: true });
       } else {
         await simularPartidosLote(infoAlcanzado.partidos, true, { lockYaAdquirido: false });
+        if (infoAlcanzado.tipo === 'LIGA') {
+          // Registrar que esta semana ya disputó su única fecha de liga (SAB o DOM) y pasar directo al ciclo de la semana siguiente
+          const diasRoll = Number(calNuevo.dia_semana_idx) === 5 ? 2 : 1;
+          const calPostLiga = {
+            ...calNuevo,
+            ultima_liga_semana: Number(calNuevo.semana_virtual || 1),
+            ultima_liga_jornada: Number(infoAlcanzado.jornadaRef || state.sala?.jornada_actual || 1),
+            dia_semana_idx: 0,
+            semana_virtual: Math.max(1, Number(calNuevo.semana_virtual || 1) + 1),
+            fecha_virtual_iso: sumarDiasFechaYMD(calNuevo.fecha_virtual_iso, diasRoll),
+          };
+          const recPostL = recalcularHorarioHasta22GMT3(calPostLiga, Date.now(), obtenerJornadaLigaPendienteRef(state.sala, state.partidos, state.competiciones));
+          recPostL.cal.tipo_dia = obtenerPartidosDelDiaVirtual(recPostL.cal, state.sala, state.partidos, state.competiciones).tipo;
+          await guardarConfigCompeticionesSala(state.sala.id, (cfg) => {
+            cfg.calendario = recPostL.cal;
+            cfg.horario_proxima_fecha = recPostL.horarioIso;
+            cfg.fecha_programada_utc = recPostL.horarioIso;
+            return cfg;
+          });
+          if (state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object') {
+            state.sala.config_competiciones.calendario = recPostL.cal;
+            state.sala.config_competiciones.horario_proxima_fecha = recPostL.horarioIso;
+            state.sala.config_competiciones.fecha_programada_utc = recPostL.horarioIso;
+          }
+        }
       }
       if (estaVivoEnPantallaActivo() || isTransmisionEnVivoActiva(state.sala)) {
         const abrioVivo = activarVistaYModalTransmisionEnVivo({ forzarApertura: true });
@@ -19199,8 +19330,11 @@ async function saltarAlProximoPartidoAdmin() {
         break;
       }
       const calAntes = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
-      if (Number(calAntes.dia_semana_idx) === 6) {
-        toast('Llegaste al domingo de partido. Auto-avance finalizado.', 'info');
+      const objIdxAntes = Number.isFinite(Number(calAntes.dia_objetivo_liga_idx)) ? Number(calAntes.dia_objetivo_liga_idx) : obtenerDiaObjetivoLigaIdx(calAntes.jornada_dia || state.sala?.jornada_actual || 1);
+      const nomObjAntes = objIdxAntes === 5 ? 'sábado' : 'domingo';
+      const yaJugoAntes = Number(calAntes.ultima_liga_semana || 0) > 0 && Number(calAntes.ultima_liga_semana) === Number(calAntes.semana_virtual || 1);
+      if (!yaJugoAntes && Number(calAntes.dia_semana_idx) === objIdxAntes) {
+        toast(`Llegaste al ${nomObjAntes} de partido. Auto-avance finalizado.`, 'info');
         break;
       }
       const okPaso = await avanzarDiaVirtualCalendario({
@@ -19214,8 +19348,17 @@ async function saltarAlProximoPartidoAdmin() {
         break;
       }
       const calDesp = normalizarCalendarioSala(state.sala, state.competiciones, state.partidos);
-      if (Number(calDesp.dia_semana_idx) === 6) {
-        toast('Llegaste al domingo de partido. Auto-avance finalizado.', 'info');
+      const objIdxDesp = Number.isFinite(Number(calDesp.dia_objetivo_liga_idx)) ? Number(calDesp.dia_objetivo_liga_idx) : obtenerDiaObjetivoLigaIdx(calDesp.jornada_dia || state.sala?.jornada_actual || 1);
+      const nomObjDesp = objIdxDesp === 5 ? 'sábado' : 'domingo';
+      const yaJugoDesp = Number(calDesp.ultima_liga_semana || 0) > 0 && Number(calDesp.ultima_liga_semana) === Number(calDesp.semana_virtual || 1);
+      // Detenerse si alcanzamos el único día objetivo de liga (Sáb o Dom) o si recién se jugó y pasamos al lunes siguiente
+      if ((!yaJugoDesp && Number(calDesp.dia_semana_idx) === objIdxDesp) || (Number(calDesp.dia_semana_idx) === 0 && Number(calDesp.semana_virtual || 1) > Number(calAntes.semana_virtual || 1))) {
+        toast(
+          Number(calDesp.dia_semana_idx) === 0
+            ? `Fecha de liga (${nomObjAntes}) disputada. Ciclo semanal finalizado.`
+            : `Llegaste al ${nomObjDesp} de partido. Auto-avance finalizado.`,
+          'info'
+        );
         break;
       }
       if (estaEnPausaNocturnaAR(Date.now())) {
@@ -44645,13 +44788,20 @@ function renderResumen() {
       <div class="grid grid-cols-7 gap-1">
         ${CALENDARIO_DIAS_CORTOS.map((nom, idx) => {
           const esHoy = idx === Number(calRes.dia_semana_idx);
-          const tag = idx === 2 ? 'Copa' : idx === 5 || idx === 6 ? 'Liga' : 'Ent.';
+          const objIdxStrip = Number.isFinite(Number(calRes.dia_objetivo_liga_idx))
+            ? Number(calRes.dia_objetivo_liga_idx)
+            : obtenerDiaObjetivoLigaIdx(calRes.jornada_dia || state.sala?.jornada_actual || 1);
+          const yaJugoSemStrip = Number(calRes.ultima_liga_semana || 0) > 0 && Number(calRes.ultima_liga_semana) === Number(calRes.semana_virtual || 1);
+          const esDiaLigaStrip = !yaJugoSemStrip && idx === objIdxStrip;
+          const tag = idx === 2 ? 'Copa' : esDiaLigaStrip ? 'Liga' : 'Ent.';
           const cls = esHoy
             ? idx === 2
               ? 'bg-amber-500/25 border-amber-400/60 text-amber-200'
-              : idx === 5 || idx === 6
+              : esDiaLigaStrip
               ? 'bg-emerald-500/25 border-emerald-400/60 text-emerald-200'
               : 'bg-sky-500/25 border-sky-400/60 text-sky-200'
+            : esDiaLigaStrip
+            ? 'bg-emerald-950/35 border-emerald-500/25 text-emerald-300'
             : 'bg-canvas/70 border-white/5 text-slate-400';
           return `<div class="py-1 px-0.5 rounded-lg border text-center leading-tight ${cls}">
             <div class="text-[10px] font-bold">${nom}</div>
