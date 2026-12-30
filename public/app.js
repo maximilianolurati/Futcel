@@ -26783,8 +26783,19 @@ function aplicarSancionesPostPartidoPorComp(partidosFin, jugadoresLista = state.
     const rojaDirectaSet = new Set();
     const rojaDirectaInfo = new Map();
 
-    for (const ev of Array.isArray(p?.cronica) ? p.cronica : []) {
-      if (!ev || ev.tipo !== 'TARJETA' || !ev.jugador_id) continue;
+    const eventosTarjeta = [];
+    if (Array.isArray(p?.cronica) && p.cronica.length > 0) {
+      for (const ev of p.cronica) {
+        if (ev && ev.tipo === 'TARJETA' && ev.jugador_id) eventosTarjeta.push(ev);
+      }
+    } else if (p?.resumen_estadisticas && typeof p.resumen_estadisticas === 'object' && Array.isArray(p.resumen_estadisticas._inc)) {
+      const cronInc = reconstruirCronicaDesdeInc(p.resumen_estadisticas, p.local_id, p.visitante_id);
+      for (const ev of cronInc) {
+        if (ev && ev.tipo === 'TARJETA' && ev.jugador_id) eventosTarjeta.push(ev);
+      }
+    }
+
+    for (const ev of eventosTarjeta) {
       const jid = String(ev.jugador_id);
       if (ev.tarjeta === 'AMARILLA') {
         amPorJug.set(jid, (amPorJug.get(jid) || 0) + 1);
@@ -28572,8 +28583,8 @@ async function procesarFechaFIFA(salaId, temporada, siguienteJornada, notifs = [
   }
 }
 
-function calcularBalanceLineas(clubId, competicionId = null) {
-  let club = state.clubes.find((c) => c.id === clubId) || null;
+function calcularBalanceLineas(clubId, competicionId = null, indicesSim = null) {
+  let club = (indicesSim?.clubesPorId ? indicesSim.clubesPorId.get(String(clubId)) : state.clubes.find((c) => c.id === clubId)) || null;
   if (!club && String(clubId || '').startsWith('cat::')) {
     const codCat = String(clubId).slice(5);
     const catClub = catalogoClubPorCodigo(codCat);
@@ -28597,11 +28608,14 @@ function calcularBalanceLineas(clubId, competicionId = null) {
   const formKey = FORMACIONES[club?.tactica] ? club.tactica : '4-4-2';
   const estiloKey = ESTILOS_JUEGO[club?.estilo_juego] ? club.estilo_juego : 'EQUILIBRADO';
 
+  const basePlantelIdx = indicesSim?.plantelPorClub ? (indicesSim.plantelPorClub.get(String(clubId)) || []) : null;
   const plantilla = String(clubId || '').startsWith('cat::')
     ? []
-    : state.jugadores.filter(
-        (j) => j.club_id === clubId && !j.retirado && !esJugadorCedidoAFilial(j.id, club)
-      );
+    : (basePlantelIdx
+        ? basePlantelIdx.filter((j) => !j.retirado && !esJugadorCedidoAFilial(j.id, club))
+        : state.jugadores.filter(
+            (j) => j.club_id === clubId && !j.retirado && !esJugadorCedidoAFilial(j.id, club)
+          ));
   let base = [];
   let suplentes = [];
   let ratingFallback = 64;
@@ -28736,12 +28750,18 @@ function actualizarSalonFamaConPartidos(cfg, partidosSimulados, clubMap) {
   for (const p of partidosSimulados || []) {
     const loc = clubMap.get(p.local_id);
     const vis = clubMap.get(p.visitante_id);
-    const cron = Array.isArray(p.cronica) ? p.cronica : [];
+    const cron = Array.isArray(p.cronica) && p.cronica.length > 0
+      ? p.cronica
+      : (p.resumen_estadisticas?._inc ? reconstruirCronicaDesdeInc(p.resumen_estadisticas, p.local_id, p.visitante_id) : []);
 
     const valEv = cron.find((ev) => ev?.tipo === 'VALORACIONES' && Array.isArray(ev.datos));
     if (valEv) {
       for (const v of valEv.datos) {
         if (v?.nombre) sumarTupla(presMap, v.nombre, 1);
+      }
+    } else if (p.resumen_estadisticas && typeof p.resumen_estadisticas === 'object') {
+      for (const [kR, rowR] of obtenerEntradasResumenPartido(p.resumen_estadisticas)) {
+        if (Array.isArray(rowR) && rowR[6]) sumarTupla(presMap, rowR[6], 1);
       }
     }
 
@@ -29898,6 +29918,110 @@ function construirRelatosDesdeCronica(cronica) {
   return out;
 }
 
+function construirIncDesdeCronica(cronica, localId, visitanteId) {
+  const inc = [];
+  if (!Array.isArray(cronica)) return inc;
+  for (const ev of cronica) {
+    if (!ev || typeof ev !== 'object') continue;
+    const min = Math.max(0, Math.round(Number(ev.min || 0)));
+    const cid = ev.club_id || (ev.lado === 'L' ? localId : ev.lado === 'V' ? visitanteId : '') || '';
+    const tipo = String(ev.tipo || '').toUpperCase();
+    if (tipo === 'GOL') {
+      const det = ev.asistencia ? String(ev.asistencia).slice(0, 32) : (ev.sub === 'PENAL' ? 'pen.' : '');
+      inc.push([min, 'G', cid, ev.jugador_id || '', String(ev.jugador || '').slice(0, 32), det]);
+    } else if (tipo === 'TARJETA') {
+      const esRoja = ev.tarjeta === 'ROJA';
+      const esDoble = esRoja && (ev.sub === 'DOBLE_AMARILLA' || /2[ªa]\s*amarilla|doble/i.test(String(ev.motivo || '')));
+      const code = esDoble ? 'DA' : esRoja ? 'TR' : 'TA';
+      const det = esRoja ? String(ev.fechas_sancion || (esDoble ? 1 : '') || '') : '';
+      inc.push([min, code, cid, ev.jugador_id || '', String(ev.jugador || '').slice(0, 32), det]);
+    } else if (tipo === 'LESION') {
+      const detLes = ev.dias_virtuales
+        ? `${ev.dias_virtuales}d/${ev.fechas || 1}f`
+        : ev.fechas
+        ? `${ev.fechas}f`
+        : String(ev.motivo || '').slice(0, 24);
+      inc.push([min, 'LES', cid, ev.jugador_id || '', String(ev.jugador || '').slice(0, 32), detLes]);
+    }
+  }
+  inc.sort((a, b) => Number(a[0] || 0) - Number(b[0] || 0));
+  return inc;
+}
+
+function reconstruirCronicaDesdeInc(resumen, localId, visitanteId = '') {
+  if (!resumen || typeof resumen !== 'object' || Array.isArray(resumen)) return [];
+  const rawInc = resumen._inc;
+  if (!Array.isArray(rawInc) || rawInc.length === 0) return [];
+  const out = [];
+  for (const t of rawInc) {
+    if (!Array.isArray(t) || t.length < 5) continue;
+    const min = Math.max(0, Number(t[0] || 0));
+    const tipoC = String(t[1] || '').toUpperCase();
+    const clubId = String(t[2] || '');
+    const jugId = t[3] ? String(t[3]) : null;
+    const jugNom = String(t[4] || 'Jugador');
+    const det = t[5] != null ? String(t[5]) : '';
+    const locStr = String(localId || '');
+    const visStr = String(visitanteId || '');
+    const lado = clubId && visStr && clubId === visStr ? 'V' : clubId && locStr && clubId === locStr ? 'L' : 'L';
+    if (tipoC === 'G') {
+      const esPen = det.toLowerCase() === 'pen.';
+      out.push({
+        tipo: 'GOL',
+        min,
+        lado,
+        club_id: clubId || null,
+        jugador_id: jugId,
+        jugador: jugNom,
+        asistencia: esPen || !det ? null : det,
+        ...(esPen ? { sub: 'PENAL' } : {}),
+      });
+    } else if (tipoC === 'TA') {
+      out.push({ tipo: 'TARJETA', tarjeta: 'AMARILLA', min, lado, club_id: clubId || null, jugador_id: jugId, jugador: jugNom });
+    } else if (tipoC === 'DA') {
+      out.push({
+        tipo: 'TARJETA',
+        tarjeta: 'ROJA',
+        sub: 'DOBLE_AMARILLA',
+        min,
+        lado,
+        club_id: clubId || null,
+        jugador_id: jugId,
+        jugador: jugNom,
+        motivo: '2ª amarilla (doble amonestación)',
+        fechas_sancion: 1,
+      });
+    } else if (tipoC === 'TR') {
+      const fNum = Number(det);
+      const fechasOk = Number.isFinite(fNum) && fNum >= 1 ? Math.round(fNum) : 0;
+      out.push({
+        tipo: 'TARJETA',
+        tarjeta: 'ROJA',
+        sub: 'ROJA_DIRECTA',
+        min,
+        lado,
+        club_id: clubId || null,
+        jugador_id: jugId,
+        jugador: jugNom,
+        ...(fechasOk ? { fechas_sancion: fechasOk } : {}),
+        motivo: fechasOk ? `Roja directa (${fechasOk} fecha${fechasOk > 1 ? 's' : ''})` : 'Roja directa',
+      });
+    } else if (tipoC === 'LES') {
+      out.push({
+        tipo: 'LESION',
+        min,
+        lado,
+        club_id: clubId || null,
+        jugador_id: jugId,
+        jugador: jugNom,
+        motivo: det || 'Lesión en partido',
+      });
+    }
+  }
+  out.sort((a, b) => Number(a.min || 0) - Number(b.min || 0));
+  return out;
+}
+
 function construirResumenEstadisticasPartido(partido) {
   const res = {};
   const asegurar = (k, nom, cid) => {
@@ -29937,7 +30061,247 @@ function construirResumenEstadisticasPartido(partido) {
       }
     }
   }
+  const incArr = construirIncDesdeCronica(partido?.cronica, partido?.local_id, partido?.visitante_id);
+  if (incArr.length > 0) res._inc = incArr;
   return res;
+}
+
+// Simulación rápida CPU vs. CPU en 2 bloques (1T y 2T): sin relatos largos ni mapa de calor.
+function simularPartidoCpuDosTiempos(partido, indicesSim = null) {
+  const loc = calcularBalanceLineas(partido.local_id, partido.competicion_id, indicesSim);
+  const vis = calcularBalanceLineas(partido.visitante_id, partido.competicion_id, indicesSim);
+  const compMatch = (indicesSim?.compPorId ? indicesSim.compPorId.get(String(partido.competicion_id)) : state.competiciones.find((c) => c.id === partido.competicion_id)) || null;
+  const esNeutral = obtenerCodigoCompeticion(compMatch) === 'COPA_ARGENTINA';
+  const datosEst = calcularDatosEstadioPartido(loc.club, vis.club, {
+    comp: compMatch,
+    esPretemporada: Boolean(partido.es_pretemporada),
+    partido,
+  });
+  const rivInfo = evaluarRivalidadPartido(loc.club, vis.club);
+  const bonoEst = esNeutral ? 0 : 1.1 + (loc.estadioNivel || 1) * 0.35 + clampNum(((loc.moralHinchada || 50) - 50) / 50 * 1.8, -1.2, 1.8);
+  const factorTarRiv = rivInfo.esRivalidad ? 1 + Math.min(0.6, rivInfo.nivel * 0.14) : 1.0;
+  const factorLesCesped = !partido.es_pretemporada && !esNeutral && (datosEst.cesped_estado_pct || 100) < 60 ? 1.55 : 1.0;
+
+  const mkEq = (info, clubId) => {
+    const enCancha = (info.plantilla || []).map((j) => ({ ...j, _entroMin: 0 }));
+    const banco = (info.suplentes || []).slice();
+    const minutos = new Map();
+    const stats = new Map();
+    for (const j of enCancha) {
+      const k = j.id || j.nombre;
+      if (j.id) minutos.set(j.id, 90);
+      stats.set(k, { id: j.id || null, nombre: String(j.nombre || 'Jugador').slice(0, 32), clubId: clubId || '', pos: j.posicion || 'MED', media: Number(j.media || 70), g: 0, a: 0, am: 0, ro: 0 });
+    }
+    return { clubId: clubId || '', info, enCancha, banco, minutos, stats, rojas: 0, lesiones: [] };
+  };
+  const eqL = mkEq(loc, partido.local_id);
+  const eqV = mkEq(vis, partido.visitante_id);
+  const inc = [];
+
+  const poisson = (lam) => {
+    const L = Math.exp(-Math.max(0.05, Math.min(4.2, lam)));
+    let k = 0; let p = 1;
+    do { k += 1; p *= Math.random(); } while (p > L && k < 7);
+    return Math.max(0, k - 1);
+  };
+  const elegirOff = (lista) => {
+    const off = lista.filter((j) => j.posicion === 'DEL' || j.posicion === 'MED');
+    const pool = off.length > 0 ? off : lista;
+    if (pool.length === 0) return null;
+    const pesoTot = pool.reduce((s, j) => s + (j.posicion === 'DEL' ? 5 : j.posicion === 'MED' ? 3 : 1), 0);
+    let r = Math.random() * pesoTot;
+    for (const j of pool) { r -= (j.posicion === 'DEL' ? 5 : j.posicion === 'MED' ? 3 : 1); if (r <= 0) return j; }
+    return pool[0];
+  };
+  const elegirAsist = (lista, golId) => {
+    if (Math.random() > 0.72) return null;
+    const pool = lista.filter((j) => j.posicion !== 'POR' && j.id !== golId);
+    if (pool.length === 0) return null;
+    return pool[Math.floor(Math.random() * pool.length)];
+  };
+  const registrarGol = (eq, min) => {
+    const gJ = elegirOff(eq.enCancha);
+    if (!gJ) return;
+    const aJ = elegirAsist(eq.enCancha, gJ.id);
+    const stG = eq.stats.get(gJ.id || gJ.nombre);
+    if (stG) stG.g += 1;
+    if (aJ) {
+      const stA = eq.stats.get(aJ.id || aJ.nombre);
+      if (stA) stA.a += 1;
+    }
+    inc.push([min, 'G', eq.clubId, gJ.id || '', String(gJ.nombre || '').slice(0, 32), aJ ? String(aJ.nombre || '').slice(0, 32) : '']);
+  };
+  const registrarTarjetasBloque = (eq, minIni, minFin) => {
+    const campo = eq.enCancha.filter((j) => j.posicion !== 'POR');
+    if (campo.length === 0) return;
+    const numAm = poisson(0.9 * factorTarRiv);
+    for (let i = 0; i < Math.min(numAm, 3); i++) {
+      const pool = eq.enCancha.filter((j) => j.posicion !== 'POR');
+      if (pool.length === 0) break;
+      const jug = pool[Math.floor(Math.random() * pool.length)];
+      const st = eq.stats.get(jug.id || jug.nombre);
+      if (!st) continue;
+      const minT = minIni + Math.floor(Math.random() * Math.max(1, minFin - minIni + 1));
+      if (st.am >= 1) {
+        st.am += 1;
+        st.ro += 1;
+        eq.rojas += 1;
+        const idx = eq.enCancha.findIndex((x) => x.id === jug.id);
+        if (idx !== -1) eq.enCancha.splice(idx, 1);
+        if (jug.id) eq.minutos.set(jug.id, Math.max(1, minT - (jug._entroMin || 0)));
+        inc.push([minT, 'DA', eq.clubId, jug.id || '', String(jug.nombre || '').slice(0, 32), '1']);
+      } else {
+        st.am += 1;
+        inc.push([minT, 'TA', eq.clubId, jug.id || '', String(jug.nombre || '').slice(0, 32), '']);
+      }
+    }
+    if (eq.enCancha.length > 8 && Math.random() < 0.045 * factorTarRiv) {
+      const pool = eq.enCancha.filter((j) => j.posicion !== 'POR');
+      const jug = pool[Math.floor(Math.random() * pool.length)];
+      if (jug) {
+        const minR = minIni + Math.floor(Math.random() * Math.max(1, minFin - minIni + 1));
+        const st = eq.stats.get(jug.id || jug.nombre);
+        if (st) st.ro += 1;
+        eq.rojas += 1;
+        const idx = eq.enCancha.findIndex((x) => x.id === jug.id);
+        if (idx !== -1) eq.enCancha.splice(idx, 1);
+        if (jug.id) eq.minutos.set(jug.id, Math.max(1, minR - (jug._entroMin || 0)));
+        const sancPre = obtenerSancionPorComp(jug, partido.competicion_id);
+        const clasifR = clasificarRojaDirectaAfa(Boolean(sancPre.reincidente_roja));
+        inc.push([minR, 'TR', eq.clubId, jug.id || '', String(jug.nombre || '').slice(0, 32), String(clasifR.fechas)]);
+      }
+    }
+  };
+  const registrarLesionBloque = (eq, minIni, minFin) => {
+    if (eq.lesiones.length > 0 || eq.enCancha.length <= 8) return;
+    if (Math.random() >= 0.018 * factorLesCesped) return;
+    const pool = eq.enCancha.filter((j) => j.posicion !== 'POR' && j.id && !obtenerLesionJugador(j.id));
+    if (pool.length === 0) return;
+    const les = pool[Math.floor(Math.random() * pool.length)];
+    const minL = Math.max(4, minIni + Math.floor(Math.random() * Math.max(1, minFin - minIni + 1)));
+    const det = generarDetalleLesionJugador(les, { cespedPct: datosEst.cesped_estado_pct });
+    eq.lesiones.push({ jugador_id: les.id, nombre: les.nombre, club_id: eq.clubId, fechas: det.fechas, dias_virtuales: det.dias_virtuales, gravedad: det.gravedad, tipo: det.motivo });
+    const idx = eq.enCancha.findIndex((x) => x.id === les.id);
+    if (idx !== -1) eq.enCancha.splice(idx, 1);
+    eq.minutos.set(les.id, Math.max(1, minL - (les._entroMin || 0)));
+    inc.push([minL, 'LES', eq.clubId, les.id, String(les.nombre || '').slice(0, 32), `${det.dias_virtuales}d/${det.fechas}f`]);
+    const sup = eq.banco.find((b) => b.posicion !== 'POR' && !obtenerLesionJugador(b.id));
+    if (sup) {
+      eq.banco = eq.banco.filter((b) => b.id !== sup.id);
+      const ent = { ...sup, _entroMin: minL };
+      eq.enCancha.push(ent);
+      if (ent.id) {
+        eq.minutos.set(ent.id, Math.max(1, 90 - minL));
+        eq.stats.set(ent.id, { id: ent.id, nombre: String(ent.nombre || 'Jugador').slice(0, 32), clubId: eq.clubId, pos: ent.posicion || 'MED', media: Number(ent.media || 70), g: 0, a: 0, am: 0, ro: 0 });
+      }
+    }
+  };
+  const aplicarCambiosEntretiempo = (eq) => {
+    const nCambios = Math.min(3, eq.banco.length, 2 + (Math.random() < 0.5 ? 1 : 0));
+    for (let i = 0; i < nCambios; i++) {
+      const supPool = eq.banco.filter((b) => b.posicion !== 'POR');
+      if (supPool.length === 0) break;
+      const entra = supPool[0];
+      const salePool = eq.enCancha.filter((j) => j.posicion === entra.posicion && j._entroMin === 0);
+      const sale = salePool[0] || eq.enCancha.find((j) => j.posicion !== 'POR' && j._entroMin === 0);
+      if (!sale) break;
+      const minC = 58 + i * 7 + Math.floor(Math.random() * 5);
+      eq.banco = eq.banco.filter((b) => b.id !== entra.id);
+      eq.enCancha = eq.enCancha.filter((j) => j.id !== sale.id);
+      const entObj = { ...entra, _entroMin: minC };
+      eq.enCancha.push(entObj);
+      if (sale.id) eq.minutos.set(sale.id, minC);
+      if (entObj.id) {
+        eq.minutos.set(entObj.id, Math.max(1, 90 - minC));
+        eq.stats.set(entObj.id, { id: entObj.id, nombre: String(entObj.nombre || 'Jugador').slice(0, 32), clubId: eq.clubId, pos: entObj.posicion || 'MED', media: Number(entObj.media || 70), g: 0, a: 0, am: 0, ro: 0 });
+      }
+    }
+  };
+
+  // --- BLOQUE 1T (min 1..45) ---
+  const difBaseL = (loc.poderAtaque + bonoEst * 0.65 - vis.poderDefensa) * 0.8 + (loc.poderMedio - vis.poderMedio) * 0.35 + (Math.random() - 0.5) * 0.8;
+  const difBaseV = (vis.poderAtaque - loc.poderDefensa) * 0.8 + (vis.poderMedio - loc.poderMedio) * 0.35 + (Math.random() - 0.5) * 0.8;
+  const lam1L = clampNum((esNeutral ? 0.55 : 0.62) + difBaseL * 0.042, 0.14, 1.9);
+  const lam1V = clampNum((esNeutral ? 0.55 : 0.52) + difBaseV * 0.042, 0.12, 1.75);
+  let golesL = Math.min(4, poisson(lam1L));
+  let golesV = Math.min(4, poisson(lam1V));
+  for (let i = 0; i < golesL; i++) registrarGol(eqL, 2 + Math.floor(Math.random() * 43));
+  for (let i = 0; i < golesV; i++) registrarGol(eqV, 2 + Math.floor(Math.random() * 43));
+  registrarTarjetasBloque(eqL, 5, 45);
+  registrarTarjetasBloque(eqV, 5, 45);
+  registrarLesionBloque(eqL, 4, 45);
+  registrarLesionBloque(eqV, 4, 45);
+
+  // --- BLOQUE 2T (min 46..90) ---
+  aplicarCambiosEntretiempo(eqL);
+  aplicarCambiosEntretiempo(eqV);
+  const penInfL = calcularPenalizacionInferioridad(eqL.rojas, eqV.rojas, 70, null);
+  const penInfV = calcularPenalizacionInferioridad(eqV.rojas, eqL.rojas, 70, null);
+  const lam2L = clampNum(((esNeutral ? 0.68 : 0.76) + difBaseL * 0.048) * penInfL.multAtaque, 0.14, 2.2);
+  const lam2V = clampNum(((esNeutral ? 0.68 : 0.64) + difBaseV * 0.048) * penInfV.multAtaque, 0.12, 2.0);
+  const g2L = Math.min(4, poisson(lam2L));
+  const g2V = Math.min(4, poisson(lam2V));
+  golesL = Math.min(7, golesL + g2L);
+  golesV = Math.min(7, golesV + g2V);
+  for (let i = 0; i < g2L; i++) registrarGol(eqL, 46 + Math.floor(Math.random() * 44));
+  for (let i = 0; i < g2V; i++) registrarGol(eqV, 46 + Math.floor(Math.random() * 44));
+  registrarTarjetasBloque(eqL, 46, 90);
+  registrarTarjetasBloque(eqV, 46, 90);
+  registrarLesionBloque(eqL, 46, 88);
+  registrarLesionBloque(eqV, 46, 88);
+
+  const esElim = ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'].includes(partido.fase);
+  if (esElim && golesL === golesV) {
+    for (const j of eqL.enCancha) if (j.id) eqL.minutos.set(j.id, (eqL.minutos.get(j.id) || 90) + 30);
+    for (const j of eqV.enCancha) if (j.id) eqV.minutos.set(j.id, (eqV.minutos.get(j.id) || 90) + 30);
+    const etL = Math.random() < 0.34 ? 1 : 0;
+    const etV = Math.random() < 0.30 ? 1 : 0;
+    if (etL) { golesL += 1; registrarGol(eqL, 91 + Math.floor(Math.random() * 29)); }
+    if (etV) { golesV += 1; registrarGol(eqV, 91 + Math.floor(Math.random() * 29)); }
+  }
+  let penalesL = null; let penalesV = null;
+  if (esElim && golesL === golesV) {
+    penalesL = 3 + Math.floor(Math.random() * 3);
+    penalesV = 3 + Math.floor(Math.random() * 3);
+    if (penalesL === penalesV) { if (Math.random() >= 0.5) penalesL++; else penalesV++; }
+  }
+
+  inc.sort((a, b) => Number(a[0] || 0) - Number(b[0] || 0));
+  const resObj = {};
+  const armarResEq = (eq, gf, gc) => {
+    const diff = clampNum((gf - gc) * 0.38, -1.0, 1.0);
+    for (const [jid, mins] of eq.minutos.entries()) {
+      if (mins <= 0) continue;
+      const st = eq.stats.get(jid);
+      if (!st) continue;
+      const valla = gc === 0 && (st.pos === 'POR' || st.pos === 'DEF') ? 0.5 : 0;
+      const bonusMin = mins >= 70 ? 0.1 : -0.15;
+      const notaRaw = 6.2 + diff + valla + bonusMin + clampNum((st.media - 70) * 0.025, -0.3, 0.45) + st.g * 1.05 + st.a * 0.65 - st.am * 0.35 - st.ro * 1.5 + (Math.random() - 0.5) * 0.65;
+      const nota = Math.round(clampNum(notaRaw, 4.8, 10.0) * 10) / 10;
+      resObj[jid] = [st.g, st.a, st.am, st.ro, nota, 1, st.nombre, st.clubId];
+    }
+  };
+  armarResEq(eqL, golesL, golesV);
+  armarResEq(eqV, golesV, golesL);
+  if (inc.length > 0) resObj._inc = inc;
+
+  const minutosPorJugador = {};
+  for (const [jid, mins] of eqL.minutos.entries()) if (mins > 0) minutosPorJugador[jid] = (minutosPorJugador[jid] || 0) + mins;
+  for (const [jid, mins] of eqV.minutos.entries()) if (mins > 0) minutosPorJugador[jid] = (minutosPorJugador[jid] || 0) + mins;
+
+  return {
+    ...partido,
+    goles_local: golesL,
+    goles_visitante: golesV,
+    penales_local: penalesL,
+    penales_visitante: penalesV,
+    jugado: true,
+    cronica: [],
+    relatos: [],
+    resumen_estadisticas: resObj,
+    _minutosPorJugador: minutosPorJugador,
+    _lesiones: [...eqL.lesiones, ...eqV.lesiones],
+  };
 }
 
 function crearMotorPartidoEnVivo(partido) {
@@ -30405,7 +30769,7 @@ async function persistirCierreMotoresVivoSiPendiente() {
     const aseg = (id) => { if (!deltas.has(id)) deltas.set(id, { g: 0, a: 0, am: 0, r: 0, s: 0, pj: 0 }); return deltas.get(id); };
     for (const p of finPartidos) {
       for (const [jid, row] of Object.entries(p.resumen_estadisticas || {})) {
-        if (!jMap.has(jid) || !Array.isArray(row)) continue;
+        if (jid === '_inc' || !jMap.has(jid) || !Array.isArray(row)) continue;
         const d = aseg(jid);
         d.g += Number(row[0] || 0); d.a += Number(row[1] || 0); d.am += Number(row[2] || 0);
         d.r += Number(row[3] || 0); d.s += Number(row[4] || 0); d.pj += Number(row[5] || 0);
@@ -31392,6 +31756,22 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     : partidosASimular.filter((p) => Number(p?.jornada || jornadaActual) === jornadaObjetivoSim);
   const loteFinalSim = partidosUnaFecha.length > 0 ? partidosUnaFecha : partidosASimular;
 
+  // Índices Map construidos UNA sola vez antes del lote (solo jugadores activos con retirado === false)
+  const clubesPorId = new Map((state.clubes || []).map((c) => [String(c.id), c]));
+  const compPorId = new Map((state.competiciones || []).map((c) => [String(c.id), c]));
+  const plantelPorClub = new Map();
+  for (const jIdx of state.jugadores || []) {
+    if (!jIdx || jIdx.retirado === true || !jIdx.club_id) continue;
+    const ck = String(jIdx.club_id);
+    let arrP = plantelPorClub.get(ck);
+    if (!arrP) {
+      arrP = [];
+      plantelPorClub.set(ck, arrP);
+    }
+    arrP.push(jIdx);
+  }
+  const indicesSim = { clubesPorId, plantelPorClub, compPorId };
+
   // Separar CPU vs. CPU (lotes de 4 con marcador en progreso) de partidos humanos (motor real por tramos, cero pre-cálculo cerrado)
   const partidosHumanosLote = recargarUI
     ? loteFinalSim.filter((p) => partidoInvolucraClubHumano(p, state.clubes))
@@ -31400,7 +31780,7 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     ? loteFinalSim.filter((p) => !partidoInvolucraClubHumano(p, state.clubes))
     : loteFinalSim;
   const clubNombreCortoToast = (cid, fallback) => {
-    const c = (state.clubes || []).find((x) => String(x.id) === String(cid));
+    const c = clubesPorId.get(String(cid));
     return String(c?.nombre_corto || c?.nombre || fallback || 'Club').slice(0, 12);
   };
   const actualizadosConMin = [];
@@ -31409,7 +31789,9 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
   for (let iSim = 0; iSim < totalSimPartidos; iSim += 4) {
     const subLote = partidosCpuLote.slice(iSim, iSim + 4);
     for (const pSub of subLote) {
-      const pRes = simularPartidoIndividual(pSub);
+      const pRes = partidoInvolucraClubHumano(pSub, state.clubes)
+        ? simularPartidoIndividual(pSub)
+        : simularPartidoCpuDosTiempos(pSub, indicesSim);
       actualizadosConMin.push(pRes);
       resultadosBoard.push({
         local: clubNombreCortoToast(pRes.local_id, pRes.local),
@@ -31557,7 +31939,25 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     return statsDeltaPorJugador.get(jid);
   };
   for (const mStat of actualizadosPartidos) {
-    if (!mStat || !Array.isArray(mStat.cronica) || mStat.cronica.length === 0) continue;
+    if (!mStat) continue;
+    // Caso CPU vs. CPU: resumen_estadisticas ya viene generado desde 1T/2T (incluyendo _inc) y cronica está vacía
+    if ((!Array.isArray(mStat.cronica) || mStat.cronica.length === 0) && mStat.resumen_estadisticas && typeof mStat.resumen_estadisticas === 'object') {
+      for (const [kRes, rowRes] of obtenerEntradasResumenPartido(mStat.resumen_estadisticas)) {
+        const pRes = parsearEntradaResumenPartido(kRes, rowRes);
+        if (!pRes || !pRes.key) continue;
+        const dJ = asegurarDeltaJug(pRes.key);
+        if (dJ) {
+          dJ.goles += pRes.goles;
+          dJ.asistencias += pRes.asistencias;
+          dJ.amarillas += pRes.amarillas;
+          dJ.rojas += pRes.rojas;
+          dJ.suma_val = Math.round((dJ.suma_val + pRes.sumaVal) * 100) / 100;
+          dJ.pj_val += pRes.pjVal;
+        }
+      }
+      continue;
+    }
+    if (!Array.isArray(mStat.cronica) || mStat.cronica.length === 0) continue;
     const resObjPartido = {};
     const ensureResP = (key, nombre, clubId) => {
       if (!key) return null;
@@ -31615,6 +32015,8 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
         }
       }
     }
+    const incM = construirIncDesdeCronica(mStat.cronica, mStat.local_id, mStat.visitante_id);
+    if (incM.length > 0) resObjPartido._inc = incM;
     if (Object.keys(resObjPartido).length > 0) {
       mStat.resumen_estadisticas = resObjPartido;
     }
@@ -31647,9 +32049,11 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     // Registrar rivalidades dinámicas tras duelos eliminatorios, finales o partidos calientes
     if (locClub && visClub && locClub.id !== visClub.id) {
       const esElimCaliente = ['CUARTOS', 'SEMIFINAL', 'FINAL'].includes(m.fase);
-      const rojasPartido = (Array.isArray(m.cronica) ? m.cronica : []).filter(
-        (ev) => ev?.tipo === 'TARJETA' && ev.tarjeta === 'ROJA'
-      ).length;
+      const rojasPartido = Array.isArray(m.cronica) && m.cronica.length > 0
+        ? m.cronica.filter((ev) => ev?.tipo === 'TARJETA' && ev.tarjeta === 'ROJA').length
+        : Array.isArray(m.resumen_estadisticas?._inc)
+        ? m.resumen_estadisticas._inc.filter((t) => t && (t[1] === 'DA' || t[1] === 'TR')).length
+        : 0;
       const totalG = Number(m.goles_local || 0) + Number(m.goles_visitante || 0);
       if (m.fase === 'FINAL') {
         rivalidadesLote.push({ a: locClub, b: visClub, motivo: `Final en ${obtenerNombreCompeticion(comp)}`, intensidad: 2 });
@@ -32059,18 +32463,31 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     }
   }
 
-  // 2b. Actualización de Forma Física, Estado de Ánimo, Armonía y Minutos Reales Jugados
+  // 2b. Envío mínimo solo de jugadores realmente modificados (dirtyJugadores):
+  // minutos > 0, tarjetas/goles/asistencias, lesión, sanción modificada o crisis (omite suplentes que no entraron).
+  const sancionesDirtyUpd = aplicarSancionesPostPartidoPorComp(actualizadosPartidos, state.jugadores || [], state.partidos || []);
+  const sancionesDirtyMap = new Map(sancionesDirtyUpd.map((u) => [String(u.id), u.atributos]));
+  const lesionesIdsSet = new Set((nuevasLesionesLote || []).map((l) => String(l?.jugador_id || '')).filter(Boolean));
   const jugadoresEstadoUpdates = [];
   const crisisUpdateMap = new Map(crisisJugUpdates.map((u) => [u.id, u]));
   const armoniaPorClubMap = new Map();
   for (const club of clubMap.values()) {
     armoniaPorClubMap.set(club.id, calcularArmoniaVestuario(club));
   }
-  for (const jRaw of state.jugadores) {
-    if (!jRaw.club_id || jRaw.retirado) continue;
-    const resClub = resultadoPorClub.get(jRaw.club_id);
-    if (!resClub) continue;
+  const dirtyJugIds = new Set();
+  for (const [jid, mins] of minutosRealesPorJugador.entries()) if (Number(mins || 0) > 0) dirtyJugIds.add(String(jid));
+  for (const [jid, ds] of statsDeltaPorJugador.entries()) {
+    if (ds && (ds.goles > 0 || ds.asistencias > 0 || ds.amarillas > 0 || ds.rojas > 0 || ds.pj_val > 0)) dirtyJugIds.add(String(jid));
+  }
+  for (const jid of lesionesIdsSet) dirtyJugIds.add(jid);
+  for (const jid of sancionesDirtyMap.keys()) dirtyJugIds.add(jid);
+  for (const jid of crisisUpdateMap.keys()) dirtyJugIds.add(String(jid));
 
+  for (const jRaw of state.jugadores) {
+    if (!jRaw?.id || !jRaw.club_id || jRaw.retirado === true) continue;
+    if (!dirtyJugIds.has(String(jRaw.id))) continue;
+
+    const resClub = resultadoPorClub.get(jRaw.club_id);
     const j = normalizarAtributosJugador(jRaw);
     const clubDueno = clubMap.get(j.club_id);
     const armoniaDueno = armoniaPorClubMap.get(j.club_id)?.score ?? 70;
@@ -32085,99 +32502,93 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     let nuevoAnimo = j.animo;
     let pideSalidaPorArmonia = false;
 
-    if (j.titular) {
-      if (salioPorCambio && Math.random() < 0.45) nuevaForma++;
-      else if (esMotorIncansable && !salioPorCambio && Math.random() < 0.34) nuevaForma--;
-      else if (resClub === 'G' && Math.random() < 0.38) nuevaForma++;
-      else if (j.edad >= 31 && !salioPorCambio && Math.random() < 0.36) nuevaForma--;
-      else if (resClub === 'P' && Math.random() < 0.26) nuevaForma--;
+    if (resClub && minutosGanados > 0) {
+      if (j.titular) {
+        if (salioPorCambio && Math.random() < 0.45) nuevaForma++;
+        else if (esMotorIncansable && !salioPorCambio && Math.random() < 0.34) nuevaForma--;
+        else if (resClub === 'G' && Math.random() < 0.38) nuevaForma++;
+        else if (j.edad >= 31 && !salioPorCambio && Math.random() < 0.36) nuevaForma--;
+        else if (resClub === 'P' && Math.random() < 0.26) nuevaForma--;
 
-      const liderCapClub = calcularLiderazgoCapitan(clubDueno);
-      const probCaidaDerrota = 0.2 * (1 - liderCapClub.proteccionAnimo * 0.72);
-      if (cobraPoco && Math.random() < 0.34) nuevoAnimo--;
-      else if (resClub === 'G' && !cobraPoco && Math.random() < 0.42) nuevoAnimo++;
-      else if (resClub === 'P' && Math.random() < probCaidaDerrota) nuevoAnimo--;
-    } else if (entroDesdeBanco || minutosGanados > 0) {
-      if (j.pedir_continuidad || obtenerContinuidadClubSet(clubDueno).has(j.id)) {
-        if (Math.random() < 0.72) nuevoAnimo++;
-      } else if (Math.random() < 0.48) {
-        nuevoAnimo++;
+        const liderCapClub = calcularLiderazgoCapitan(clubDueno);
+        const probCaidaDerrota = 0.2 * (1 - liderCapClub.proteccionAnimo * 0.72);
+        if (cobraPoco && Math.random() < 0.34) nuevoAnimo--;
+        else if (resClub === 'G' && !cobraPoco && Math.random() < 0.42) nuevoAnimo++;
+        else if (resClub === 'P' && Math.random() < probCaidaDerrota) nuevoAnimo--;
+      } else if (entroDesdeBanco || minutosGanados > 0) {
+        if (j.pedir_continuidad || obtenerContinuidadClubSet(clubDueno).has(j.id)) {
+          if (Math.random() < 0.72) nuevoAnimo++;
+        } else if (Math.random() < 0.48) {
+          nuevoAnimo++;
+        }
+        if (j.forma < 4 && Math.random() < 0.35) nuevaForma++;
       }
-      if (j.forma < 4 && Math.random() < 0.35) nuevaForma++;
-    } else {
-      if (j.forma < 4 && Math.random() < 0.55) nuevaForma++;
-      if (esEstrellaMediatica && Math.random() < 0.65) nuevoAnimo--;
-      else if (j.media >= 63 && Math.random() < 0.42) nuevoAnimo--;
-      else if (cobraPoco && Math.random() < 0.32) nuevoAnimo--;
-    }
-
-    if (armoniaDueno < 42 && !j.es_capitan) {
-      if (Math.random() < 0.42) nuevoAnimo--;
-      if (nuevoAnimo <= 1 && !j.titular && !j.en_mercado && Math.random() < 0.3) {
-        pideSalidaPorArmonia = true;
+      if (armoniaDueno < 42 && !j.es_capitan && Math.random() < 0.42) {
+        nuevoAnimo--;
+        if (nuevoAnimo <= 1 && !j.titular && !j.en_mercado && Math.random() < 0.3) pideSalidaPorArmonia = true;
       }
-    }
-
-    if (clubesConBonoJuveniles.has(j.club_id) && j.edad <= 21 && nuevaForma < 5 && Math.random() < 0.35) {
-      nuevaForma++;
+      if (clubesConBonoJuveniles.has(j.club_id) && j.edad <= 21 && nuevaForma < 5 && Math.random() < 0.35) {
+        nuevaForma++;
+      }
+    } else if (resClub && esEstrellaMediatica && Math.random() < 0.65) {
+      nuevoAnimo--;
     }
 
     nuevaForma = clampNum(nuevaForma, 1, 5);
     nuevoAnimo = clampNum(nuevoAnimo, 1, 5);
     const nuevosMinutos = j.minutos_temporada + minutosGanados;
     const extraCrisis = crisisUpdateMap.get(j.id);
-
     const deltaStatsJ = statsDeltaPorJugador.get(j.id) || null;
-    const hayDeltaStatsJ = Boolean(
-      deltaStatsJ &&
-        (deltaStatsJ.goles > 0 ||
-          deltaStatsJ.asistencias > 0 ||
-          deltaStatsJ.amarillas > 0 ||
-          deltaStatsJ.rojas > 0 ||
-          deltaStatsJ.pj_val > 0)
-    );
+    const sancAtrJ = sancionesDirtyMap.get(String(j.id)) || null;
 
-    if (nuevaForma !== jRaw.forma || nuevoAnimo !== jRaw.animo || minutosGanados > 0 || extraCrisis || pideSalidaPorArmonia || hayDeltaStatsJ) {
-      const updJug = {
-        id: j.id,
-        forma: nuevaForma,
-        animo: extraCrisis ? 1 : nuevoAnimo,
-        minutos_temporada: nuevosMinutos,
-        ...(extraCrisis
-          ? { en_mercado: true, anios_contrato: extraCrisis.anios_contrato }
-          : pideSalidaPorArmonia
-          ? { en_mercado: true }
-          : {}),
-      };
-      if (hayDeltaStatsJ && deltaStatsJ) {
-        const gPrev = Number(jRaw.goles_temporada ?? jRaw.goles ?? 0);
-        const aPrev = Number(jRaw.asistencias_temporada ?? jRaw.asistencias ?? 0);
-        const amPrev = Number(jRaw.amarillas_temporada ?? jRaw.amarillas ?? 0);
-        const roPrev = Number(jRaw.rojas_temporada ?? jRaw.rojas ?? 0);
-        if (tablaJugadoresTieneColumnaReal('goles_temporada', jRaw)) updJug.goles_temporada = gPrev + deltaStatsJ.goles;
-        if (tablaJugadoresTieneColumnaReal('asistencias_temporada', jRaw)) updJug.asistencias_temporada = aPrev + deltaStatsJ.asistencias;
-        if (tablaJugadoresTieneColumnaReal('amarillas_temporada', jRaw)) updJug.amarillas_temporada = amPrev + deltaStatsJ.amarillas;
-        if (tablaJugadoresTieneColumnaReal('rojas_temporada', jRaw)) updJug.rojas_temporada = roPrev + deltaStatsJ.rojas;
-        if (tablaJugadoresTieneColumnaReal('atributos', jRaw)) {
-          const atrPrev = jRaw.atributos && typeof jRaw.atributos === 'object' ? jRaw.atributos : {};
-          const stPrev = atrPrev.stats_temporada && typeof atrPrev.stats_temporada === 'object' ? atrPrev.stats_temporada : {};
-          updJug.atributos = {
-            ...atrPrev,
-            pj_val: Number(atrPrev.pj_val || 0) + deltaStatsJ.pj_val,
-            suma_val: Math.round((Number(atrPrev.suma_val || 0) + deltaStatsJ.suma_val) * 100) / 100,
-            stats_temporada: {
-              ...stPrev,
-              goles: Number(stPrev.goles || 0) + deltaStatsJ.goles,
-              asistencias: Number(stPrev.asistencias || 0) + deltaStatsJ.asistencias,
-              amarillas: Number(stPrev.amarillas || 0) + deltaStatsJ.amarillas,
-              rojas: Number(stPrev.rojas || 0) + deltaStatsJ.rojas,
-            },
-          };
-        }
+    // Payload estrictamente mínimo: id + forma, animo, minutos_temporada, stats_temporada y atributos
+    const updJug = {
+      id: j.id,
+      forma: nuevaForma,
+      animo: extraCrisis ? 1 : nuevoAnimo,
+      minutos_temporada: nuevosMinutos,
+      ...(extraCrisis
+        ? { en_mercado: true, anios_contrato: extraCrisis.anios_contrato }
+        : pideSalidaPorArmonia
+        ? { en_mercado: true }
+        : {}),
+    };
+
+    const gPrev = Number(jRaw.goles_temporada ?? jRaw.goles ?? 0);
+    const aPrev = Number(jRaw.asistencias_temporada ?? jRaw.asistencias ?? 0);
+    const amPrev = Number(jRaw.amarillas_temporada ?? jRaw.amarillas ?? 0);
+    const roPrev = Number(jRaw.rojas_temporada ?? jRaw.rojas ?? 0);
+    const gD = Number(deltaStatsJ?.goles || 0);
+    const aD = Number(deltaStatsJ?.asistencias || 0);
+    const amD = Number(deltaStatsJ?.amarillas || 0);
+    const roD = Number(deltaStatsJ?.rojas || 0);
+    if (gD > 0 && tablaJugadoresTieneColumnaReal('goles_temporada', jRaw)) updJug.goles_temporada = gPrev + gD;
+    if (aD > 0 && tablaJugadoresTieneColumnaReal('asistencias_temporada', jRaw)) updJug.asistencias_temporada = aPrev + aD;
+    if (amD > 0 && tablaJugadoresTieneColumnaReal('amarillas_temporada', jRaw)) updJug.amarillas_temporada = amPrev + amD;
+    if (roD > 0 && tablaJugadoresTieneColumnaReal('rojas_temporada', jRaw)) updJug.rojas_temporada = roPrev + roD;
+
+    if ((deltaStatsJ || sancAtrJ) && tablaJugadoresTieneColumnaReal('atributos', jRaw)) {
+      const atrBase = sancAtrJ && typeof sancAtrJ === 'object'
+        ? { ...sancAtrJ }
+        : (jRaw.atributos && typeof jRaw.atributos === 'object' ? { ...jRaw.atributos } : {});
+      if (deltaStatsJ && (gD > 0 || aD > 0 || amD > 0 || roD > 0 || deltaStatsJ.pj_val > 0)) {
+        const stPrev = atrBase.stats_temporada && typeof atrBase.stats_temporada === 'object' ? atrBase.stats_temporada : {};
+        atrBase.pj_val = Number(atrBase.pj_val || 0) + Number(deltaStatsJ.pj_val || 0);
+        atrBase.suma_val = Math.round((Number(atrBase.suma_val || 0) + Number(deltaStatsJ.suma_val || 0)) * 100) / 100;
+        atrBase.stats_temporada = {
+          ...stPrev,
+          goles: Number(stPrev.goles || 0) + gD,
+          asistencias: Number(stPrev.asistencias || 0) + aD,
+          amarillas: Number(stPrev.amarillas || 0) + amD,
+          rojas: Number(stPrev.rojas || 0) + roD,
+        };
       }
-      jugadoresEstadoUpdates.push(updJug);
+      updJug.atributos = atrBase;
     }
+
+    jugadoresEstadoUpdates.push(updJug);
   }
+  const _sancionesYaAplicadasEnDirty = true;
 
   // Compactar y persistir resumen_estadisticas por competición en salas.config_competiciones (top 60 tuplas cortas por torneo)
   try {
@@ -32194,7 +32605,10 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     let cambioResumen = false;
     const jugByIdRes = new Map((state.jugadores || []).map((j) => [j.id, j]));
     for (const m of actualizadosPartidos || []) {
-      if (!m || !m.jugado || !m.competicion_id || !Array.isArray(m.cronica) || m.cronica.length === 0) continue;
+      if (!m || !m.jugado || !m.competicion_id) continue;
+      const tieneCronM = Array.isArray(m.cronica) && m.cronica.length > 0;
+      const tieneResM = m.resumen_estadisticas && typeof m.resumen_estadisticas === 'object';
+      if (!tieneCronM && !tieneResM) continue;
       if (Number(m.temporada || tempResumen) !== tempResumen) continue;
       const compId = String(m.competicion_id);
       const compObj = resTemp[compId] && typeof resTemp[compId] === 'object' ? { ...resTemp[compId] } : {};
@@ -32207,7 +32621,23 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
         }
         return compObj[k];
       };
-      for (const ev of m.cronica) {
+      if (!tieneCronM && tieneResM) {
+        for (const [kResC, rowResC] of obtenerEntradasResumenPartido(m.resumen_estadisticas)) {
+          const pResC = parsearEntradaResumenPartido(kResC, rowResC);
+          if (!pResC) continue;
+          const e = asegurarEntry(pResC.key, pResC.nombre, pResC.clubId);
+          if (e) {
+            e[3] = Number(e[3] || 0) + pResC.goles;
+            e[4] = Number(e[4] || 0) + pResC.asistencias;
+            e[5] = Number(e[5] || 0) + pResC.amarillas;
+            e[6] = Number(e[6] || 0) + pResC.rojas;
+            if (pResC.pjVal > 0 && pResC.sumaVal > 0) {
+              e[8] = Number(e[8] || 0) + Math.round(pResC.sumaVal * 10);
+              e[9] = Number(e[9] || 0) + pResC.pjVal;
+            }
+          }
+        }
+      } else for (const ev of m.cronica) {
         if (!ev) continue;
         if (ev.tipo === 'VALORACIONES' && Array.isArray(ev.datos)) {
           let topD = null;
@@ -33529,13 +33959,15 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     mundoPost.sala.config_competiciones = cfgSalaAct;
   }
 
-  // Actualizar sanciones por misma competición según reglamento AFA (cero columnas nuevas)
-  const sancLoteUpd = aplicarSancionesPostPartidoPorComp(actualizadosPartidos, mundoPost.jugadores || [], state.partidos || []);
-  if (sancLoteUpd.length > 0) {
-    await db.actualizarLote('jugadores', sancLoteUpd, state.sala.id, { batchSize: 50, returning: 'minimal' });
-    const smL = new Map(sancLoteUpd.map((u) => [String(u.id), u.atributos]));
-    mundoPost.jugadores = (mundoPost.jugadores || []).map((j) => (smL.has(String(j.id)) ? { ...j, atributos: smL.get(String(j.id)) } : j));
-    state.jugadores = (state.jugadores || []).map((j) => (smL.has(String(j.id)) ? { ...j, atributos: smL.get(String(j.id)) } : j));
+  // Actualizar sanciones por misma competición (ya fusionadas en dirtyJugadores cuando aplica)
+  if (!_sancionesYaAplicadasEnDirty) {
+    const sancLoteUpd = aplicarSancionesPostPartidoPorComp(actualizadosPartidos, mundoPost.jugadores || [], state.partidos || []);
+    if (sancLoteUpd.length > 0) {
+      await db.actualizarLote('jugadores', sancLoteUpd, state.sala.id, { batchSize: 50, returning: 'minimal' });
+      const smL = new Map(sancLoteUpd.map((u) => [String(u.id), u.atributos]));
+      mundoPost.jugadores = (mundoPost.jugadores || []).map((j) => (smL.has(String(j.id)) ? { ...j, atributos: smL.get(String(j.id)) } : j));
+      state.jugadores = (state.jugadores || []).map((j) => (smL.has(String(j.id)) ? { ...j, atributos: smL.get(String(j.id)) } : j));
+    }
   }
 
   let cambioRivalidades = false;
@@ -44578,12 +45010,15 @@ function abrirModalCronicaPartido(partidoId) {
     toast('El partido sigue en vivo hasta el minuto 90.', 'info');
     return;
   }
-  // Carga bajo demanda de cronica/relatos únicamente cuando el usuario abre el resumen de este partido
+  const tieneIncCompacto = Boolean(Array.isArray(m.resumen_estadisticas?._inc) && m.resumen_estadisticas._inc.length > 0);
+  const esCpuSinHumano = !partidoInvolucraClubHumano(m, state.clubes);
+  // Carga bajo demanda de cronica/relatos únicamente cuando el usuario abre el resumen de un partido humano sin _inc
   if (
     USAR_SUPABASE &&
     m.jugado &&
     !m._cronicaCargada &&
-    (!Array.isArray(m.cronica) || m.cronica.length === 0)
+    (!Array.isArray(m.cronica) || m.cronica.length === 0) &&
+    !(esCpuSinHumano && tieneIncCompacto)
   ) {
     if (m._cronicaCargando) return;
     m._cronicaCargando = true;
@@ -44611,7 +45046,11 @@ function abrirModalCronicaPartido(partidoId) {
   const loc = state.clubes.find((c) => c.id === m.local_id);
   const vis = state.clubes.find((c) => c.id === m.visitante_id);
   const comp = state.competiciones.find((c) => c.id === m.competicion_id);
-  const cronicaRaw = Array.isArray(m.cronica) ? m.cronica : [];
+  const cronicaRaw = Array.isArray(m.cronica) && m.cronica.length > 0
+    ? m.cronica
+    : tieneIncCompacto
+    ? reconstruirCronicaDesdeInc(m.resumen_estadisticas, m.local_id, m.visitante_id)
+    : [];
   const rivCronica = evaluarRivalidadPartido(loc, vis);
   const climaCronica = obtenerClimaPartido(m);
 
@@ -46778,6 +47217,7 @@ function obtenerEntradasResumenPartido(resumen) {
     const out = [];
     for (const item of resumen) {
       if (Array.isArray(item) && item.length >= 2) {
+        if (String(item[0] ?? '') === '_inc') continue;
         out.push([item[0], item[1]]);
       } else if (item && typeof item === 'object') {
         out.push([item.jugador_id ?? item.jugadorId ?? item.id ?? item.nombre ?? '', item]);
@@ -46785,7 +47225,7 @@ function obtenerEntradasResumenPartido(resumen) {
     }
     return out;
   }
-  return Object.entries(resumen);
+  return Object.entries(resumen).filter(([k]) => k !== '_inc');
 }
 
 function parsearEntradaResumenPartido(jugadorKey, fila) {
