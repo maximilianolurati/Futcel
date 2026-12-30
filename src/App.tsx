@@ -1810,6 +1810,10 @@ export interface CalendarioHibridoEstado {
   jornada_dia?: number | null;
   partidos_hoy_count?: number;
   etapa_actual?: string | null;
+  ultima_liga_semana?: number;
+  ultima_liga_jornada?: number;
+  dia_objetivo_liga?: DiaObjetivoLiga;
+  dia_objetivo_liga_idx?: 5 | 6;
 }
 
 export interface TransmisionVivoConfig {
@@ -3403,12 +3407,41 @@ export function tieneSaldoParaOferta(
   return { ok: disponible >= requerido, comprometido, disponible, requerido };
 }
 
+export type DiaObjetivoLiga = 'SAB' | 'DOM';
+
+export function obtenerDiaObjetivoLigaTs(jornada = 1): DiaObjetivoLiga {
+  const jNum = Math.max(1, Math.round(Number(jornada || 1)));
+  return jNum % 2 === 1 ? 'SAB' : 'DOM';
+}
+
+export function obtenerDiaObjetivoLigaIdxTs(jornada = 1): 5 | 6 {
+  return obtenerDiaObjetivoLigaTs(jornada) === 'SAB' ? 5 : 6;
+}
+
+export function calcularDiasHastaObjetivoLigaTs(diaSemanaIdx: number, jornada = 1): number {
+  const diaIdx = ((Math.round(Number(diaSemanaIdx || 0)) % 7) + 7) % 7;
+  const objIdx = obtenerDiaObjetivoLigaIdxTs(jornada);
+  if (diaIdx >= objIdx) return 1;
+  return Math.max(1, objIdx - diaIdx);
+}
+
 export function calcularHorarioHasta22GMT3(
   diaSemanaIdx: number,
-  ahoraMs = Date.now()
-): { horarioIso: string; intervaloMin: number; diasVirtualesHastaDomingo: number; enPausaNocturna: boolean } {
+  ahoraMs = Date.now(),
+  jornadaLiga = 1
+): {
+  horarioIso: string;
+  intervaloMin: number;
+  diasVirtualesHastaDomingo: number;
+  diasVirtualesHastaObjetivo: number;
+  diaObjetivoLiga: DiaObjetivoLiga;
+  diaObjetivoLigaIdx: 5 | 6;
+  enPausaNocturna: boolean;
+} {
   const diaIdx = ((Math.round(Number(diaSemanaIdx || 0)) % 7) + 7) % 7;
-  const diasVirtualesHastaDomingo = diaIdx >= 6 ? 1 : Math.max(1, 6 - diaIdx);
+  const diaObjetivoLiga = obtenerDiaObjetivoLigaTs(jornadaLiga);
+  const diaObjetivoLigaIdx = obtenerDiaObjetivoLigaIdxTs(jornadaLiga);
+  const diasVirtualesHastaObjetivo = calcularDiasHastaObjetivoLigaTs(diaIdx, jornadaLiga);
   const arMs = ahoraMs - 3 * 3600000;
   const arDate = new Date(arMs);
   const horaAr = arDate.getUTCHours();
@@ -3420,17 +3453,23 @@ export function calcularHorarioHasta22GMT3(
     return {
       horarioIso: new Date(nextAr.getTime() + 3 * 3600000).toISOString(),
       intervaloMin: 120,
-      diasVirtualesHastaDomingo,
+      diasVirtualesHastaDomingo: diasVirtualesHastaObjetivo,
+      diasVirtualesHastaObjetivo,
+      diaObjetivoLiga,
+      diaObjetivoLigaIdx,
       enPausaNocturna: true,
     };
   }
   const minRestantes = Math.max(0, (22 * 60) - (horaAr * 60 + minAr));
-  const horasPorDia = (minRestantes / 60) / diasVirtualesHastaDomingo;
+  const horasPorDia = (minRestantes / 60) / diasVirtualesHastaObjetivo;
   const intervaloMin = Math.max(5, Math.min(120, Math.round(horasPorDia * 60) || 5));
   return {
     horarioIso: new Date(ahoraMs + intervaloMin * 60000).toISOString(),
     intervaloMin,
-    diasVirtualesHastaDomingo,
+    diasVirtualesHastaDomingo: diasVirtualesHastaObjetivo,
+    diasVirtualesHastaObjetivo,
+    diaObjetivoLiga,
+    diaObjetivoLigaIdx,
     enPausaNocturna: false,
   };
 }
@@ -3748,16 +3787,33 @@ export function calcularSaltoCalendarioSeguro(params: {
         : new Date(candMs).toISOString();
   }
 
+  const jRefCal = Math.max(1, Number(calActual?.jornada_dia || 1));
+  const ultimaLigaSem = Number(calActual?.ultima_liga_semana || 0);
+  const yaJugoLiga = ultimaLigaSem > 0 && ultimaLigaSem === nextSem;
+  const objIdxCal = obtenerDiaObjetivoLigaIdxTs(jRefCal);
+  const diaObjCal = obtenerDiaObjetivoLigaTs(jRefCal);
+  const saltarASemanaSig = yaJugoLiga && (nextIdx === 5 || nextIdx === 6);
+  const finalIdx = saltarASemanaSig ? 0 : nextIdx;
+  const finalSem = saltarASemanaSig ? nextSem + 1 : nextSem;
+  const finalFechaIso = saltarASemanaSig
+    ? (() => {
+        const dtRoll = new Date(Date.UTC(dtVirt.getUTCFullYear(), dtVirt.getUTCMonth(), dtVirt.getUTCDate() + (nextIdx === 5 ? 2 : 1)));
+        return `${dtRoll.getUTCFullYear()}-${String(dtRoll.getUTCMonth() + 1).padStart(2, '0')}-${String(dtRoll.getUTCDate()).padStart(2, '0')}`;
+      })()
+    : nextFechaIso;
+
   return {
     ...calActual,
-    dia_semana_idx: nextIdx,
-    semana_virtual: nextSem,
-    fecha_virtual_iso: nextFechaIso,
+    dia_semana_idx: finalIdx,
+    semana_virtual: finalSem,
+    fecha_virtual_iso: finalFechaIso,
     intervalo_min: intervaloFinal,
     proximo_tick_en: proximoTickIso,
     en_pausa_nocturna: enPausaNocturna,
     redistribuido: debeRedistribuir && !enPausaNocturna && intervaloFinal < intervaloBaseMin,
-    tipo_dia: nextIdx === 2 ? 'COPA' : nextIdx === 5 || nextIdx === 6 ? 'LIGA' : 'ENTRENO',
+    dia_objetivo_liga: diaObjCal,
+    dia_objetivo_liga_idx: objIdxCal,
+    tipo_dia: finalIdx === 2 ? 'COPA' : !yaJugoLiga && finalIdx === objIdxCal ? 'LIGA' : 'ENTRENO',
   };
 }
 
