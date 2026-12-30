@@ -717,12 +717,87 @@ export interface PrestamoSalienteResumen {
   dias_residencia_extranjera?: number;
 }
 
+export interface SancionCompeticionInfo {
+  suspensiones: number;
+  motivo: string;
+  amarillas: number;
+  reincidente_roja: boolean;
+}
+
+export function obtenerSancionPorCompTs(
+  j: { atributos?: Record<string, unknown> | null } | null | undefined,
+  compId?: string | null
+): SancionCompeticionInfo {
+  const vacio: SancionCompeticionInfo = { suspensiones: 0, motivo: '', amarillas: 0, reincidente_roja: false };
+  const map = j?.atributos?.sanciones_por_comp;
+  if (!map || typeof map !== 'object') return vacio;
+  const rec = map as Record<string, Record<string, unknown>>;
+  if (compId && rec[compId] && typeof rec[compId] === 'object') {
+    const r = rec[compId];
+    return {
+      suspensiones: Math.max(0, Math.round(Number(r.suspensiones || 0))),
+      motivo: String(r.motivo || ''),
+      amarillas: Math.max(0, Math.round(Number(r.amarillas || 0))),
+      reincidente_roja: Boolean(r.reincidente_roja),
+    };
+  }
+  let mejor = vacio;
+  for (const r of Object.values(rec)) {
+    if (!r || typeof r !== 'object') continue;
+    const n = Math.max(0, Math.round(Number(r.suspensiones || 0)));
+    if (n > mejor.suspensiones) {
+      mejor = {
+        suspensiones: n,
+        motivo: String(r.motivo || 'Sanción AFA'),
+        amarillas: Math.max(0, Math.round(Number(r.amarillas || 0))),
+        reincidente_roja: Boolean(r.reincidente_roja),
+      };
+    }
+  }
+  return mejor;
+}
+
+export function resolverTemaColoresClubTs(
+  coloresRaw: unknown,
+  fallbackPrimario = '#10b981'
+): { primario: string; secundario: string } {
+  const aRgb = (hex: string) => {
+    const s = String(hex || '').trim().replace('#', '');
+    if (!/^[0-9a-fA-F]{3}([0-9a-fA-F]{3})?$/.test(s)) return null;
+    const f = s.length === 3 ? s.split('').map((c) => c + c).join('') : s;
+    const n = parseInt(f, 16);
+    return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  };
+  const lum = (rgb: { r: number; g: number; b: number } | null) => {
+    if (!rgb) return 0;
+    const ch = [rgb.r, rgb.g, rgb.b].map((v) => {
+      const x = v / 255;
+      return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2];
+  };
+  const contraste = (a: string, b: string) => {
+    const l1 = lum(aRgb(a));
+    const l2 = lum(aRgb(b));
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+  const colObj = coloresRaw && typeof coloresRaw === 'object' ? (coloresRaw as Record<string, unknown>) : {};
+  const cam = colObj.camiseta && typeof colObj.camiseta === 'object' ? (colObj.camiseta as Record<string, unknown>) : {};
+  const rawP = String(cam.primario || colObj.primario || '');
+  const rawS = String(cam.secundario || colObj.secundario || '');
+  return {
+    primario: aRgb(rawP) && contraste(rawP, '#0b111a') >= 3.0 ? rawP : fallbackPrimario,
+    secundario: aRgb(rawS) && contraste(rawS, '#0b111a') >= 2.6 ? rawS : '#e2e8f0',
+  };
+}
+
 export interface JugadorPlantelResumen {
   id: string;
   nombre: string;
   posicion: 'POR' | 'DEF' | 'MED' | 'DEL';
   edad: number;
   media: number;
+  dorsal?: number | null;
   salario?: number;
   valor?: number;
   titular?: boolean;
@@ -820,6 +895,10 @@ export function normalizarJugadorBlindado<T extends Record<string, unknown>>(raw
     xp_prestamo_acumulada: Math.max(0, Number(raw.xp_prestamo_acumulada ?? attrs.xp_prestamo_acumulada ?? 0)),
     grupo_plantel: grupoPlantel,
     orden_banco: ordenBanco,
+    dorsal: (() => {
+      const d = Number(raw.dorsal ?? attrs.dorsal ?? 0);
+      return Number.isFinite(d) && d >= 1 && d <= 99 ? Math.round(d) : null;
+    })(),
   } as T & JugadorPlantelResumen;
 }
 
@@ -1778,6 +1857,10 @@ export interface CompromisoCalendarioUnificado {
 export interface ResumenInicioDatos {
   club_id?: string | null;
   club_nombre?: string | null;
+  sala_codigo?: string | null;
+  club_escudo_url?: string | null;
+  club_escudo_base64?: string | null;
+  club_colores?: unknown;
   temporada_actual?: number | null;
   jornada_actual?: number | null;
   proximo_jornada?: number | null;
@@ -5226,6 +5309,19 @@ export default function App({
     return {};
   });
   const [fichaActiva, setFichaActiva] = useState<(JugadorPlantelResumen & { es_respaldo?: boolean; fecha_llegada?: string; monto_acordado?: number; porcentaje_adquirido?: number }) | null>(null);
+  const [fichaSubtab, setFichaSubtab] = useState<'perfil' | 'juego' | 'estado' | 'contrato'>('perfil');
+  const rootAppRef = useRef<HTMLDivElement | null>(null);
+  const swipeInicioRef = useRef<{ x: number; y: number } | null>(null);
+  const temaClubMemo = useMemo(
+    () => resolverTemaColoresClubTs(inicioDatos?.club_colores, '#10b981'),
+    [inicioDatos?.club_colores]
+  );
+  useEffect(() => {
+    const el = rootAppRef.current;
+    if (!el) return;
+    el.style.setProperty('--club-primario', temaClubMemo.primario);
+    el.style.setProperty('--club-secundario', temaClubMemo.secundario);
+  }, [temaClubMemo]);
   const [plantelFiltroPos, setPlantelFiltroPos] = useState<PlantelListaFiltroPos>('TODOS');
   const [plantelFiltroEdad, setPlantelFiltroEdad] = useState<PlantelListaFiltroEdad>('TODAS');
   const [plantelOrden, setPlantelOrden] = useState<PlantelListaOrden>('default');
@@ -6033,11 +6129,42 @@ export default function App({
 
   return (
     <div
+      ref={rootAppRef}
       data-auth-mode={modo}
       data-admin={usuarioEsAdminAprobado ? 'true' : 'false'}
       data-enviando-oferta={enviandoOferta ? 'true' : 'false'}
       data-inicio-subtab={inicioSubtab}
-      className="hidden"
+      className="hidden relative"
+      onTouchStart={(e) => {
+        swipeInicioRef.current = null;
+        if (fichaActiva || ofertaEmergente) return;
+        const tgt = e.target instanceof Element ? e.target : null;
+        if (tgt?.closest('input, select, textarea, [role="dialog"], [data-heatmap], .overflow-x-auto')) return;
+        if (e.touches.length === 1) {
+          swipeInicioRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY };
+        }
+      }}
+      onTouchEnd={(e) => {
+        const ini = swipeInicioRef.current;
+        swipeInicioRef.current = null;
+        if (!ini || e.changedTouches.length !== 1) return;
+        const dx = e.changedTouches[0].clientX - ini.x;
+        const dy = e.changedTouches[0].clientY - ini.y;
+        if (Math.abs(dx) < 65 || Math.abs(dx) <= Math.abs(dy) * 1.35) return;
+        const orden: Array<'plantilla' | 'mercado' | 'resumen' | 'club' | 'competiciones'> = [
+          'plantilla',
+          'mercado',
+          'resumen',
+          'club',
+          'competiciones',
+        ];
+        const idx = orden.indexOf(tab as typeof orden[number]);
+        if (idx === -1) return;
+        const nextIdx = dx < 0 ? idx + 1 : idx - 1;
+        if (nextIdx >= 0 && nextIdx < orden.length) {
+          startTransition(() => setTab(orden[nextIdx]));
+        }
+      }}
       onClickCapture={(e) => {
         const target = e.target instanceof Element ? e.target.closest('[data-jugador-id], [data-jugador-nombre]') : null;
         if (!target) return;
@@ -6074,26 +6201,58 @@ export default function App({
         setFichaActiva(normalizarJugadorBlindado(encontrado as Record<string, unknown>));
       }}
     >
-      <header className="h-14 flex items-center justify-between px-4">
-        <div className="min-w-0">
-          <div className="font-bold text-white truncate">{inicioDatos?.club_nombre || 'FutCel'}</div>
-          <div className="text-[11px] text-slate-400 tabular-nums truncate">
-            Temp {inicioDatos?.temporada_actual ?? 1} · Jor {jornadaActivaHdr}
+      {(inicioDatos?.club_escudo_base64 || inicioDatos?.club_escudo_url) ? (
+        <div aria-hidden="true" className="fixed inset-0 z-0 flex items-center justify-center pointer-events-none overflow-hidden">
+          <img
+            alt=""
+            src={inicioDatos.club_escudo_base64 || inicioDatos.club_escudo_url || ''}
+            className="w-[min(72vw,460px)] h-[min(72vw,460px)] object-contain opacity-5 pointer-events-none select-none"
+          />
+        </div>
+      ) : null}
+      <header className="relative z-10 h-14 flex items-center justify-between gap-2 px-4">
+        <div className="flex items-center gap-2.5 min-w-0">
+          {(inicioDatos?.club_escudo_base64 || inicioDatos?.club_escudo_url) ? (
+            <img
+              alt=""
+              src={inicioDatos.club_escudo_base64 || inicioDatos.club_escudo_url || ''}
+              className="w-7 h-7 object-contain shrink-0"
+            />
+          ) : null}
+          <div className="min-w-0">
+            <div className="font-bold text-white text-sm leading-tight">{inicioDatos?.club_nombre || 'FutCel'}</div>
+            <div className="text-[11px] text-slate-400 tabular-nums truncate">
+              {inicioDatos?.sala_codigo ? `${inicioDatos.sala_codigo} · ` : ''}T{inicioDatos?.temporada_actual ?? 1} · Jor {jornadaActivaHdr}
+            </div>
           </div>
         </div>
         <nav className="hidden md:flex items-center gap-1">
-          {(['resumen', 'plantilla', 'mercado', 'club', 'competiciones'] as const).map((t) => (
+          {([
+            { id: 'plantilla', label: 'Plantel' },
+            { id: 'mercado', label: 'Mercado' },
+            { id: 'resumen', label: 'Partido' },
+            { id: 'club', label: 'Club' },
+            { id: 'competiciones', label: 'Torneos' },
+          ] as const).map((t) => (
             <button
-              key={t}
+              key={t.id}
               type="button"
-              onClick={() => startTransition(() => setTab(t))}
+              onClick={() => startTransition(() => setTab(t.id))}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                tab === t.id ? 'bg-[var(--club-primario)] text-white' : 'text-slate-300 hover:text-white'
+              }`}
             >
-              {t}
+              {t.label}
             </button>
           ))}
         </nav>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button type="button" title="Chat" aria-label="Chat" className="w-9 h-9 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center text-xs">💬</button>
+          <button type="button" title="Sincronizar" aria-label="Sincronizar" onClick={onRecargarDatos} className="w-9 h-9 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center text-xs">↻</button>
+          <button type="button" title="Salas" aria-label="Salas" className="w-9 h-9 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white flex items-center justify-center text-xs">⊞</button>
+        </div>
       </header>
-      <main>
+      <main className="relative z-10 pb-20 md:pb-6">
         <ErrorBoundary onReload={onRecargarDatos}>
           {avisoBloqueoJornada ? (
             <div
@@ -6542,60 +6701,6 @@ export default function App({
 
                       {plantelAvisoCupo ? <p className="text-xs font-semibold text-rose-300">{plantelAvisoCupo}</p> : null}
 
-                      <section className="rounded-2xl border border-emerald-500/30 bg-[#141d2b] p-3 space-y-2.5">
-                        <div className="flex items-center justify-between">
-                          <h3 className="text-sm font-bold text-emerald-400">Sectores de la Estrategia · {formacionActivaLocal}</h3>
-                          <span className="font-mono text-[11px] text-slate-400">11 casilleros</span>
-                        </div>
-                        <div className="space-y-2">
-                          {lineasTac.map((lg) => (
-                            <div key={lg.linea} className="space-y-1">
-                              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">{lg.linea}</p>
-                              <div className="grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                                {lg.items.map((sec) => {
-                                  const occ = asigSectoresTac.porSlot[sec.slot] || null;
-                                  const af = occ ? evaluarAfinidadSector(occ, sec) : null;
-                                  const esSelSec = Boolean(occ && occ.id === tacticaSeleccionadoId);
-                                  return (
-                                    <button
-                                      key={sec.slot}
-                                      type="button"
-                                      onClick={() => manejarToqueSectorTactico(sec.slot)}
-                                      className={`min-h-[54px] rounded-xl border p-2 text-left transition-colors flex flex-col justify-between gap-1 ${
-                                        esSelSec
-                                          ? 'border-emerald-400 bg-emerald-500/20 ring-1 ring-emerald-400/50'
-                                          : occ
-                                          ? 'border-white/10 bg-black/30 hover:border-emerald-400/50'
-                                          : 'border-dashed border-white/15 bg-black/15 hover:border-emerald-400/50'
-                                      }`}
-                                    >
-                                      <div className="flex items-center justify-between gap-1">
-                                        <span className="font-mono text-[11px] font-bold text-emerald-300">{sec.label}</span>
-                                        {occ ? (
-                                          <span className="font-mono text-[11px] font-bold text-white tabular-nums">{occ.media}</span>
-                                        ) : (
-                                          <span className="text-[10px] text-slate-500">Libre</span>
-                                        )}
-                                      </div>
-                                      <div className="min-w-0">
-                                        <p className={`truncate text-xs font-medium ${occ ? 'text-slate-100' : 'text-slate-500'}`}>
-                                          {occ ? occ.nombre : 'Sin asignar'}
-                                        </p>
-                                        {af ? (
-                                          <span className={`mt-0.5 inline-block rounded border px-1.5 text-[9px] font-semibold ${af.badgeCls}`}>
-                                            {af.label}
-                                          </span>
-                                        ) : null}
-                                      </div>
-                                    </button>
-                                  );
-                                })}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </section>
-
                       {bloquesTac.map((bloque) => (
                         <section key={bloque.key} className={`rounded-2xl border ${bloque.borde} bg-[#141d2b] p-3 space-y-2`}>
                           <div className="flex items-center justify-between">
@@ -6610,7 +6715,9 @@ export default function App({
                                 const attrs = (j.atributos && typeof j.atributos === 'object' ? j.atributos : {}) as Record<string, unknown>;
                                 const rawRec = j as unknown as Record<string, unknown>;
                                 const lesionFechas = Number(rawRec.lesion_fechas ?? attrs.lesion_fechas ?? 0);
-                                const suspFechas = Number(rawRec.suspension_fechas ?? attrs.suspension_fechas ?? rawRec.sancion_fechas ?? attrs.sancion_fechas ?? 0);
+                                const suspInfoComp = obtenerSancionPorCompTs(j, null);
+                                const suspFechas = suspInfoComp.suspensiones;
+                                const dorsalTxt = j.dorsal && j.dorsal >= 1 && j.dorsal <= 99 ? `#${j.dorsal}` : '—';
                                 const formaNum = Number(rawRec.forma ?? attrs.forma ?? 3);
                                 const formaTxt = formaNum >= 4 ? 'F↑' : formaNum <= 2 ? 'F↓' : 'F→';
                                 const formaCls = formaNum >= 4 ? 'text-emerald-400' : formaNum <= 2 ? 'text-rose-400' : 'text-slate-300';
@@ -6634,6 +6741,7 @@ export default function App({
                                     >
                                       <div className="min-w-0">
                                         <div className="flex items-center gap-1.5 min-w-0">
+                                          <span className="font-mono text-[10px] font-bold px-1 py-0.5 rounded bg-black/40 border border-white/15 text-slate-200 shrink-0 tabular-nums">{dorsalTxt}</span>
                                           <span className={`font-mono text-xs font-bold w-8 shrink-0 ${bloque.key === 'TITULAR' ? 'text-emerald-400' : bloque.key === 'CONVOCADO' ? 'text-sky-300' : 'text-slate-400'}`}>
                                             {j.posicion}
                                           </span>
@@ -6648,7 +6756,7 @@ export default function App({
                                           ) : null}
                                           <span className={`font-mono font-bold ${formaCls}`}>{formaTxt}</span>
                                           {lesionFechas > 0 ? <span className="font-semibold text-rose-400">Lesión {lesionFechas}f</span> : null}
-                                          {suspFechas > 0 ? <span className="font-semibold text-amber-300">Susp. {suspFechas}f</span> : null}
+                                          {suspFechas > 0 ? <span className="font-semibold text-rose-300" title={suspInfoComp.motivo || 'Sanción AFA'}>🟥 Susp. ({suspFechas})</span> : null}
                                           {lesionFechas <= 0 && suspFechas <= 0 ? <span className="text-emerald-400/90">Apto</span> : null}
                                         </div>
                                       </div>
@@ -7498,93 +7606,141 @@ export default function App({
           ) : null}
         </ErrorBoundary>
       </main>
+      <nav className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-[#0b111a]/95 border-t border-white/10 grid grid-cols-5 items-center">
+        {([
+          { id: 'plantilla', label: 'Plantel' },
+          { id: 'mercado', label: 'Mercado' },
+          { id: 'resumen', label: 'Partido' },
+          { id: 'club', label: 'Club' },
+          { id: 'competiciones', label: 'Torneos' },
+        ] as const).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => startTransition(() => setTab(t.id))}
+            className={`h-full flex items-center justify-center text-[11px] font-semibold transition-colors ${
+              tab === t.id ? 'text-[var(--club-primario)] border-t-2 border-[var(--club-primario)]' : 'text-slate-400'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </nav>
       <button type="button" onClick={() => setModo(modo === 'login' ? 'signup' : 'login')}>
         FutCel Auth
       </button>
       {fichaActiva ? (() => {
         const detCes = obtenerDetalleCabeceraCesion(fichaActiva);
         const insFicha = obtenerInsigniasCesionCoprop(fichaActiva);
+        const infoContrato = obtenerInfoVencimientoContrato(fichaActiva, calFechaIsoKey || '2026-04-15');
+        const dorsalFicha = fichaActiva.dorsal && fichaActiva.dorsal >= 1 && fichaActiva.dorsal <= 99 ? `#${fichaActiva.dorsal}` : '—';
         return (
           <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={() => setFichaActiva(null)}>
             <div className="w-full max-w-md rounded-2xl border border-white/15 bg-[#141d2b] p-4 space-y-2.5 text-xs text-slate-200" onClick={(e) => e.stopPropagation()}>
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-[11px] text-emerald-300 font-semibold">
-                    {fichaActiva.posicion} · {fichaActiva.edad} años · MED {fichaActiva.media}
+                    {dorsalFicha} · {fichaActiva.posicion} · {fichaActiva.edad} años · MED {fichaActiva.media}
                     {detCes.enPrestamo && detCes.lineaClubs ? ` · ${detCes.lineaClubs}` : fichaActiva.club_nombre ? ` · ${fichaActiva.club_nombre}` : ''}
                   </p>
                   <h4 className="text-lg font-bold text-white truncate">{fichaActiva.nombre}</h4>
-                  {detCes.enPrestamo && detCes.clausulaLinea ? (
-                    <p className="mt-1 inline-block rounded-lg border border-sky-400/40 bg-sky-950/60 px-2 py-1 text-[11px] font-semibold text-sky-100">
-                      {detCes.clausulaLinea}
-                    </p>
-                  ) : null}
-                  {insFicha.copropiedadTexto ? (
-                    <p className="mt-1 inline-block rounded-lg border border-amber-400/40 bg-amber-950/60 px-2 py-1 text-[11px] font-semibold text-amber-200">
-                      {insFicha.copropiedadTexto}
-                    </p>
-                  ) : null}
                 </div>
                 <button type="button" onClick={() => setFichaActiva(null)} className="rounded-lg bg-white/10 px-2.5 py-1 text-slate-200">✕</button>
               </div>
-              {(() => {
-                const infoContrato = obtenerInfoVencimientoContrato(fichaActiva, calFechaIsoKey || '2026-04-15');
-                return (
-                  <div className="rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] space-y-0.5 tabular-nums">
-                    <p className="font-semibold text-slate-200">
-                      Contrato hasta: <span className="font-mono text-emerald-300">{infoContrato.fechaLabel}</span>
-                    </p>
-                    <p className={infoContrato.enUltimos6Meses ? 'font-semibold text-amber-300' : 'text-slate-400'}>
-                      Faltan: {infoContrato.restanteTxt}
-                      {infoContrato.enUltimos6Meses ? ' · Últimos 6 meses: habilitado para precontrato libre' : ''}
-                    </p>
-                  </div>
-                );
-              })()}
-              {carreraFichaMemo.filas.length > 0 ? (
-                <div className="rounded-xl border border-white/10 bg-black/25 p-3 space-y-1.5 tabular-nums">
-                  <p className="text-[11px] font-bold text-emerald-300">Carrera</p>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-[11px] text-left">
-                      <thead>
-                        <tr className="border-b border-white/10 text-slate-400">
-                          <th className="py-1 pr-2">Temp.</th>
-                          <th className="py-1 pr-2">Club</th>
-                          <th className="py-1 px-1.5 text-right">PJ</th>
-                          <th className="py-1 px-1.5 text-right">G</th>
-                          <th className="py-1 pl-1.5 text-right">Asist.</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/5 text-slate-200">
-                        {carreraFichaMemo.filas.map(([t, clubNom, pj, g, a]) => (
-                          <tr key={`${t}-${clubNom}`}>
-                            <td className="py-1 pr-2 font-mono text-amber-300">T{t}</td>
-                            <td className="py-1 pr-2 truncate max-w-[140px]">{clubNom}</td>
-                            <td className="py-1 px-1.5 text-right font-mono">{pj}</td>
-                            <td className="py-1 px-1.5 text-right font-mono text-emerald-300">{g}</td>
-                            <td className="py-1 pl-1.5 text-right font-mono text-sky-300">{a}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                      <tfoot>
-                        <tr className="border-t border-white/15 font-bold text-white">
-                          <td className="pt-1.5 pr-2" colSpan={2}>
-                            Total carrera
-                          </td>
-                          <td className="pt-1.5 px-1.5 text-right font-mono">{carreraFichaMemo.total.pj}</td>
-                          <td className="pt-1.5 px-1.5 text-right font-mono text-emerald-400">{carreraFichaMemo.total.goles}</td>
-                          <td className="pt-1.5 pl-1.5 text-right font-mono text-sky-300">{carreraFichaMemo.total.asistencias}</td>
-                        </tr>
-                      </tfoot>
-                    </table>
-                  </div>
-                </div>
-              ) : null}
-              {fichaActiva.es_respaldo ? (
-                <p className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-3 py-2 text-[11px] text-emerald-200">
-                  Traspaso acordado · Llegada: {fichaActiva.fecha_llegada || 'Próxima ventana'} · {Number(fichaActiva.monto_acordado || 0) > 0 ? `$${Number(fichaActiva.monto_acordado || 0).toLocaleString('es-AR')}` : 'Libre ($0)'} ({fichaActiva.porcentaje_adquirido || 100}% pase)
+              <div className="grid grid-cols-4 gap-1 rounded-xl border border-white/10 bg-black/25 p-1" role="tablist">
+                {([
+                  { k: 'perfil', l: 'Perfil' },
+                  { k: 'juego', l: 'Juego' },
+                  { k: 'estado', l: 'Estado' },
+                  { k: 'contrato', l: 'Contrato' },
+                ] as const).map((st) => (
+                  <button
+                    key={st.k}
+                    type="button"
+                    role="tab"
+                    aria-selected={fichaSubtab === st.k}
+                    onClick={() => setFichaSubtab(st.k)}
+                    className={`min-h-[34px] rounded-lg text-[11px] font-semibold transition-colors ${
+                      fichaSubtab === st.k ? 'bg-[var(--club-primario)] text-white' : 'text-slate-300 hover:text-white'
+                    }`}
+                  >
+                    {st.l}
+                  </button>
+                ))}
+              </div>
+              <div className={`space-y-2 ${fichaSubtab !== 'perfil' ? 'hidden' : ''}`}>
+                <p className="rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] text-slate-300">
+                  Dorsal: <strong className="font-mono text-white">{dorsalFicha}</strong> · Posición: <strong className="text-white">{fichaActiva.posicion}</strong> · Edad: <strong className="text-white">{fichaActiva.edad} años</strong>
                 </p>
-              ) : null}
+              </div>
+              <div className={`space-y-2 ${fichaSubtab !== 'juego' ? 'hidden' : ''}`}>
+                <p className="rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] text-slate-300">
+                  Media general: <strong className="font-mono text-emerald-300">{fichaActiva.media}</strong>
+                </p>
+              </div>
+              <div className={`space-y-2 ${fichaSubtab !== 'estado' ? 'hidden' : ''}`}>
+                {carreraFichaMemo.filas.length > 0 ? (
+                  <div className="rounded-xl border border-white/10 bg-black/25 p-3 space-y-1.5 tabular-nums">
+                    <p className="text-[11px] font-bold text-emerald-300">Carrera</p>
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-[11px] text-left">
+                        <thead>
+                          <tr className="border-b border-white/10 text-slate-400">
+                            <th className="py-1 pr-2">Temp.</th>
+                            <th className="py-1 pr-2">Club</th>
+                            <th className="py-1 px-1.5 text-right">PJ</th>
+                            <th className="py-1 px-1.5 text-right">G</th>
+                            <th className="py-1 pl-1.5 text-right">Asist.</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-white/5 text-slate-200">
+                          {carreraFichaMemo.filas.map(([t, clubNom, pj, g, a]) => (
+                            <tr key={`${t}-${clubNom}`}>
+                              <td className="py-1 pr-2 font-mono text-amber-300">T{t}</td>
+                              <td className="py-1 pr-2 truncate max-w-[140px]">{clubNom}</td>
+                              <td className="py-1 px-1.5 text-right font-mono">{pj}</td>
+                              <td className="py-1 px-1.5 text-right font-mono text-emerald-300">{g}</td>
+                              <td className="py-1 pl-1.5 text-right font-mono text-sky-300">{a}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                        <tfoot>
+                          <tr className="border-t border-white/15 font-bold text-white">
+                            <td className="pt-1.5 pr-2" colSpan={2}>Total carrera</td>
+                            <td className="pt-1.5 px-1.5 text-right font-mono">{carreraFichaMemo.total.pj}</td>
+                            <td className="pt-1.5 px-1.5 text-right font-mono text-emerald-400">{carreraFichaMemo.total.goles}</td>
+                            <td className="pt-1.5 pl-1.5 text-right font-mono text-sky-300">{carreraFichaMemo.total.asistencias}</td>
+                          </tr>
+                        </tfoot>
+                      </table>
+                    </div>
+                  </div>
+                ) : (
+                  <p className="rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] text-slate-400">Sin historial registrado aún.</p>
+                )}
+              </div>
+              <div className={`space-y-2 ${fichaSubtab !== 'contrato' ? 'hidden' : ''}`}>
+                {detCes.enPrestamo && detCes.clausulaLinea ? (
+                  <p className="inline-block rounded-lg border border-sky-400/40 bg-sky-950/60 px-2 py-1 text-[11px] font-semibold text-sky-100">{detCes.clausulaLinea}</p>
+                ) : null}
+                {insFicha.copropiedadTexto ? (
+                  <p className="inline-block rounded-lg border border-amber-400/40 bg-amber-950/60 px-2 py-1 text-[11px] font-semibold text-amber-200">{insFicha.copropiedadTexto}</p>
+                ) : null}
+                <div className="rounded-xl border border-white/10 bg-black/25 px-3 py-2 text-[11px] space-y-0.5 tabular-nums">
+                  <p className="font-semibold text-slate-200">
+                    Contrato hasta: <span className="font-mono text-emerald-300">{infoContrato.fechaLabel}</span>
+                  </p>
+                  <p className={infoContrato.enUltimos6Meses ? 'font-semibold text-amber-300' : 'text-slate-400'}>
+                    Faltan: {infoContrato.restanteTxt}
+                    {infoContrato.enUltimos6Meses ? ' · Últimos 6 meses: habilitado para precontrato libre' : ''}
+                  </p>
+                </div>
+                {fichaActiva.es_respaldo ? (
+                  <p className="rounded-lg border border-emerald-500/35 bg-emerald-950/40 px-3 py-2 text-[11px] text-emerald-200">
+                    Traspaso acordado · Llegada: {fichaActiva.fecha_llegada || 'Próxima ventana'} · {Number(fichaActiva.monto_acordado || 0) > 0 ? `$${Number(fichaActiva.monto_acordado || 0).toLocaleString('es-AR')}` : 'Libre ($0)'} ({fichaActiva.porcentaje_adquirido || 100}% pase)
+                  </p>
+                ) : null}
+              </div>
             </div>
           </div>
         );
