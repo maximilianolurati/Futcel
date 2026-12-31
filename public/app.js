@@ -19176,8 +19176,131 @@ async function aplicarRecuperacionDiaEntreno(clubIdsExcluidos = new Set()) {
   }
 }
 
+function estaSalaPausadaAdmin(sala = state.sala) {
+  if (!sala) return false;
+  const cfg = sala.config_competiciones && typeof sala.config_competiciones === 'object' ? sala.config_competiciones : {};
+  const fase = String(sala.fase_estado || '').trim().toUpperCase();
+  return cfg.pausada === true || fase === 'PAUSADA';
+}
+
+function tienePartidosOficialesPendientesTemporada(sala = state.sala, partidos = null) {
+  if (!sala) return false;
+  const lista = Array.isArray(partidos) ? partidos : (Array.isArray(state?.partidos) ? state.partidos : []);
+  const tempAct = Number(sala.temporada_actual || 1);
+  return lista.some((p) => {
+    if (!p || p.jugado) return false;
+    if (Number(p.temporada || 1) !== tempAct) return false;
+    if (typeof esPartidoDePretemporada === 'function' && esPartidoDePretemporada(p)) return false;
+    return true;
+  });
+}
+
+function estaSalaEnCurso(sala = state.sala, partidos = null) {
+  if (!sala) return false;
+  if (estaSalaPausadaAdmin(sala)) return false;
+  const fase = String(sala.fase_estado || '').trim().toUpperCase();
+  if (fase === 'LOBBY' || fase === 'PAUSADA' || fase === 'CERRADA') return false;
+  if (fase === 'FIN_TEMPORADA' && !tienePartidosOficialesPendientesTemporada(sala, partidos)) return false;
+  return true;
+}
+
+function calcularDesplazamientoReanudacionSala(cfgRaw, ahoraMs = Date.now()) {
+  const cfg = cfgRaw && typeof cfgRaw === 'object' ? { ...cfgRaw } : {};
+  const pausadaEnRaw = typeof cfg.pausada_en_utc === 'string' ? cfg.pausada_en_utc : '';
+  const tsPausa = pausadaEnRaw ? Date.parse(pausadaEnRaw) : NaN;
+  const deltaMs = Number.isFinite(tsPausa) ? Math.max(0, ahoraMs - tsPausa) : 0;
+  const deltaMin = Math.round(deltaMs / 60000);
+
+  const sumarOffsetIso = (isoStr) => {
+    if (typeof isoStr !== 'string' || !isoStr.trim()) return isoStr;
+    const ts = Date.parse(isoStr);
+    if (!Number.isFinite(ts)) return isoStr;
+    return new Date(ts + deltaMs).toISOString();
+  };
+
+  if (deltaMs > 0) {
+    if (cfg.horario_proxima_fecha) {
+      cfg.horario_proxima_fecha = sumarOffsetIso(cfg.horario_proxima_fecha);
+    }
+    if (cfg.fecha_programada_utc) {
+      cfg.fecha_programada_utc = sumarOffsetIso(cfg.fecha_programada_utc);
+    }
+    if (cfg.calendario && typeof cfg.calendario === 'object') {
+      const calNext = { ...cfg.calendario };
+      if (calNext.proximo_tick_en) {
+        calNext.proximo_tick_en = sumarOffsetIso(calNext.proximo_tick_en);
+      }
+      if (calNext.ultima_actividad_humana) {
+        calNext.ultima_actividad_humana = new Date(ahoraMs).toISOString();
+      }
+      cfg.calendario = calNext;
+    }
+  }
+  cfg.pausada = false;
+  cfg.pausada_en_utc = null;
+  return { cfgActualizado: cfg, deltaMs, deltaMin };
+}
+
+async function alternarPausaSalaAdmin() {
+  if (!state.sala) return;
+  const salaId = state.sala.id;
+  const humanosAll = (Array.isArray(state.clubes) ? state.clubes : []).filter((c) => c?.es_humano);
+  const cfgBase = state.sala.config_competiciones && typeof state.sala.config_competiciones === 'object'
+    ? { ...state.sala.config_competiciones }
+    : {};
+  const esAdminOSalaCreador =
+    !cfgBase.creador_token ||
+    cfgBase.creador_token === MANAGER_TOKEN ||
+    usuarioEsAdminAprobado() ||
+    humanosAll[0]?.id === state.miClubId;
+  if (!esAdminOSalaCreador) {
+    toast('Solo el administrador puede pausar o reanudar la sala.', 'error');
+    return;
+  }
+
+  const ahoraMs = Date.now();
+  const estaPausada = estaSalaPausadaAdmin(state.sala);
+  let cfgNextRaw;
+  let msgToast = '';
+
+  if (estaPausada) {
+    const res = calcularDesplazamientoReanudacionSala(cfgBase, ahoraMs);
+    cfgNextRaw = res.cfgActualizado;
+    msgToast = res.deltaMin > 0
+      ? `Sala reanudada. Se sumaron ${res.deltaMin} min al próximo horario programado.`
+      : 'Sala reanudada.';
+  } else {
+    state._autoAvanceDiasActivo = false;
+    cfgNextRaw = {
+      ...cfgBase,
+      pausada: true,
+      pausada_en_utc: new Date(ahoraMs).toISOString(),
+    };
+    msgToast = 'Sala en pausa por el administrador.';
+  }
+
+  const cfgComp = compactarConfigCompeticiones(cfgNextRaw, state.sala.temporada_actual, state.clubes);
+  state.sala.config_competiciones = cfgComp;
+  try {
+    await db.actualizarPorId('salas', salaId, { config_competiciones: cfgComp }, salaId, null, { returning: 'minimal' });
+  } catch (err) {
+    // Revertir en memoria si falló el guardado en Supabase
+    state.sala.config_competiciones = cfgBase;
+    toast(`No se pudo actualizar el estado de pausa: ${err?.message || 'reintentá.'}`, 'error');
+    renderizarTodo();
+    return;
+  }
+  actualizarVisualBotonAutoAvance();
+  toast(msgToast, estaPausada ? 'success' : 'info');
+  renderizarTodo();
+}
+
 async function avanzarDiaVirtualCalendario({ usarRedistribucion = false, porVencimiento = false, esManual = false, motivo = '' } = {}) {
-  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') {
+  if (estaSalaPausadaAdmin(state.sala)) {
+    if (esManual) avisarBloqueoJornada('Sala en pausa por el administrador.');
+    return false;
+  }
+  if (!estaSalaEnCurso(state.sala, state.partidos)) {
     if (esManual) avisarBloqueoJornada('La sala no está en curso en este momento.');
     return false;
   }
@@ -19498,12 +19621,16 @@ async function saltarAlProximoPartidoAdmin() {
     return;
   }
 
+  if (estaSalaPausadaAdmin(state.sala)) {
+    toast('Sala en pausa por el administrador.', 'info');
+    return;
+  }
   state._autoAvanceDiasActivo = true;
   actualizarVisualBotonAutoAvance();
   const MAX_PASOS_AUTO = 7;
   try {
     for (let paso = 0; paso < MAX_PASOS_AUTO; paso++) {
-      if (!state._autoAvanceDiasActivo || !state.sala || state.sala.fase_estado !== 'EN_CURSO') break;
+      if (!state._autoAvanceDiasActivo || !estaSalaEnCurso(state.sala, state.partidos)) break;
       if (estaEnPausaNocturnaAR(Date.now())) {
         toast('Auto-avance pausado por horario nocturno (22:00–08:00 GMT-3).', 'info');
         break;
@@ -19605,7 +19732,8 @@ function formatearRestanteHorario(horarioIso) {
 
 async function verificarInicioAutomaticoFecha() {
   if (typeof document !== 'undefined' && document.hidden) return;
-  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO' || state.autoSimEnCurso || state.jornadaEnCursoLock || state.avanceEnCursoLock) return;
+  if (estaSalaPausadaAdmin(state.sala)) return;
+  if (!estaSalaEnCurso(state.sala, state.partidos) || state.autoSimEnCurso || state.jornadaEnCursoLock || state.avanceEnCursoLock) return;
   const ahoraMs = Date.now();
   // Enfriamiento mínimo de 60000 ms entre evaluaciones automáticas del reloj para ahorrar Egress y evitar bucles
   if (ahoraMs - Number(state.ultimaEvalRelojAutoTs || 0) < AUTO_REFRESH_MIN_INTERVAL_MS) return;
@@ -19694,22 +19822,29 @@ function iniciarRelojSala() {
     clearInterval(state.relojSalaTimerId);
     state.relojSalaTimerId = null;
   }
-  if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
+  const faseReloj = String(state.sala?.fase_estado || '').trim().toUpperCase();
+  if (!state.sala || faseReloj === 'LOBBY' || faseReloj === 'CERRADA') return;
   state.relojSalaTimerId = setInterval(() => {
     // Pausar completamente el polling/evaluación automática cuando la pestaña está oculta
     if (typeof document !== 'undefined' && document.hidden) return;
-    if (!state.sala || state.sala.fase_estado !== 'EN_CURSO') return;
+    const pausadaAdminTick = estaSalaPausadaAdmin(state.sala);
+    const lblRest = document.getElementById('lbl-horario-restante');
+    const lblCalRest = document.getElementById('lbl-calendario-restante');
+    if (pausadaAdminTick) {
+      if (lblRest) lblRest.textContent = 'Pausada (Admin)';
+      if (lblCalRest) lblCalRest.textContent = 'Pausada (Admin)';
+      return;
+    }
+    if (!estaSalaEnCurso(state.sala, state.partidos)) return;
     const ahoraTick = Date.now();
     const calRaw = state.sala?.config_competiciones?.calendario;
     const pausadoInact = Boolean(calRaw?.pausado_inactividad);
     const proximoTickIso = typeof calRaw?.proximo_tick_en === 'string' ? calRaw.proximo_tick_en : '';
-    const lblRest = document.getElementById('lbl-horario-restante');
     const horarioIso = state.sala?.config_competiciones?.horario_proxima_fecha;
     const tsHorario = horarioIso ? Date.parse(horarioIso) : NaN;
     if (lblRest && horarioIso && Number.isFinite(tsHorario)) {
       lblRest.textContent = formatearRestanteHorario(horarioIso);
     }
-    const lblCalRest = document.getElementById('lbl-calendario-restante');
     if (lblCalRest && !pausadoInact && proximoTickIso) {
       lblCalRest.textContent = formatearRestanteHorario(proximoTickIso);
     }
@@ -20110,7 +20245,7 @@ function obtenerMapaInscripcionPretemporada(sala = state.sala) {
 }
 
 function estaEnVentanaEleccionPretemporada(sala = state.sala, partidos = state.partidos, competiciones = state.competiciones) {
-  if (!sala || sala.fase_estado !== 'EN_CURSO') return { activa: false, tipo: null, motivo: '' };
+  if (!estaSalaEnCurso(sala, partidos)) return { activa: false, tipo: null, motivo: '' };
   const tempAct = Number(sala.temporada_actual || 1);
   const cfg = sala.config_competiciones && typeof sala.config_competiciones === 'object' ? sala.config_competiciones : {};
 
@@ -20440,7 +20575,7 @@ function obtenerEstadoMiniPretemporadaSala(sala = state.sala) {
 }
 
 function esEtapaMiniPretemporadaActiva(sala = state.sala) {
-  if (!sala || sala.fase_estado !== 'EN_CURSO') return false;
+  if (!estaSalaEnCurso(sala)) return false;
   const est = obtenerEstadoMiniPretemporadaSala(sala);
   return Boolean(est.activa && !est.completada && est.fase !== 'FINALIZADA');
 }
@@ -21855,7 +21990,7 @@ function hayLigaOficialJugadaEnTemporada(sala = state.sala, partidos = state.par
 }
 
 function esEtapaPretemporadaActiva(sala = state.sala, partidos = state.partidos) {
-  if (!sala || sala.fase_estado !== 'EN_CURSO') return false;
+  if (!estaSalaEnCurso(sala, partidos)) return false;
   if (esEtapaMiniPretemporadaActiva(sala)) return true;
   const temp = Number(sala.temporada_actual || 1);
   if (Number(sala.jornada_actual || 1) !== 1) return false;
@@ -21869,7 +22004,7 @@ function esEtapaPretemporadaActiva(sala = state.sala, partidos = state.partidos)
 }
 
 function hayPretemporadaOMiniPendiente(sala = state.sala, partidos = state.partidos) {
-  if (!sala || sala.fase_estado !== 'EN_CURSO') return false;
+  if (!estaSalaEnCurso(sala, partidos)) return false;
   if (esEtapaMiniPretemporadaActiva(sala)) return true;
   if (esEtapaPretemporadaActiva(sala, partidos)) return true;
   const temp = Number(sala.temporada_actual || 1);
@@ -21972,7 +22107,7 @@ function hayPartidoPreJugado(sala = state.sala) {
 }
 
 function puedeModificarInscripcionPretemporada(sala = state.sala) {
-  if (!sala || sala.fase_estado !== 'EN_CURSO') return false;
+  if (!estaSalaEnCurso(sala, state.partidos)) return false;
   if (!esEtapaPretemporadaActiva(sala, state.partidos)) return false;
   if (isTransmisionEnVivoActiva(sala)) return false;
   if (hayLigaOficialJugadaEnTemporada(sala, state.partidos, state.competiciones)) return false;
@@ -35724,6 +35859,14 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
 async function jugarProximaJornada(forzadoPorRegla = false, { esManual = true } = {}) {
   if (!state.sala) return false;
   if (esManual) limpiarAvisoBloqueoJornada();
+  if (estaSalaPausadaAdmin(state.sala)) {
+    avisarBloqueoJornada('Sala en pausa por el administrador.');
+    return false;
+  }
+  if (!estaSalaEnCurso(state.sala, state.partidos)) {
+    avisarBloqueoJornada('La sala no está en curso en este momento.');
+    return false;
+  }
   if (state.jornadaEnCursoLock || state.avanceEnCursoLock) {
     avisarBloqueoJornada('Ya hay una simulación corriendo en este mismo segundo. Esperá un instante y volvé a intentar.', 'info');
     return false;
@@ -45360,7 +45503,9 @@ function renderResumen() {
   const vivoBloqueaBoton =
     estaVivoEnPantallaActivo() ||
     (vivoActivo && !esVivoActualColgado(tvCfg, state.sala, jornadaActRes));
-  const puedeAvanzarJornada = !vivoBloqueaBoton && (todosListos || horaVencida || usuarioEsAdminAprobado());
+  const pausadaAdmin = estaSalaPausadaAdmin(state.sala);
+  const pausadaEnIso = typeof state.sala?.config_competiciones?.pausada_en_utc === 'string' ? state.sala.config_competiciones.pausada_en_utc : '';
+  const puedeAvanzarJornada = !pausadaAdmin && !vivoBloqueaBoton && (todosListos || horaVencida || usuarioEsAdminAprobado());
   const horarioInputVal = (() => {
     if (!horarioIso) return '';
     try {
@@ -45938,9 +46083,11 @@ function renderResumen() {
             </div>`
           : finTemporada
           ? `<button id="btn-avanzar-temporada" class="w-full min-h-[46px] rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-sm transition-colors">Avanzar Temporada</button>`
-          : `<button id="btn-jugar-jornada" ${puedeAvanzarJornada ? '' : 'disabled'} class="w-full min-h-[46px] rounded-xl ${puedeAvanzarJornada ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : 'bg-panel border border-white/10 text-slate-400 opacity-75 cursor-not-allowed'} font-semibold text-sm transition-colors tabular-nums">
+          : `<button id="btn-jugar-jornada" ${puedeAvanzarJornada ? '' : 'disabled'} class="w-full min-h-[46px] rounded-xl ${puedeAvanzarJornada ? 'bg-emerald-600 hover:bg-emerald-500 text-white' : pausadaAdmin ? 'bg-amber-950/50 border border-amber-500/45 text-amber-200 cursor-not-allowed' : 'bg-panel border border-white/10 text-slate-400 opacity-75 cursor-not-allowed'} font-semibold text-sm transition-colors tabular-nums">
               ${
-                vivoBloqueaBoton
+                pausadaAdmin
+                  ? 'Sala en pausa por el administrador'
+                  : vivoBloqueaBoton
                   ? `Transmisión En Vivo (${minVivo}' / 90')`
                   : enEtapaPretemporada
                   ? puedeAvanzarJornada
@@ -45959,7 +46106,9 @@ function renderResumen() {
               <div class="flex items-center justify-between gap-2 text-[11px]">
                 <span class="text-slate-300">Horario pactado:</span>
                 ${
-                  horarioIso
+                  pausadaAdmin
+                    ? `<span class="font-mono text-amber-300 font-semibold"><strong id="lbl-horario-restante">Pausada (Admin)</strong></span>`
+                    : horarioIso
                     ? `<span class="font-mono text-amber-300 tabular-nums"><strong id="lbl-horario-restante">${esc(formatearRestanteHorario(horarioIso))}</strong></span>`
                     : `<span class="text-slate-400">Sin hora fija</span>`
                 }
@@ -45993,6 +46142,9 @@ function renderResumen() {
                             <option value="72" ${Number(calRes.horas_inactividad_max) === 72 ? 'selected' : ''}>72 h (3 días reales)</option>
                           </select>
                           <button id="btn-cal-guardar-inact" type="button" class="min-h-[36px] px-3 rounded-xl bg-panel border border-white/15 hover:bg-slate-700 text-slate-200 text-xs font-semibold shrink-0">Guardar</button>
+                        </div>
+                        <div class="flex flex-col sm:flex-row gap-2">
+                          <button id="btn-cal-pausar-admin" type="button" class="w-full min-h-[38px] px-3 rounded-xl ${pausadaAdmin ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-rose-600 hover:bg-rose-500'} text-white text-xs font-bold">${pausadaAdmin ? 'Reanudar sala' : 'Pausar sala'}</button>
                         </div>
                         ${
                           calRes.pausado_inactividad
@@ -46208,7 +46360,18 @@ function renderResumen() {
       ? 'bg-emerald-500/15 border-emerald-400/40 text-emerald-300'
       : 'bg-sky-500/15 border-sky-400/40 text-sky-300';
   const cardCalendarioHibridoHtml = `
-    <div class="p-3 sm:p-3.5 rounded-2xl bg-surface border ${calRes.pausado_inactividad ? 'border-rose-500/45 bg-rose-950/20' : 'border-white/10'} space-y-2.5">
+    <div class="p-3 sm:p-3.5 rounded-2xl bg-surface border ${pausadaAdmin ? 'border-amber-500/55 bg-amber-950/25' : calRes.pausado_inactividad ? 'border-rose-500/45 bg-rose-950/20' : 'border-white/10'} space-y-2.5">
+      ${
+        pausadaAdmin
+          ? `<div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-amber-500/15 border border-amber-400/45 text-amber-100">
+              <div class="min-w-0">
+                <p class="text-xs font-bold text-amber-200">Sala en pausa por el administrador</p>
+                ${pausadaEnIso ? `<p class="text-[10px] text-amber-200/80">Pausada desde ${esc(formatearHoraRealAR(pausadaEnIso))} (GMT-3) · el reloj no vence partidos.</p>` : `<p class="text-[10px] text-amber-200/80">El reloj automático y el avance de días están detenidos.</p>`}
+              </div>
+              ${soyCreadorSala ? `<button id="btn-cal-reanudar-admin-top" type="button" class="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-bold shrink-0">Reanudar sala</button>` : ''}
+            </div>`
+          : ''
+      }
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="px-2.5 py-1 rounded-lg border text-xs font-bold ${tipoBadgeClass} shrink-0">${esc(formatearFechaVirtualAR(calRes))}</span>
@@ -46216,7 +46379,9 @@ function renderResumen() {
           <span class="text-[11px] text-slate-400 font-medium truncate">Sem. ${calRes.semana_virtual}</span>
         </div>
         ${
-          calRes.pausado_inactividad
+          pausadaAdmin
+            ? `<span class="px-2 py-0.5 rounded-lg bg-amber-500/20 border border-amber-400/40 text-[10px] font-bold text-amber-200">Pausada por Admin</span>`
+            : calRes.pausado_inactividad
             ? `<div class="flex items-center gap-2">
                 <span class="px-2 py-0.5 rounded-lg bg-rose-500/20 border border-rose-400/40 text-[10px] font-bold text-rose-200">Reloj pausado por inactividad</span>
                 ${soyCreadorSala ? `<button id="btn-cal-reanudar-top" type="button" class="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold">Reanudar</button>` : ''}
@@ -46232,8 +46397,8 @@ function renderResumen() {
           <span>Ritmo: <strong class="font-mono text-white tabular-nums">${esc(formatearIntervaloMin(calRes.intervalo_min))}</strong>${calRes.redistribuido ? ` <span class="text-sky-300">(redistribuido)</span>` : ''}</span>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-400/35">
-          <span class="text-amber-200 font-semibold tabular-nums">Hora real para entrar: ${esc(formatearHoraRealConexionAR(calRes.proximo_tick_en, Date.now(), { prefijoHoy: 'Próximo salto hoy' }))}</span>
-          <strong id="lbl-calendario-restante" class="font-mono text-amber-300 tabular-nums">${calRes.pausado_inactividad ? 'Pausado' : esc(formatearRestanteHorario(calRes.proximo_tick_en))}</strong>
+          <span class="text-amber-200 font-semibold tabular-nums">${pausadaAdmin ? 'Reloj congelado hasta que el administrador reanude la sala' : `Hora real para entrar: ${esc(formatearHoraRealConexionAR(calRes.proximo_tick_en, Date.now(), { prefijoHoy: 'Próximo salto hoy' }))}`}</span>
+          <strong id="lbl-calendario-restante" class="font-mono text-amber-300 tabular-nums">${pausadaAdmin ? 'Pausada (Admin)' : calRes.pausado_inactividad ? 'Pausado' : esc(formatearRestanteHorario(calRes.proximo_tick_en))}</strong>
         </div>
       </div>
       <div class="grid grid-cols-7 gap-1">
@@ -46569,6 +46734,20 @@ function renderResumen() {
       b.onclick = async () => {
         b.disabled = true;
         await reanudarRelojInactividadAdmin();
+      };
+    }
+  });
+  ['btn-cal-pausar-admin', 'btn-cal-reanudar-admin-top'].forEach((id) => {
+    const b = document.getElementById(id);
+    if (b) {
+      b.onclick = async () => {
+        b.disabled = true;
+        try {
+          await alternarPausaSalaAdmin();
+        } finally {
+          const bNow = document.getElementById(id);
+          if (bNow) bNow.disabled = false;
+        }
       };
     }
   });
