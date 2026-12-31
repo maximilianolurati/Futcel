@@ -20809,23 +20809,25 @@ const FASES_POSTEMPORADA_SET = new Set([
 ]);
 
 function esFasePostemporada(fase) {
-  return FASES_POSTEMPORADA_SET.has(String(fase || '').trim().toUpperCase());
+  const f = String(fase || '').trim().toUpperCase();
+  if (!f || f === 'LIGA' || f === 'REGULAR' || f.startsWith('GRUPO_')) return false;
+  return true;
 }
 
 function etiquetaFasePostemporada(fase) {
   const f = String(fase || '').trim().toUpperCase();
-  if (f === 'FINAL_PRIMER_ASCENSO') return 'FINAL 1.º ASCENSO';
-  if (f === 'REPECHAJE') return 'REPECHAJE REDUCIDO';
-  if (f === 'REDUCIDO') return 'REDUCIDO';
-  if (f === 'PLAYOFF') return 'PLAYOFF';
-  if (f === 'ASCENSO') return 'ASCENSO';
-  if (f === 'PROMOCION') return 'PROMOCIÓN';
-  if (f === 'FINAL') return 'FINAL';
-  if (f === 'SEMIFINAL') return 'SEMIFINAL';
-  if (f === 'CUARTOS') return 'CUARTOS';
-  if (f === 'OCTAVOS') return 'OCTAVOS';
-  if (f === 'DIECISEISAVOS') return '16AVOS';
-  return f.replace(/_/g, ' ') || 'POSTEMPORADA';
+  if (f === 'FINAL_PRIMER_ASCENSO') return 'Final 1.º Ascenso';
+  if (f === 'REPECHAJE') return 'Repechaje Reducido';
+  if (f === 'REDUCIDO') return 'Reducido';
+  if (f === 'PLAYOFF') return 'Playoff';
+  if (f === 'ASCENSO') return 'Ascenso';
+  if (f === 'PROMOCION') return 'Promoción';
+  if (f === 'FINAL') return 'Final';
+  if (f === 'SEMIFINAL') return 'Semifinal';
+  if (f === 'CUARTOS') return 'Cuartos';
+  if (f === 'OCTAVOS') return 'Octavos';
+  if (f === 'DIECISEISAVOS') return '16avos';
+  return f.replace(/_/g, ' ') || 'Postemporada';
 }
 
 function esPartidoEstadioNeutral(partido, comp = null) {
@@ -34051,8 +34053,10 @@ async function simularPartidosLote(partidosASimular, recargarUI = true) {
     if (codComp === 'MUNDIAL_DE_CLUBES' && !esTemporadaMundial(mundo.sala.temporada_actual)) {
       continue;
     }
+    const compIdLoopStr = String(comp.id ?? '');
+    const tempLoopStr = String(mundo.sala.temporada_actual ?? 1);
     const partidosComp = mundo.partidos.filter(
-      (p) => p.competicion_id === comp.id && p.temporada === mundo.sala.temporada_actual
+      (p) => p && String(p.competicion_id ?? '') === compIdLoopStr && String(p.temporada ?? 1) === tempLoopStr
     );
     const pendientes = partidosComp.filter((p) => !p.jugado);
 
@@ -48835,10 +48839,11 @@ function renderCompeticiones() {
   let _partidosCompCache = null;
   const obtenerPartidosComp = () => {
     if (_partidosCompCache !== null) return _partidosCompCache;
-    const tempAct = state.sala?.temporada_actual;
+    const tempActStr = String(state.sala?.temporada_actual ?? 1);
+    const compIdStr = String(comp.id ?? '');
     _partidosCompCache = (state.partidos || [])
-      .filter((p) => p.competicion_id === comp.id && p.temporada === tempAct)
-      .sort((a, b) => a.jornada - b.jornada);
+      .filter((p) => p && String(p.competicion_id ?? '') === compIdStr && String(p.temporada ?? 1) === tempActStr)
+      .sort((a, b) => Number(a.jornada || 0) - Number(b.jornada || 0));
     return _partidosCompCache;
   };
 
@@ -48920,10 +48925,27 @@ function renderCompeticiones() {
     `;
   };
   const renderBloqueLlavesTorneoHTML = ({ partidosLl = [], enVivoSinFinLl = false, liveIdsLl = new Set(), minVivoLl = 90, mostrarBotonActualizar = true } = {}) => {
-    const postParts = (partidosLl || []).filter((m) => esFasePostemporada(m.fase));
-    const ordenRondas = esPrimeraNacional
-      ? ['FINAL_PRIMER_ASCENSO', 'OCTAVOS', 'REPECHAJE', 'CUARTOS', 'SEMIFINAL', 'FINAL']
-      : ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL', 'PLAYOFF', 'REDUCIDO', 'ASCENSO', 'PROMOCION'];
+    const postParts = (partidosLl || []).filter((m) => m && esFasePostemporada(m.fase));
+    const ordenCanonico = ['FINAL_PRIMER_ASCENSO', 'DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'];
+    const fasesMap = new Map();
+    for (const m of postParts) {
+      const fKey = String(m.fase || '').trim().toUpperCase();
+      if (!fKey) continue;
+      if (!fasesMap.has(fKey)) fasesMap.set(fKey, []);
+      fasesMap.get(fKey).push(m);
+    }
+    for (const lista of fasesMap.values()) {
+      lista.sort((a, b) => Number(a.jornada || 0) - Number(b.jornada || 0));
+    }
+    const ordenRestantes = Array.from(fasesMap.keys())
+      .filter((k) => !ordenCanonico.includes(k))
+      .sort((kA, kB) => {
+        const minJA = Math.min(...fasesMap.get(kA).map((m) => Number(m.jornada || 0)));
+        const minJB = Math.min(...fasesMap.get(kB).map((m) => Number(m.jornada || 0)));
+        if (minJA !== minJB) return minJA - minJB;
+        return kA.localeCompare(kB);
+      });
+    const ordenRondas = [...ordenCanonico.filter((k) => fasesMap.has(k)), ...ordenRestantes];
     const ascInfo = esPrimeraNacional ? obtenerAscendidosConfirmadosPN(comp, state.sala, state.partidos) : null;
     const renderPartidoLlave = (m) => {
       const loc = clubPorId.get(m.local_id);
@@ -48984,11 +49006,11 @@ function renderCompeticiones() {
 
     const rondasHtml = ordenRondas
       .map((faseKey) => {
-        const list = postParts.filter((m) => String(m.fase || '').toUpperCase() === faseKey);
+        const list = fasesMap.get(faseKey) || [];
         if (list.length === 0) return '';
         const tituloRonda =
           esPrimeraNacional && faseKey === 'FINAL_PRIMER_ASCENSO'
-            ? 'Final Única · 1.º Ascenso (1.º A vs 1.º B)'
+            ? 'Final 1.º Ascenso (1.º A vs 1.º B)'
             : esPrimeraNacional && faseKey === 'OCTAVOS'
             ? 'Reducido · 1.ª Ronda (2.º–9.º A vs B)'
             : esPrimeraNacional && faseKey === 'REPECHAJE'
