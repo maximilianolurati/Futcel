@@ -11127,6 +11127,21 @@ function normalizarEstadioConfig(club) {
   if (raw.juveniles && typeof raw.juveniles === 'object') {
     cfg.juveniles = raw.juveniles;
   }
+  if (raw.asistencia_temporada !== undefined) {
+    cfg.asistencia_temporada = Math.max(0, Math.round(Number(raw.asistencia_temporada || 0)));
+  }
+  if (raw.partidos_local_temporada !== undefined) {
+    cfg.partidos_local_temporada = Math.max(0, Math.round(Number(raw.partidos_local_temporada || 0)));
+  }
+  if (raw.temporada_asistencia !== undefined) {
+    cfg.temporada_asistencia = Math.max(0, Math.round(Number(raw.temporada_asistencia || 0)));
+  }
+  if (raw.ultimo_partido_asistencia_id !== undefined) {
+    cfg.ultimo_partido_asistencia_id = raw.ultimo_partido_asistencia_id ? String(raw.ultimo_partido_asistencia_id) : null;
+  }
+  if (raw.capacidad !== undefined && Number(raw.capacidad) > 0) {
+    cfg.capacidad = Math.round(Number(raw.capacidad));
+  }
   return cfg;
 }
 
@@ -51009,23 +51024,49 @@ function renderCompeticiones() {
 
     const tempAsist = Number(state.sala?.temporada_actual || 1);
     const rankingAsistencia = filtroStats === 'asistencia'
-      ? (state.clubes || [])
-          .filter((c) => {
-            const est = c?.estadio_config && typeof c.estadio_config === 'object' ? c.estadio_config : {};
-            return Number(est.temporada_asistencia || 0) === tempAsist && Math.round(Number(est.partidos_local_temporada || 0)) >= 1;
-          })
-          .map((c) => {
-            const est = c.estadio_config;
-            const total = Math.max(0, Math.round(Number(est.asistencia_temporada || 0)));
-            const pjLoc = Math.round(Number(est.partidos_local_temporada || 0));
-            return {
-              club: c,
-              total,
-              pjLoc,
-              promedio: Math.round(total / pjLoc),
-            };
-          })
-          .sort((a, b) => b.promedio - a.promedio || b.total - a.total)
+      ? (() => {
+          const partsCompAsist = obtenerPartsComp();
+          const idsCompAsist = new Set(partsCompAsist.map((p) => String(p.club_id || '')).filter(Boolean));
+          const clubesAsist = idsCompAsist.size > 0
+            ? (state.clubes || []).filter((c) => c && idsCompAsist.has(String(c.id || '')))
+            : (state.clubes || []).filter(Boolean);
+          return clubesAsist
+            .map((c) => {
+              const ec = c?.estadio_config && typeof c.estadio_config === 'object' ? c.estadio_config : {};
+              const tempEc = Number(ec.temporada_asistencia || 0);
+              const esTempValida = !tempEc || tempEc === tempAsist;
+              const pjRegistrados = esTempValida ? Math.max(0, Math.round(Number(ec.partidos_local_temporada || 0))) : 0;
+              const totalRegistrado = esTempValida ? Math.max(0, Math.round(Number(ec.asistencia_temporada || 0))) : 0;
+              const tieneRegistro = pjRegistrados >= 1 && totalRegistrado > 0;
+              const promedio = tieneRegistro ? Math.round(totalRegistrado / pjRegistrados) : null;
+              const capExplicita = Number(ec.capacidad || ec.aforo || 0);
+              const nivelEst = Math.max(1, Math.min(5, Number(c?.estadio_nivel || 1)));
+              const capPorNivel =
+                (typeof capacidadEstadioClub === 'function' ? Number(capacidadEstadioClub(c) || 0) : 0) ||
+                Number(ESTADIO_AREAS?.tribunas?.niveles?.[nivelEst - 1]?.capacidad || 8000);
+              const capBase = capExplicita > 0 ? Math.round(capExplicita) : capPorNivel;
+              const cap = promedio !== null ? Math.max(promedio, capBase) : capBase;
+              const ocupacionPct = promedio !== null && cap > 0 ? Math.min(100, Math.round((promedio / cap) * 100)) : null;
+              return {
+                club: c,
+                pjRegistrados,
+                totalRegistrado,
+                promedio,
+                cap,
+                ocupacionPct,
+              };
+            })
+            .sort((a, b) => {
+              const aTiene = a.promedio !== null ? 1 : 0;
+              const bTiene = b.promedio !== null ? 1 : 0;
+              if (bTiene !== aTiene) return bTiene - aTiene;
+              if (aTiene && bTiene) {
+                if (b.promedio !== a.promedio) return b.promedio - a.promedio;
+                if (b.totalRegistrado !== a.totalRegistrado) return b.totalRegistrado - a.totalRegistrado;
+              }
+              return String(a.club?.nombre || '').localeCompare(String(b.club?.nombre || ''), 'es');
+            });
+        })()
       : [];
 
     cuerpoSubTab = `
@@ -51059,32 +51100,34 @@ function renderCompeticiones() {
         ${
           filtroStats === 'asistencia'
             ? rankingAsistencia.length === 0
-              ? `<p class="text-xs text-slate-400 py-6 text-center">Aún no se registraron partidos de local en la Temporada ${tempAsist}. Simulá jornadas para ver el ranking de hinchada.</p>`
+              ? `<p class="text-xs text-slate-400 py-6 text-center">No hay clubes cargados en ${esc(compTitulo)} para mostrar asistencia de hinchada.</p>`
               : `<div class="rounded-xl bg-panel/40 border border-white/10 overflow-x-auto">
                   <table class="w-full text-xs sm:text-sm">
                     <thead>
                       <tr class="text-slate-400 border-b border-white/10 text-left">
                         <th class="py-2.5 px-3 font-medium">#</th>
                         <th class="py-2.5 px-2 font-medium">Club</th>
-                        <th class="py-2.5 px-2 font-medium text-right font-mono">PJ local</th>
+                        <th class="py-2.5 px-2 font-medium text-right font-mono">PJ reg.</th>
                         <th class="py-2.5 px-2 font-medium text-right font-mono">Total</th>
-                        <th class="py-2.5 px-3 font-medium text-right font-mono text-white">Promedio</th>
+                        <th class="py-2.5 px-2 font-medium text-right font-mono text-white">Promedio</th>
+                        <th class="py-2.5 px-3 font-medium text-right font-mono">Ocup.</th>
                       </tr>
                     </thead>
                     <tbody class="divide-y divide-white/5 tabular-nums">
                       ${rankingAsistencia
                         .map((row, i) => `
                           <tr class="${row.club.id === state.miClubId ? 'bg-emerald-500/10' : 'hover:bg-panel/60'}">
-                            <td class="py-2.5 px-3 font-mono ${i < 3 ? 'text-amber-300 font-bold' : 'text-slate-400'}">${i + 1}</td>
+                            <td class="py-2.5 px-3 font-mono ${row.promedio !== null && i < 3 ? 'text-amber-300 font-bold' : 'text-slate-400'}">${i + 1}</td>
                             <td class="py-2.5 px-2">
                               <button type="button" data-visor-club="${esc(row.club.id)}" class="btn-visor-club flex items-center gap-1.5 text-left hover:text-emerald-300 transition-colors">
                                 ${renderEscudoHTML(row.club, 'w-4 h-4 shrink-0')}
                                 <span class="truncate max-w-[160px] text-white font-medium">${esc(row.club.nombre)}</span>
                               </button>
                             </td>
-                            <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.pjLoc}</td>
-                            <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.total.toLocaleString('es-AR')}</td>
-                            <td class="py-2.5 px-3 text-right font-mono font-bold text-emerald-400">${row.promedio.toLocaleString('es-AR')}</td>
+                            <td class="py-2.5 px-2 text-right font-mono text-slate-300 whitespace-nowrap">${row.pjRegistrados >= 1 ? row.pjRegistrados : '0 PJ reg.'}</td>
+                            <td class="py-2.5 px-2 text-right font-mono text-slate-300">${row.promedio !== null ? row.totalRegistrado.toLocaleString('es-AR') : '—'}</td>
+                            <td class="py-2.5 px-2 text-right font-mono font-bold ${row.promedio !== null ? 'text-emerald-400' : 'text-slate-500'}">${row.promedio !== null ? row.promedio.toLocaleString('es-AR') : '—'}</td>
+                            <td class="py-2.5 px-3 text-right font-mono text-slate-300 whitespace-nowrap">${row.ocupacionPct !== null ? `${row.ocupacionPct}% <span class="text-[10px] text-slate-500">(${row.cap.toLocaleString('es-AR')})</span>` : `<span class="text-slate-500">—</span>`}</td>
                           </tr>`)
                         .join('')}
                     </tbody>
