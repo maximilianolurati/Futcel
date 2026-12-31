@@ -5456,7 +5456,7 @@ export default function App({
 }: AuthGateProps) {
   const [modo, setModo] = useState<'login' | 'signup'>('login');
   const [tab, setTab] = useState<'resumen' | 'plantilla' | 'mercado' | 'club' | 'competiciones'>('resumen');
-  const [compSubTab, setCompSubTab] = useState<'tabla' | 'fixture' | 'estadisticas' | 'salon_fama'>('tabla');
+  const [compSubTab, setCompSubTab] = useState<'tabla' | 'llaves' | 'fixture' | 'estadisticas' | 'salon_fama'>('tabla');
   const [compStatsSubTab, setCompStatsSubTab] = useState<'goleadores' | 'asistencias' | 'mvp' | 'valoracion' | 'tarjetas'>('goleadores');
   const [hallSubTab, setHallSubTab] = useState<'podios' | 'historial_primera' | 'records'>('podios');
   const [hallPalmaresCompId, setHallPalmaresCompId] = useState<string>('');
@@ -7590,18 +7590,19 @@ export default function App({
                     </option>
                   ))}
                 </select>
-                <div className="grid grid-cols-4 gap-1 rounded-lg bg-black/25 p-1">
+                <div className="grid grid-cols-5 gap-1 rounded-lg bg-black/25 p-1">
                   {([
                     { k: 'tabla', lbl: 'Tabla' },
+                    { k: 'llaves', lbl: 'Llaves' },
                     { k: 'fixture', lbl: 'Fixture' },
-                    { k: 'estadisticas', lbl: 'Estadísticas' },
-                    { k: 'salon_fama', lbl: 'Salón Fama' },
+                    { k: 'estadisticas', lbl: 'Estadíst.' },
+                    { k: 'salon_fama', lbl: 'Palmarés' },
                   ] as const).map((st) => (
                     <button
                       key={st.k}
                       type="button"
                       onClick={() => startTransition(() => setCompSubTab(st.k))}
-                      className={`min-h-[36px] rounded-md px-2.5 text-[11px] font-semibold transition-colors ${
+                      className={`min-h-[36px] rounded-md px-1.5 text-[10px] sm:text-[11px] font-semibold truncate transition-colors ${
                         compSubTab === st.k
                           ? 'bg-emerald-600 text-white'
                           : 'text-slate-300 hover:text-white'
@@ -7613,7 +7614,138 @@ export default function App({
                 </div>
               </div>
 
-              {compSubTab === 'tabla' ? (
+              {compSubTab === 'llaves' ? (
+                (() => {
+                  const compNombre = competicionSeleccionadaMemo?.nombre || 'Primera División';
+                  const compIdSel = competicionSeleccionadaMemo?.id || '';
+                  const esPN = compNombre.toLowerCase().includes('nacional');
+                  const tempSel = Number(inicioDatos?.temporada_actual || 1);
+                  const clubesArr = Array.isArray(inicioDatos?.clubes)
+                    ? (inicioDatos.clubes as Array<Record<string, unknown>>)
+                    : [];
+                  const clubNombreMap = new Map<string, string>();
+                  for (const cl of clubesArr) {
+                    if (cl?.id) clubNombreMap.set(String(cl.id), String(cl.nombre || 'Club'));
+                  }
+                  const allPartidos = Array.isArray(inicioDatos?.partidos)
+                    ? (inicioDatos.partidos as Array<Record<string, unknown>>)
+                    : [];
+                  const postPartidos = allPartidos.filter((p) => {
+                    if (!p || Number(p.temporada || 1) !== tempSel) return false;
+                    const faseUp = String(p.fase || '').toUpperCase();
+                    if (!FASES_POSTEMPORADA_TS.has(faseUp)) return false;
+                    const cid = String(p.competicion_id || '').toLowerCase();
+                    return !compIdSel || cid === compIdSel || String(p.comp_nombre || '').toLowerCase() === compIdSel;
+                  });
+                  const ordenRondas = esPN
+                    ? ['FINAL_PRIMER_ASCENSO', 'OCTAVOS', 'REPECHAJE', 'CUARTOS', 'SEMIFINAL', 'FINAL']
+                    : ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL', 'PLAYOFF', 'ASCENSO'];
+                  const labelRonda = (f: string) => {
+                    if (esPN && f === 'FINAL_PRIMER_ASCENSO') return 'Final Única · 1.º Ascenso (1.º A vs 1.º B)';
+                    if (esPN && f === 'OCTAVOS') return 'Reducido · 1.ª Ronda (2.º–9.º A vs B)';
+                    if (esPN && f === 'REPECHAJE') return 'Reducido · Repechaje';
+                    if (esPN && f === 'CUARTOS') return 'Reducido · Cuartos (+ perdedor Final)';
+                    if (esPN && f === 'SEMIFINAL') return 'Reducido · Semifinales';
+                    if (esPN && f === 'FINAL') return 'Reducido · Final 2.º Ascenso';
+                    return f.replace(/_/g, ' ');
+                  };
+                  const ganadorDe = (m: Record<string, unknown>): string | null => {
+                    if (!m.jugado) return null;
+                    const gl = Number(m.goles_local ?? 0);
+                    const gv = Number(m.goles_visitante ?? 0);
+                    if (gl > gv) return String(m.local_id || '');
+                    if (gv > gl) return String(m.visitante_id || '');
+                    const pl = m.penales_local;
+                    const pv = m.penales_visitante;
+                    if (pl == null || pv == null || Number(pl) === Number(pv)) return null;
+                    return Number(pl) > Number(pv) ? String(m.local_id || '') : String(m.visitante_id || '');
+                  };
+                  const final1 = esPN ? postPartidos.find((m) => String(m.fase || '').toUpperCase() === 'FINAL_PRIMER_ASCENSO' && m.jugado) : null;
+                  const final2 = esPN ? postPartidos.find((m) => String(m.fase || '').toUpperCase() === 'FINAL' && m.jugado) : null;
+                  const asc1Id = final1 ? ganadorDe(final1) : null;
+                  const asc2Id = final2 ? ganadorDe(final2) : null;
+                  return (
+                    <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-3 text-xs">
+                      <div className="space-y-0.5">
+                        <p className="font-bold text-emerald-400">
+                          Llaves · {esPN ? 'Ascenso y Reducido' : 'Playoffs'} · {compNombre}
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          {esPN
+                            ? '1.º A vs 1.º B por el 1.º ascenso · Reducido 2.º–9.º cruzado (+ perdedor Final) por el 2.º ascenso. Todo empate se define por penales.'
+                            : 'Octavos → Cuartos → Semifinal → Final. Todo empate se define por penales.'}
+                        </p>
+                      </div>
+                      {esPN ? (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <div className="rounded-lg border border-emerald-500/35 bg-emerald-950/30 p-2">
+                            <p className="text-[10px] font-bold uppercase text-emerald-300">1.º Ascenso Confirmado</p>
+                            <p className="font-bold text-white">{asc1Id ? clubNombreMap.get(asc1Id) || asc1Id : 'Pendiente'}</p>
+                          </div>
+                          <div className="rounded-lg border border-sky-500/35 bg-sky-950/30 p-2">
+                            <p className="text-[10px] font-bold uppercase text-sky-300">2.º Ascenso Confirmado</p>
+                            <p className="font-bold text-white">{asc2Id ? clubNombreMap.get(asc2Id) || asc2Id : 'Pendiente'}</p>
+                          </div>
+                        </div>
+                      ) : null}
+                      {postPartidos.length === 0 ? (
+                        <p className="text-slate-400">
+                          Aún no hay cruces de eliminación directa generados para {compNombre}.
+                        </p>
+                      ) : (
+                        <div className="space-y-2.5">
+                          {ordenRondas.map((rk) => {
+                            const lista = postPartidos.filter((m) => String(m.fase || '').toUpperCase() === rk);
+                            if (lista.length === 0) return null;
+                            return (
+                              <div key={rk} className="space-y-1">
+                                <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                                  {labelRonda(rk)}
+                                </p>
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                                  {lista.map((m, idx) => {
+                                    const empPend = esEmpateSinPenalesTs(m);
+                                    const gan = ganadorDe(m);
+                                    const locNom = clubNombreMap.get(String(m.local_id || '')) || String(m.local_nombre || 'Local');
+                                    const visNom = clubNombreMap.get(String(m.visitante_id || '')) || String(m.visitante_nombre || 'Visitante');
+                                    return (
+                                      <div
+                                        key={String(m.id || `${rk}-${idx}`)}
+                                        className={`rounded-lg border px-2.5 py-2 flex items-center justify-between gap-2 ${
+                                          empPend ? 'border-amber-400/60 bg-amber-950/20' : 'border-white/10 bg-black/25'
+                                        }`}
+                                      >
+                                        <div className="min-w-0 flex-1 space-y-0.5">
+                                          <p className={`truncate ${gan === String(m.local_id) ? 'text-emerald-300 font-bold' : 'text-white'}`}>{locNom}</p>
+                                          <p className={`truncate ${gan === String(m.visitante_id) ? 'text-emerald-300 font-bold' : 'text-white'}`}>{visNom}</p>
+                                        </div>
+                                        <div className="text-right font-mono shrink-0 tabular-nums">
+                                          {m.jugado ? (
+                                            <>
+                                              <p className="font-bold text-emerald-300">{String(m.goles_local ?? 0)}-{String(m.goles_visitante ?? 0)}</p>
+                                              {m.penales_local != null && m.penales_visitante != null ? (
+                                                <p className="text-[10px] text-amber-300">Pen: {String(m.penales_local)}-{String(m.penales_visitante)}</p>
+                                              ) : empPend ? (
+                                                <p className="text-[10px] text-amber-300 font-sans">Pen. pend.</p>
+                                              ) : null}
+                                            </>
+                                          ) : (
+                                            <span className="text-slate-400">Pend.</span>
+                                          )}
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()
+              ) : compSubTab === 'tabla' ? (
                 <div className="rounded-xl border border-white/10 bg-[#141d2b] p-3 space-y-1.5 text-xs">
                   <p className="font-bold text-emerald-400">
                     Tabla · {competicionSeleccionadaMemo?.nombre || 'Primera División'}
@@ -8487,10 +8619,71 @@ const FASES_POSTEMPORADA_TS = new Set<string>([
   'SEMIFINAL',
 ]);
 
+export function esEmpateSinPenalesTs(p: Record<string, unknown> | null | undefined): boolean {
+  if (!p || !p.jugado) return false;
+  if (!FASES_POSTEMPORADA_TS.has(String(p.fase || '').toUpperCase())) return false;
+  const gl = Number(p.goles_local);
+  const gv = Number(p.goles_visitante);
+  if (!Number.isFinite(gl) || !Number.isFinite(gv) || gl !== gv) return false;
+  const pl = p.penales_local;
+  const pv = p.penales_visitante;
+  if (pl == null || pv == null) return true;
+  if (!Number.isFinite(Number(pl)) || !Number.isFinite(Number(pv))) return true;
+  return Number(pl) === Number(pv);
+}
+
+export function construirCrucesPrimeraNacionalTs(
+  tablaA: Array<{ club_id: string }>,
+  tablaB: Array<{ club_id: string }>
+): { finalPrimerAscenso: [string, string] | null; reducidoPrimeraRonda: Array<[string, string]> } {
+  const finalPrimerAscenso: [string, string] | null =
+    tablaA[0]?.club_id && tablaB[0]?.club_id ? [tablaA[0].club_id, tablaB[0].club_id] : null;
+  const redA = tablaA.slice(1, 9).map((r) => r.club_id).filter(Boolean);
+  const redB = tablaB.slice(1, 9).map((r) => r.club_id).filter(Boolean);
+  const k = Math.min(redA.length, redB.length);
+  const mitad = Math.ceil(k / 2);
+  const reducidoPrimeraRonda: Array<[string, string]> = [];
+  for (let i = 0; i < mitad; i++) {
+    if (redA[i] && redB[k - 1 - i]) reducidoPrimeraRonda.push([redA[i], redB[k - 1 - i]]);
+  }
+  for (let i = 0; i < k - mitad; i++) {
+    if (redB[i] && redA[k - 1 - i]) reducidoPrimeraRonda.push([redB[i], redA[k - 1 - i]]);
+  }
+  return { finalPrimerAscenso, reducidoPrimeraRonda };
+}
+
+export function construirCrucesPlayoffsPrimeraTs(
+  tablaA: Array<{ club_id: string }>,
+  tablaB: Array<{ club_id: string }>,
+  clasificanPorGrupo: number = 8
+): Array<[string, string]> {
+  const gA = tablaA.slice(0, clasificanPorGrupo).map((r) => r.club_id).filter(Boolean);
+  const gB = tablaB.slice(0, clasificanPorGrupo).map((r) => r.club_id).filter(Boolean);
+  const k = Math.min(gA.length, gB.length);
+  const mitad = Math.ceil(k / 2);
+  const pares: Array<[string, string]> = [];
+  for (let i = 0; i < mitad; i++) {
+    if (gA[i] && gB[k - 1 - i]) pares.push([gA[i], gB[k - 1 - i]]);
+  }
+  for (let i = 0; i < k - mitad; i++) {
+    if (gB[i] && gA[k - 1 - i]) pares.push([gB[i], gA[k - 1 - i]]);
+  }
+  return pares;
+}
+
 export function evaluarPostemporadaPendienteTs(params: {
   temporadaActual: number;
   competiciones: Array<{ id: string; nombre?: string; tipo?: string; requiere_postemporada?: boolean; postemporada_generada?: boolean }>;
-  partidos: Array<{ competicion_id?: string; temporada?: number; fase?: string; jugado?: boolean }>;
+  partidos: Array<{
+    competicion_id?: string;
+    temporada?: number;
+    fase?: string;
+    jugado?: boolean;
+    goles_local?: number | null;
+    goles_visitante?: number | null;
+    penales_local?: number | null;
+    penales_visitante?: number | null;
+  }>;
 }): { listoParaCerrar: boolean; motivoBloqueo: string; fasesPendientes: string[] } {
   const temp = Number(params.temporadaActual || 1);
   const fasesPendientes: string[] = [];
@@ -8502,6 +8695,11 @@ export function evaluarPostemporadaPendienteTs(params: {
     const post = delTorneo.filter((p) => FASES_POSTEMPORADA_TS.has(String(p.fase || '').toUpperCase()));
     if (regulares.some((p) => !p.jugado)) {
       fasesPendientes.push(`${comp.nombre || comp.id} (fase regular)`);
+      continue;
+    }
+    const empatesSinPen = post.filter((p) => esEmpateSinPenalesTs(p as unknown as Record<string, unknown>));
+    if (empatesSinPen.length > 0) {
+      fasesPendientes.push(`${comp.nombre || comp.id} (desempate por penales pendiente)`);
       continue;
     }
     const pendientesPost = post.filter((p) => !p.jugado);
