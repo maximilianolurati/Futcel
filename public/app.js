@@ -20837,16 +20837,48 @@ function etiquetaFasePostemporada(fase) {
 
 function esCompeticionPrimeraNacional(compOrId) {
   if (!compOrId) return false;
+  const idStr = typeof compOrId === 'object' ? String(compOrId.id ?? '') : String(compOrId);
+  if (idStr === '7d0d3173-a31e-4367-bc4c-a885ce91c0ef') return true;
   const compObj =
     typeof compOrId === 'object'
       ? compOrId
       : typeof state !== 'undefined' && Array.isArray(state?.competiciones)
-      ? state.competiciones.find((c) => c && String(c.id ?? '') === String(compOrId)) || null
+      ? state.competiciones.find((c) => c && String(c.id ?? '') === idStr) || null
       : null;
   if (!compObj) return false;
+  if (String(compObj.id ?? '') === '7d0d3173-a31e-4367-bc4c-a885ce91c0ef') return true;
   const cod = typeof obtenerCodigoCompeticion === 'function' ? obtenerCodigoCompeticion(compObj) : '';
   if (cod === 'PRIMERA_NACIONAL') return true;
-  return String(compObj.nombre || '').toLowerCase().includes('primera nacional');
+  return String(compObj.nombre || '').toLowerCase().includes('nacional');
+}
+
+function obtenerEtiquetaSubTabLlaves(compOrId) {
+  const compObj =
+    typeof compOrId === 'object'
+      ? compOrId
+      : typeof state !== 'undefined' && Array.isArray(state?.competiciones)
+      ? state.competiciones.find((c) => c && String(c.id ?? '') === String(compOrId ?? '')) || null
+      : null;
+  const idStr = compObj ? String(compObj.id ?? '') : String(compOrId ?? '');
+  const nomLow = String(compObj?.nombre || '').toLowerCase();
+  const cod = compObj && typeof obtenerCodigoCompeticion === 'function' ? obtenerCodigoCompeticion(compObj) : '';
+  if (
+    idStr === '7d0d3173-a31e-4367-bc4c-a885ce91c0ef' ||
+    cod === 'PRIMERA_NACIONAL' ||
+    nomLow.includes('nacional')
+  ) {
+    return 'Reducido';
+  }
+  if (
+    cod === 'TORNEO_APERTURA' ||
+    cod === 'TORNEO_CLAUSURA' ||
+    (typeof esCodigoPrimeraDivision === 'function' && esCodigoPrimeraDivision(cod)) ||
+    nomLow.includes('apertura') ||
+    nomLow.includes('clausura')
+  ) {
+    return 'Play off';
+  }
+  return 'Llaves';
 }
 
 function fasePNConVentajaDeportiva(fase) {
@@ -21116,10 +21148,10 @@ function asegurarDesempatePenalesPartido(p, comp = null, listaPartidos = null) {
 }
 
 function construirCrucesReducidoPrimeraNacional(tablaA = [], tablaB = []) {
-  // Clasifican exactamente del 2.º al 8.º de cada zona (7 cruces a partido único, sin 9.º)
-  const rowsA = (tablaA || []).slice(1, 8).filter((r) => r && r.club_id);
-  const rowsB = (tablaB || []).slice(1, 8).filter((r) => r && r.club_id);
-  const k = Math.min(rowsA.length, rowsB.length);
+  // Corte estricto del 2.º al 8.º de cada zona: índices 1..7 (7 equipos por zona, jamás índice 8 / 9.º)
+  const zonaA = (tablaA || []).slice(1, 8).filter((r) => r && r.club_id);
+  const zonaB = (tablaB || []).slice(1, 8).filter((r) => r && r.club_id);
+  const k = Math.min(7, zonaA.length, zonaB.length);
   if (k <= 0) return [];
   const lista = [];
   const metricas = (r) => ({
@@ -21127,9 +21159,10 @@ function construirCrucesReducidoPrimeraNacional(tablaA = [], tablaB = []) {
     dg: Number(r?.gf || 0) - Number(r?.gc || 0),
     gf: Number(r?.gf || 0),
   });
+  // Exactamente 7 cruces únicos: A[0]vB[6], A[1]vB[5], A[2]vB[4], A[3]vB[3], A[4]vB[2], A[5]vB[1], A[6]vB[0]
   for (let i = 0; i < k; i++) {
-    const rA = rowsA[i];
-    const rB = rowsB[k - 1 - i];
+    const rA = zonaA[i];
+    const rB = zonaB[k - 1 - i];
     if (!rA?.club_id || !rB?.club_id || rA.club_id === rB.club_id) continue;
     const posA = i + 2;
     const posB = (k - 1 - i) + 2;
@@ -21139,7 +21172,7 @@ function construirCrucesReducidoPrimeraNacional(tablaA = [], tablaB = []) {
       locId = rB.club_id;
       visId = rA.club_id;
     } else if (posA === posB) {
-      // Desempate de localía entre los dos 5.º: pts, dg, gf
+      // 5.º A vs 5.º B: local el de mejor campaña (puntos, DG, GF)
       const mA = metricas(rA);
       const mB = metricas(rB);
       if (mB.pts > mA.pts || (mB.pts === mA.pts && (mB.dg > mA.dg || (mB.dg === mA.dg && mB.gf > mA.gf)))) {
@@ -21503,8 +21536,15 @@ async function generarOCorregirLlavesPostemporada(opciones = {}) {
       const yaFinRed = partsComp.filter((p) => p.fase === 'FINAL_REDUCIDO');
       const yaFinLegacy = partsComp.filter((p) => p.fase === 'FINAL');
 
-      // Reemplazar automáticamente los 8 cruces viejos (2.º–9.º) sin jugar por los 7 reglamentarios (2.º–8.º)
-      if (yaOct.length >= 8 && yaOct.every((p) => !p.jugado)) {
+      // Reemplazar automáticamente OCTAVOS viejos sin jugar (8 filas o con cualquier equipo en puesto >= 9) por los 7 reglamentarios (2.º–8.º)
+      const idsFueraDel8PN = new Set([
+        ...(gA || []).slice(8).map((r) => String(r?.club_id ?? '')),
+        ...(gB || []).slice(8).map((r) => String(r?.club_id ?? '')),
+      ].filter(Boolean));
+      const octTieneFueraDel8 = yaOct.some(
+        (p) => idsFueraDel8PN.has(String(p.local_id ?? '')) || idsFueraDel8PN.has(String(p.visitante_id ?? ''))
+      );
+      if (yaOct.length > 0 && yaOct.every((p) => !p.jugado) && (yaOct.length >= 8 || octTieneFueraDel8)) {
         const idsViejos = yaOct.map((p) => p.id).filter(Boolean);
         const setViejos = new Set(idsViejos.map(String));
         if (idsViejos.length > 0) {
@@ -49119,7 +49159,7 @@ function renderCompeticiones() {
   const comp = compsUnicas.find((c) => c.id === state.competicionActivaId) || compsUnicas[0];
   if (!comp) return;
   const compTitulo = obtenerNombreCompeticion(comp);
-  const subTab = ['tabla', 'fixture', 'pretemporada', 'estadisticas', 'salon_fama', 'selecciones', 'ligas_mundo'].includes(state.compSubTab)
+  const subTab = ['tabla', 'llaves', 'fixture', 'pretemporada', 'estadisticas', 'salon_fama', 'selecciones', 'ligas_mundo'].includes(state.compSubTab)
     ? state.compSubTab
     : 'tabla';
 
@@ -49438,15 +49478,18 @@ function renderCompeticiones() {
       .filter(Boolean)
       .join('');
 
+    const tituloBloqueLl = obtenerEtiquetaSubTabLlaves(comp);
     return `
       <div class="p-4 sm:p-5 rounded-2xl bg-surface border border-white/10 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h3 class="font-display text-xl font-bold text-white">Llaves / Playoffs y Ascenso</h3>
+            <h3 class="font-display text-xl font-bold text-white">${esc(tituloBloqueLl)}</h3>
             <p class="text-[11px] text-slate-400">${
               esPrimeraNacional
-                ? '1.º A vs 1.º B por el 1.º ascenso · Reducido 2.º–9.º cruzado (+ perdedor de la Final) por el 2.º ascenso. Todo empate se define por penales.'
-                : 'Eliminación directa: mejor ubicado local salvo la Final (estadio neutral). Todo empate se define por penales.'
+                ? '1.º A vs 1.º B en estadio neutral por el 1.º ascenso (penales) · Reducido 2.º–8.º (7 cruces, ventaja deportiva en 1.ª Fase, Cuartos y Semis; Final ida y vuelta con penales).'
+                : tituloBloqueLl === 'Play off'
+                ? 'Eliminación directa: mejor ubicado local salvo la Final (estadio neutral). Todo empate se define por penales.'
+                : 'Eliminación directa: todo empate se define por penales.'
             }</p>
           </div>
           ${
@@ -49683,13 +49726,13 @@ function renderCompeticiones() {
   } else if (subTab === 'llaves') {
     const partidosCompLl = obtenerPartidosComp();
     const { enVivoSinFin, liveIdsComp, minVivoComp } = obtenerContextoVivoComp();
-    cuerpoSubTab = renderBloqueLlavesTorneoHTML({
+    cuerpoSubTab = `<div id="comp-subtab-llaves-slot">${renderBloqueLlavesTorneoHTML({
       partidosLl: partidosCompLl,
       enVivoSinFinLl: enVivoSinFin,
       liveIdsLl: liveIdsComp,
       minVivoLl: minVivoComp,
       mostrarBotonActualizar: true,
-    });
+    })}</div>`;
   } else if (subTab === 'tabla') {
     const parts = primeraModo === 'zonas' && comp.formato === 'GRUPOS_Y_ELIMINATORIA' ? obtenerPartsComp() : [];
     const partidosComp = obtenerPartidosComp();
@@ -49941,17 +49984,6 @@ function renderCompeticiones() {
           : ''
       }
       ${contenidoPrincipal}
-      ${
-        partidosElim.length > 0
-          ? renderBloqueLlavesTorneoHTML({
-              partidosLl: partidosElim,
-              enVivoSinFinLl: enVivoSinFin,
-              liveIdsLl: liveIdsComp,
-              minVivoLl: minVivoComp,
-              mostrarBotonActualizar: false,
-            })
-          : ''
-      }
     `;
   } else if (subTab === 'fixture') {
     const partidosComp = obtenerPartidosComp();
@@ -51158,7 +51190,7 @@ function renderCompeticiones() {
           : `<div class="grid grid-cols-5 gap-1 p-1 rounded-xl bg-surface border border-white/10">
               ${[
                 { k: 'tabla', lbl: 'Tabla' },
-                { k: 'llaves', lbl: 'Llaves' },
+                { k: 'llaves', lbl: obtenerEtiquetaSubTabLlaves(comp) },
                 { k: 'fixture', lbl: 'Fixture' },
                 { k: 'estadisticas', lbl: 'Estadíst.' },
                 { k: 'salon_fama', lbl: 'Palmarés' },
@@ -57154,12 +57186,19 @@ function montarPanelLlavesTorneo() {
     return null;
   }
 
-  const contenedorPrincipal =
-    (contViewComp && !contViewComp.classList.contains('hidden') ? contViewComp : null) ||
-    document.querySelector('[data-view="competiciones"]:not(.hidden)') ||
-    document.querySelector('#view-torneos:not(.hidden)') ||
-    (esVisible(contViewComp) ? contViewComp : null);
-  if (!contenedorPrincipal) return null;
+  // Renderizar EXCLUSIVAMENTE cuando esté activa la sub-pestaña de llaves/Play off/Reducido
+  const subTabActiva = String(state.compSubTab || 'tabla').toLowerCase();
+  if (subTabActiva !== 'llaves') {
+    if (previo) previo.remove();
+    return null;
+  }
+
+  const slotLlaves = document.getElementById('comp-subtab-llaves-slot');
+  const contenedorDestino = slotLlaves || null;
+  if (!contenedorDestino) {
+    if (previo) previo.remove();
+    return null;
+  }
 
   const compId = String(state.competicionActivaId || state.torneoActivoId || state.compActiva || '').trim();
   const todosPartidos = Array.isArray(state.partidos) ? state.partidos : [];
@@ -57198,7 +57237,101 @@ function montarPanelLlavesTorneo() {
     typeof obtenerCodigoCompeticion === 'function' && compObj
       ? obtenerCodigoCompeticion(compObj)
       : '';
-  const esPN = codComp === 'PRIMERA_NACIONAL' || compNombre.toLowerCase().includes('nacional');
+  const esPN =
+    compId === '7d0d3173-a31e-4367-bc4c-a885ce91c0ef' ||
+    codComp === 'PRIMERA_NACIONAL' ||
+    compNombre.toLowerCase().includes('nacional');
+  const tituloPestanaLl =
+    typeof obtenerEtiquetaSubTabLlaves === 'function'
+      ? obtenerEtiquetaSubTabLlaves(compObj || compId)
+      : esPN
+      ? 'Reducido'
+      : codComp === 'TORNEO_APERTURA' || codComp === 'TORNEO_CLAUSURA'
+      ? 'Play off'
+      : 'Llaves';
+
+  // Calcular tablas de Primera Nacional para corte estricto 2.º–8.º y semillas
+  let tablasPN = null;
+  if (esPN && compObj && typeof calcularTablaDesdePartidos === 'function') {
+    try {
+      const tempNum = Number(state.sala?.temporada_actual || 1);
+      const gA = calcularTablaDesdePartidos(compObj.id, 'A', { temporada: tempNum, partidos: state.partidos, participantes: state.participantes, competiciones: state.competiciones, ignorarCorteVivo: true });
+      const gB = calcularTablaDesdePartidos(compObj.id, 'B', { temporada: tempNum, partidos: state.partidos, participantes: state.participantes, competiciones: state.competiciones, ignorarCorteVivo: true });
+      tablasPN = { gA, gB, tempNum };
+    } catch {
+      tablasPN = null;
+    }
+  }
+
+  // En OCTAVOS de Primera Nacional: si por caché quedaron 8 filas sin jugar o algún equipo en puesto >= 9,
+  // descartarlo de la vista y regenerar los 7 cruces reglamentarios (DELETE puntual + INSERT con returning: 'minimal')
+  if (esPN && tablasPN) {
+    const octRows = eliminatorios.filter((m) => String(m.fase || '').trim().toUpperCase() === 'OCTAVOS');
+    const idsFueraDel8 = new Set([
+      ...(tablasPN.gA || []).slice(8).map((r) => String(r?.club_id ?? '')),
+      ...(tablasPN.gB || []).slice(8).map((r) => String(r?.club_id ?? '')),
+    ].filter(Boolean));
+    const octTodosSinJugar = octRows.length > 0 && octRows.every((m) => !m.jugado);
+    const octConNovenaPos = octRows.some(
+      (m) => idsFueraDel8.has(String(m.local_id ?? '')) || idsFueraDel8.has(String(m.visitante_id ?? ''))
+    );
+    if (octTodosSinJugar && (octRows.length >= 8 || octConNovenaPos)) {
+      const cruces7Ids =
+        typeof construirCrucesReducidoPrimeraNacional === 'function'
+          ? construirCrucesReducidoPrimeraNacional(tablasPN.gA, tablasPN.gB)
+          : [];
+      const jornadaRef = Math.min(...octRows.map((m) => Number(m.jornada || 1)));
+      const octFiltrados = [];
+      for (let i = 0; i + 1 < cruces7Ids.length; i += 2) {
+        octFiltrados.push({
+          id: `pn-oct-clean-${i}`,
+          competicion_id: compId,
+          temporada: tablasPN.tempNum,
+          jornada: jornadaRef,
+          fase: 'OCTAVOS',
+          local_id: cruces7Ids[i],
+          visitante_id: cruces7Ids[i + 1],
+          goles_local: null,
+          goles_visitante: null,
+          penales_local: null,
+          penales_visitante: null,
+          jugado: false,
+        });
+      }
+      if (octFiltrados.length === 7) {
+        eliminatorios = [
+          ...eliminatorios.filter((m) => String(m.fase || '').trim().toUpperCase() !== 'OCTAVOS'),
+          ...octFiltrados,
+        ];
+      } else {
+        eliminatorios = eliminatorios.filter(
+          (m) =>
+            String(m.fase || '').trim().toUpperCase() !== 'OCTAVOS' ||
+            (!idsFueraDel8.has(String(m.local_id ?? '')) && !idsFueraDel8.has(String(m.visitante_id ?? '')))
+        );
+      }
+
+      // Disparar reparación persistida en Supabase (una sola vez por sala/temporada/comp)
+      const repairKey = `${state.sala?.id || ''}|${tablasPN.tempNum}|${compId}`;
+      if (typeof generarOCorregirLlavesPostemporada === 'function' && !state.simulandoFecha) {
+        const g = typeof window !== 'undefined' ? window : globalThis;
+        if (!g._pnOctRepairKeys) g._pnOctRepairKeys = new Set();
+        if (!g._pnOctRepairKeys.has(repairKey)) {
+          g._pnOctRepairKeys.add(repairKey);
+          Promise.resolve()
+            .then(() => generarOCorregirLlavesPostemporada({ abrirVista: false, compPreferidaId: compId }))
+            .then((res) => {
+              if (res && (res.reemplazados > 0 || res.creados > 0)) {
+                if (typeof programarRenderCompeticiones === 'function') programarRenderCompeticiones();
+              }
+            })
+            .catch(() => {
+              g._pnOctRepairKeys.delete(repairKey);
+            });
+        }
+      }
+    }
+  }
 
   const clubPorId = new Map(
     (Array.isArray(state.clubes) ? state.clubes : [])
@@ -57268,14 +57401,11 @@ function montarPanelLlavesTorneo() {
   const ordenFases = [...ordenCanonico.filter((k) => fasesMap.has(k)), ...restantes];
 
   const seedMapPN = (() => {
-    if (!esPN || !compObj || typeof calcularTablaDesdePartidos !== 'function' || typeof construirRankingSemillasPN !== 'function') return null;
+    if (!esPN || !tablasPN || typeof construirRankingSemillasPN !== 'function') return null;
     try {
-      const tempNum = Number(state.sala?.temporada_actual || 1);
-      const gA = calcularTablaDesdePartidos(compObj.id, 'A', { temporada: tempNum, partidos: state.partidos, participantes: state.participantes, competiciones: state.competiciones, ignorarCorteVivo: true });
-      const gB = calcularTablaDesdePartidos(compObj.id, 'B', { temporada: tempNum, partidos: state.partidos, participantes: state.participantes, competiciones: state.competiciones, ignorarCorteVivo: true });
       const f1 = eliminatorios.find((m) => String(m.fase || '').toUpperCase() === 'FINAL_PRIMER_ASCENSO' && m.jugado);
       const perdId = f1 && typeof perdedorPartido === 'function' ? perdedorPartido(f1) : (state.sala?.config_competiciones?.pn_perdedor_final_id || null);
-      return construirRankingSemillasPN(gA, gB, perdId).seedMap;
+      return construirRankingSemillasPN(tablasPN.gA, tablasPN.gB, perdId).seedMap;
     } catch {
       return null;
     }
@@ -57509,15 +57639,18 @@ function montarPanelLlavesTorneo() {
     .filter(Boolean)
     .join('');
 
-  const section = previo || document.createElement('section');
+  const section = document.createElement('section');
   section.id = PANEL_ID;
-  section.className = 'mb-4 p-4 sm:p-5 rounded-2xl bg-surface border border-emerald-500/25 space-y-4';
+  section.className = 'p-4 sm:p-5 rounded-2xl bg-surface border border-emerald-500/25 space-y-4';
   section.innerHTML = `
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h3 class="font-display text-lg sm:text-xl font-bold text-white">Llaves / Playoffs y Ascenso · ${safeEsc(compNombre)}</h3>
+        <h3 class="font-display text-lg sm:text-xl font-bold text-white">${safeEsc(tituloPestanaLl)} · ${safeEsc(compNombre)}</h3>
         <p class="text-[11px] text-slate-400">${totalSeries} serie(s) (${eliminatorios.length} partido(s)) en ${safeEsc(compNombre)}.</p>
       </div>
+      <button id="btn-generar-llaves-torneos" type="button" class="min-h-[38px] px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold shrink-0">
+        Generar / Actualizar ${safeEsc(tituloPestanaLl)}
+      </button>
     </div>
     <div class="space-y-3">${rondasHtml}</div>
   `;
@@ -57531,9 +57664,26 @@ function montarPanelLlavesTorneo() {
     });
   }
 
-  if (contenedorPrincipal.firstElementChild !== section) {
-    contenedorPrincipal.prepend(section);
+  const btnGen = section.querySelector('#btn-generar-llaves-torneos');
+  if (btnGen && typeof generarOCorregirLlavesPostemporada === 'function') {
+    btnGen.onclick = async () => {
+      btnGen.disabled = true;
+      btnGen.textContent = 'Actualizando...';
+      try {
+        await generarOCorregirLlavesPostemporada({ abrirVista: true, compPreferidaId: compId });
+      } catch (err) {
+        console.warn('Error generando llaves:', err);
+      }
+      if (typeof programarRenderCompeticiones === 'function') programarRenderCompeticiones();
+    };
   }
+
+  if (previo && previo.parentNode && previo.parentNode !== contenedorDestino) {
+    previo.remove();
+  }
+  // Reemplazar exclusivamente el contenido dentro de la sub-pestaña de llaves
+  contenedorDestino.innerHTML = '';
+  contenedorDestino.appendChild(section);
   return section;
 }
 if (typeof window !== 'undefined') {
