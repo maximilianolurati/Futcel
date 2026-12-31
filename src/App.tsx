@@ -2477,9 +2477,18 @@ export interface RecordCortoSalonFama {
   detalle: string;
 }
 
+export interface PalmaresCompeticionEntrada {
+  temporada: number;
+  campeon_nombre: string;
+  campeon_escudo: string;
+  subcampeon_nombre: string;
+  subcampeon_escudo: string;
+}
+
 export interface SalonFamaCompacto {
   version: 2;
   podios_argentinos: PodioArgentinoCompacto[];
+  por_competicion?: Record<string, PalmaresCompeticionEntrada[]>;
   historial_puntos_primera: Record<string, TuplaHistorialPrimera[]>;
   records_historicos: {
     goles: TuplaRecordHistorico[];
@@ -2492,6 +2501,41 @@ export interface SalonFamaCompacto {
     max_puntos_temp: RecordCortoSalonFama | null;
     max_goleador_temp: RecordCortoSalonFama | null;
   };
+}
+
+export function normalizarPorCompeticionSalonFamaTs(
+  rawPorComp: unknown
+): Record<string, PalmaresCompeticionEntrada[]> {
+  const out: Record<string, PalmaresCompeticionEntrada[]> = {};
+  if (!rawPorComp || typeof rawPorComp !== 'object') return out;
+  for (const [compIdRaw, arr] of Object.entries(rawPorComp as Record<string, unknown>)) {
+    const compId = String(compIdRaw || '').trim();
+    if (!compId || !Array.isArray(arr)) continue;
+    const porTemp = new Map<number, PalmaresCompeticionEntrada>();
+    for (const item of arr) {
+      if (!item || typeof item !== 'object') continue;
+      const e = item as Record<string, unknown>;
+      const temporada = Math.max(1, Math.round(Number(e.temporada || 0)));
+      const campeon_nombre = String(e.campeon_nombre || e.campeon || '').trim();
+      const subcampeon_nombre = String(e.subcampeon_nombre || e.subcampeon || '').trim();
+      if (!temporada || (!campeon_nombre && !subcampeon_nombre)) continue;
+      const limpiarEscudo = (v: unknown): string => {
+        const s = String(v || '').trim();
+        return s && !s.startsWith('data:') ? s.slice(0, 320) : '';
+      };
+      porTemp.set(temporada, {
+        temporada,
+        campeon_nombre,
+        campeon_escudo: limpiarEscudo(e.campeon_escudo),
+        subcampeon_nombre,
+        subcampeon_escudo: limpiarEscudo(e.subcampeon_escudo),
+      });
+    }
+    if (porTemp.size > 0) {
+      out[compId] = Array.from(porTemp.values()).sort((a, b) => b.temporada - a.temporada);
+    }
+  }
+  return out;
 }
 
 const MAX_RECORDS_HISTORICOS_TOP = 10;
@@ -2725,6 +2769,7 @@ export function normalizarYMigrarSalonFamaCompacto(rawSf: unknown): SalonFamaCom
   return {
     version: 2,
     podios_argentinos: deduplicarPodiosArgentinos(podiosSeed),
+    por_competicion: normalizarPorCompeticionSalonFamaTs(raw.por_competicion),
     historial_puntos_primera: normalizarTuplasHistorialPrimera(raw.historial_puntos_primera),
     records_historicos: {
       goles: compactarTop10TuplasRecord(golesSeed),
@@ -3818,6 +3863,7 @@ export function calcularSaltoCalendarioSeguro(params: {
 }
 
 export const PRESENCIA_COOLDOWN_MS = 10 * 60 * 1000;
+export const ULTIMA_CONEXION_COOLDOWN_MS = 120000;
 
 export interface PresenciaUsuarioRegistro {
   ultima_conexion_iso: string;
@@ -3829,6 +3875,7 @@ export interface FilaActividadAdmin {
   usuario_id: string;
   email?: string;
   club_nombre?: string;
+  estadio_config?: { ultima_conexion_utc?: string | null } | null;
   presencia?: PresenciaUsuarioRegistro | null;
 }
 
@@ -3843,6 +3890,24 @@ export function formatearFechaHoraGmt3(iso?: string | null): string {
   if (!Number.isFinite(ts)) return 'Sin registro';
   const ar = new Date(ts - 3 * 3600000);
   return `${String(ar.getUTCDate()).padStart(2, '0')}/${String(ar.getUTCMonth() + 1).padStart(2, '0')} ${String(ar.getUTCHours()).padStart(2, '0')}:${String(ar.getUTCMinutes()).padStart(2, '0')} hs`;
+}
+
+export function formatearUltimaConexionGmt3(
+  iso?: string | null,
+  ahoraMs: number = Date.now()
+): string {
+  if (!iso) return 'Sin registro';
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return 'Sin registro';
+  const ar = new Date(ts - 3 * 3600000);
+  const arHoy = new Date((Number.isFinite(ahoraMs) ? ahoraMs : Date.now()) - 3 * 3600000);
+  const hhmm = `${String(ar.getUTCHours()).padStart(2, '0')}:${String(ar.getUTCMinutes()).padStart(2, '0')}`;
+  const mismoDia =
+    ar.getUTCFullYear() === arHoy.getUTCFullYear() &&
+    ar.getUTCMonth() === arHoy.getUTCMonth() &&
+    ar.getUTCDate() === arHoy.getUTCDate();
+  if (mismoDia) return `Hoy ${hhmm}`;
+  return `${String(ar.getUTCDate()).padStart(2, '0')}/${String(ar.getUTCMonth() + 1).padStart(2, '0')} ${hhmm}`;
 }
 
 export function debeActualizarPresenciaUsuario(
@@ -3944,7 +4009,13 @@ export function PanelActividadAdmin({
                   <span className="text-slate-400"> · {f.email || f.usuario_id}</span>
                 </div>
                 <div className="text-right text-slate-300 shrink-0">
-                  <span>Última conexión (GMT-3): {formatearFechaHoraGmt3(f.presencia?.ultima_conexion_iso)}</span>
+                  <span>
+                    Última conexión (GMT-3):{' '}
+                    {formatearUltimaConexionGmt3(
+                      f.estadio_config?.ultima_conexion_utc || f.presencia?.ultima_conexion_iso,
+                      ahoraMs
+                    )}
+                  </span>
                   <span className="text-slate-600 mx-1.5">|</span>
                   <span className="text-amber-300 font-semibold">Ingresos hoy: {ingHoy}</span>
                 </div>
@@ -5388,6 +5459,7 @@ export default function App({
   const [compSubTab, setCompSubTab] = useState<'tabla' | 'fixture' | 'estadisticas' | 'salon_fama'>('tabla');
   const [compStatsSubTab, setCompStatsSubTab] = useState<'goleadores' | 'asistencias' | 'mvp' | 'valoracion' | 'tarjetas'>('goleadores');
   const [hallSubTab, setHallSubTab] = useState<'podios' | 'historial_primera' | 'records'>('podios');
+  const [hallPalmaresCompId, setHallPalmaresCompId] = useState<string>('');
   const [histPrimeraTempSel, setHistPrimeraTempSel] = useState<string>('ACUMULADO');
   const [competicionActivaId, setCompeticionActivaId] = useState<string>('');
   const [inicioSubtab, setInicioSubtab] = useState<'resumen' | 'pretemporada_vivo' | 'correos_dt'>('resumen');
@@ -6425,8 +6497,17 @@ export default function App({
                   jornadasRestantesLiga: Number(inicioExtra?.jornadas_restantes_liga ?? 99),
                   jornadasRestantesApertura: Number(inicioExtra?.jornadas_restantes_apertura ?? 99),
                   miniPretemporadaHecha: Boolean(inicioExtra?.mini_pretemporada_hecha),
+                  ligaOficialIniciada: Boolean(inicioExtra?.liga_oficial_iniciada),
+                  postemporadaPendiente: Boolean(inicioExtra?.postemporada_pendiente),
+                  quedanCuposPorElegir: !inscripcionPreActiva || Boolean(inicioExtra?.quedan_cupos_pretemporada),
                 });
                 if (!ventPre.activa) return null;
+                const opcionSelObj =
+                  OPCIONES_INSCRIPCION_PRETEMPORADA.find((o) => o.key === inscripcionPreActiva) ||
+                  OPCIONES_INSCRIPCION_PRETEMPORADA[0];
+                const cuadroPremios = calcularCuadroPremiosPretemporadaTs(opcionSelObj);
+                const fmtDineroPre = (n: number) =>
+                  `$${Math.round(Number(n || 0)).toLocaleString('es-AR')}`;
                 return (
                   <div className="mx-4 rounded-2xl border border-amber-500/35 bg-[#141d2b] p-4 space-y-2.5">
                     <div className="flex items-start justify-between gap-2">
@@ -6447,24 +6528,59 @@ export default function App({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                       {OPCIONES_INSCRIPCION_PRETEMPORADA.map((op) => {
                         const sel = inscripcionPreActiva === op.key;
+                        const prOp = calcularCuadroPremiosPretemporadaTs(op);
                         return (
                           <button
                             key={op.key}
                             type="button"
                             onClick={() => setInscripcionPreActiva(op.key)}
-                            className={`min-h-[40px] rounded-xl border px-3 text-left text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
+                            className={`min-h-[44px] rounded-xl border px-3 py-1.5 text-left text-xs font-semibold flex items-center justify-between gap-2 transition-colors ${
                               sel
                                 ? 'bg-emerald-600/25 border-emerald-400 text-emerald-100'
                                 : 'bg-black/25 hover:bg-white/5 border-white/10 text-slate-200'
                             }`}
                           >
-                            <span className="truncate">{op.nombre}</span>
+                            <div className="min-w-0">
+                              <p className="truncate">{op.nombre}</p>
+                              <p className="text-[10px] font-normal text-amber-300/90 tabular-nums">
+                                {op.tipo === 'AMISTOSOS'
+                                  ? `Por partido: ${fmtDineroPre(prOp.por_partido)}`
+                                  : `Campeón: ${fmtDineroPre(prOp.campeon)} · Sub: ${fmtDineroPre(prOp.subcampeon)}`}
+                              </p>
+                            </div>
                             <span className="font-mono text-[10px] text-slate-400 shrink-0">
                               {op.tipo === 'AMISTOSOS' ? 'Ajuste' : 'Copa'}
                             </span>
                           </button>
                         );
                       })}
+                    </div>
+                    <div className="rounded-xl border border-amber-500/25 bg-black/25 p-2.5 text-[11px] tabular-nums space-y-1">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-amber-300">
+                        Premios y bonos · {opcionSelObj.nombre}
+                      </p>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 text-slate-200">
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">Campeón</span>
+                          <strong className="text-emerald-300">{fmtDineroPre(cuadroPremios.campeon)}</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">Subcampeón</span>
+                          <strong className="text-white">{fmtDineroPre(cuadroPremios.subcampeon)}</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">Semifinalistas</span>
+                          <strong className="text-white">{fmtDineroPre(cuadroPremios.semifinalista)}</strong>
+                        </div>
+                        <div>
+                          <span className="text-slate-400 block text-[10px]">Por partido jugado</span>
+                          <strong className="text-sky-300">{fmtDineroPre(cuadroPremios.por_partido)}</strong>
+                        </div>
+                      </div>
+                      <p className="text-[10px] text-slate-400">
+                        Cachet base: {fmtDineroPre(cuadroPremios.cachet_base)} · Bono por victoria:{' '}
+                        {fmtDineroPre(cuadroPremios.victoria_bonus)}. Se acredita al cierre en la caja del club con comprobante en Correos DT.
+                      </p>
                     </div>
                   </div>
                 );
@@ -7619,27 +7735,132 @@ export default function App({
                   </div>
 
                   {hallSubTab === 'podios' ? (
-                    <div className="space-y-1.5">
-                      {(salonFamaCompactoMemo?.podios_argentinos || []).length === 0 ? (
-                        <p className="text-slate-400">Aún no hay podios argentinos registrados.</p>
-                      ) : (
-                        (salonFamaCompactoMemo?.podios_argentinos || []).map((p, idx) => (
-                          <div key={`${p.temporada}-${p.competicion}-${idx}`} className="border-b border-white/5 py-1.5 space-y-0.5 tabular-nums">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-white truncate">
-                                <strong className="text-amber-300">T{p.temporada}</strong> · {p.competicion}
+                    <div className="space-y-3">
+                      {(() => {
+                        const porComp = salonFamaCompactoMemo?.por_competicion || {};
+                        const idsComp = Array.from(
+                          new Set([
+                            ...Object.keys(porComp),
+                            ...competicionesDisponiblesMemo.map((c) => c.id),
+                          ])
+                        ).filter(Boolean);
+                        const compSelId =
+                          hallPalmaresCompId && idsComp.includes(hallPalmaresCompId)
+                            ? hallPalmaresCompId
+                            : idsComp[0] || '';
+                        const listaPalmares = (compSelId ? porComp[compSelId] || [] : [])
+                          .slice()
+                          .sort((a, b) => Number(b.temporada || 0) - Number(a.temporada || 0));
+                        const nombreCompSel = (id: string) =>
+                          competicionesDisponiblesMemo.find((c) => c.id === id)?.nombre || id;
+                        const resolverEscudoPorNombre = (nombre: string, fallback: string) => {
+                          if (fallback && !fallback.startsWith('data:')) return fallback;
+                          const clubesArr = Array.isArray(inicioDatos?.clubes)
+                            ? (inicioDatos.clubes as Array<Record<string, unknown>>)
+                            : [];
+                          const hit = clubesArr.find(
+                            (cl) =>
+                              String(cl?.nombre || '').trim().toLowerCase() ===
+                              String(nombre || '').trim().toLowerCase()
+                          );
+                          return String(hit?.escudo_base64 || hit?.escudo_url || fallback || '');
+                        };
+                        return (
+                          <div className="rounded-xl border border-amber-500/25 bg-black/25 p-2.5 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+                                Palmarés por competición
                               </span>
-                              <span className="font-bold text-emerald-300 shrink-0">{p.campeon || '—'}</span>
+                              {idsComp.length > 0 ? (
+                                <select
+                                  value={compSelId}
+                                  onChange={(e) => setHallPalmaresCompId(e.target.value)}
+                                  className="min-h-[32px] rounded-lg border border-white/15 bg-[#0f1724] px-2 text-[11px] text-white"
+                                >
+                                  {idsComp.map((id) => (
+                                    <option key={id} value={id}>
+                                      {nombreCompSel(id)}
+                                    </option>
+                                  ))}
+                                </select>
+                              ) : null}
                             </div>
-                            <p className="text-[11px] text-slate-400">
-                              {p.subcampeon ? `Sub: ${p.subcampeon}` : ''}
-                              {p.tercero ? ` · 3°: ${p.tercero}` : ''}
-                              {p.goleador ? ` · Gol: ${p.goleador}` : ''}
-                              {p.mvp ? ` · MVP: ${p.mvp}` : ''}
-                            </p>
+                            {listaPalmares.length === 0 ? (
+                              <p className="text-[11px] text-slate-400">
+                                Aún no hay campeones registrados para esta competición.
+                              </p>
+                            ) : (
+                              <div className="space-y-1.5 tabular-nums">
+                                {listaPalmares.map((row) => {
+                                  const escCamp = resolverEscudoPorNombre(
+                                    row.campeon_nombre,
+                                    row.campeon_escudo
+                                  );
+                                  const escSub = resolverEscudoPorNombre(
+                                    row.subcampeon_nombre,
+                                    row.subcampeon_escudo
+                                  );
+                                  return (
+                                    <div
+                                      key={`${compSelId}-${row.temporada}`}
+                                      className="grid grid-cols-[54px_1fr_1fr] items-center gap-2 border-b border-white/5 py-1.5 text-[11px]"
+                                    >
+                                      <span className="font-bold text-amber-300">
+                                        T{row.temporada}
+                                      </span>
+                                      <span className="flex items-center gap-1.5 min-w-0 text-emerald-300 font-semibold">
+                                        {escCamp ? (
+                                          <img
+                                            src={escCamp}
+                                            alt=""
+                                            className="w-4 h-4 object-contain shrink-0"
+                                          />
+                                        ) : null}
+                                        <span className="truncate">{row.campeon_nombre || '—'}</span>
+                                      </span>
+                                      <span className="flex items-center gap-1.5 min-w-0 text-slate-300">
+                                        {escSub ? (
+                                          <img
+                                            src={escSub}
+                                            alt=""
+                                            className="w-4 h-4 object-contain shrink-0"
+                                          />
+                                        ) : null}
+                                        <span className="truncate">
+                                          {row.subcampeon_nombre || '—'}
+                                        </span>
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            )}
                           </div>
-                        ))
-                      )}
+                        );
+                      })()}
+
+                      <div className="space-y-1.5">
+                        {(salonFamaCompactoMemo?.podios_argentinos || []).length === 0 ? (
+                          <p className="text-slate-400">Aún no hay podios argentinos registrados.</p>
+                        ) : (
+                          (salonFamaCompactoMemo?.podios_argentinos || []).map((p, idx) => (
+                            <div key={`${p.temporada}-${p.competicion}-${idx}`} className="border-b border-white/5 py-1.5 space-y-0.5 tabular-nums">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-white truncate">
+                                  <strong className="text-amber-300">T{p.temporada}</strong> · {p.competicion}
+                                </span>
+                                <span className="font-bold text-emerald-300 shrink-0">{p.campeon || '—'}</span>
+                              </div>
+                              <p className="text-[11px] text-slate-400">
+                                {p.subcampeon ? `Sub: ${p.subcampeon}` : ''}
+                                {p.tercero ? ` · 3°: ${p.tercero}` : ''}
+                                {p.goleador ? ` · Gol: ${p.goleador}` : ''}
+                                {p.mvp ? ` · MVP: ${p.mvp}` : ''}
+                              </p>
+                            </div>
+                          ))
+                        )}
+                      </div>
                     </div>
                   ) : hallSubTab === 'historial_primera' ? (
                     <div className="space-y-2">
@@ -8250,21 +8471,198 @@ export const OPCIONES_INSCRIPCION_PRETEMPORADA: OpcionInscripcionPretemporada[] 
   { key: 'SOLO_AMISTOSOS', nombre: 'Solo amistosos de ajuste', tipo: 'AMISTOSOS' },
 ];
 
+export type FasePostemporada = 'PLAYOFF' | 'REDUCIDO' | 'ASCENSO' | 'FINAL';
+
+const FASES_POSTEMPORADA_TS = new Set<string>([
+  'PLAYOFF',
+  'REDUCIDO',
+  'ASCENSO',
+  'PROMOCION',
+  'FINAL',
+  'FINAL_PRIMER_ASCENSO',
+  'REPECHAJE',
+  'DIECISEISAVOS',
+  'OCTAVOS',
+  'CUARTOS',
+  'SEMIFINAL',
+]);
+
+export function evaluarPostemporadaPendienteTs(params: {
+  temporadaActual: number;
+  competiciones: Array<{ id: string; nombre?: string; tipo?: string; requiere_postemporada?: boolean; postemporada_generada?: boolean }>;
+  partidos: Array<{ competicion_id?: string; temporada?: number; fase?: string; jugado?: boolean }>;
+}): { listoParaCerrar: boolean; motivoBloqueo: string; fasesPendientes: string[] } {
+  const temp = Number(params.temporadaActual || 1);
+  const fasesPendientes: string[] = [];
+  for (const comp of params.competiciones || []) {
+    const delTorneo = (params.partidos || []).filter(
+      (p) => p.competicion_id === comp.id && Number(p.temporada || 1) === temp
+    );
+    const regulares = delTorneo.filter((p) => !FASES_POSTEMPORADA_TS.has(String(p.fase || '').toUpperCase()));
+    const post = delTorneo.filter((p) => FASES_POSTEMPORADA_TS.has(String(p.fase || '').toUpperCase()));
+    if (regulares.some((p) => !p.jugado)) {
+      fasesPendientes.push(`${comp.nombre || comp.id} (fase regular)`);
+      continue;
+    }
+    const pendientesPost = post.filter((p) => !p.jugado);
+    if (pendientesPost.length > 0) {
+      fasesPendientes.push(`${comp.nombre || comp.id} (${String(pendientesPost[0].fase || 'PLAYOFF')})`);
+      continue;
+    }
+    if (comp.requiere_postemporada && !comp.postemporada_generada && post.length === 0) {
+      fasesPendientes.push(`${comp.nombre || comp.id} (postemporada sin generar)`);
+    }
+  }
+  const listoParaCerrar = fasesPendientes.length === 0;
+  return {
+    listoParaCerrar,
+    motivoBloqueo: listoParaCerrar
+      ? ''
+      : `Pendiente definir: ${fasesPendientes.join(', ')}.`,
+    fasesPendientes,
+  };
+}
+
+export interface CuadroPremiosPretemporada {
+  campeon: number;
+  subcampeon: number;
+  semifinalista: number;
+  por_partido: number;
+  cachet_base: number;
+  victoria_bonus: number;
+}
+
+export function calcularCuadroPremiosPretemporadaTs(
+  opcion?: Partial<OpcionInscripcionPretemporada> & {
+    cachet_base?: number;
+    premio_base?: number;
+    bono_campeon?: number;
+    victoria_bonus?: number;
+  }
+): CuadroPremiosPretemporada {
+  if (opcion?.tipo === 'AMISTOSOS') {
+    const porPartido = Math.max(0, Math.round(Number(opcion.cachet_base ?? 40000)));
+    return {
+      campeon: 0,
+      subcampeon: 0,
+      semifinalista: 0,
+      por_partido: porPartido,
+      cachet_base: 0,
+      victoria_bonus: Math.max(0, Math.round(Number(opcion.victoria_bonus ?? 15000))),
+    };
+  }
+  const cachet = Math.max(0, Math.round(Number(opcion?.cachet_base ?? opcion?.premio_base ?? 120000)));
+  const campeon = Math.max(0, Math.round(Number(opcion?.bono_campeon ?? 350000)));
+  return {
+    campeon,
+    subcampeon: Math.round(campeon * 0.5),
+    semifinalista: Math.round(campeon * 0.25),
+    por_partido: Math.round(cachet * 0.2),
+    cachet_base: cachet,
+    victoria_bonus: Math.max(0, Math.round(Number(opcion?.victoria_bonus ?? 35000))),
+  };
+}
+
+export interface EstadioAsistenciaConfig {
+  temporada_asistencia?: number;
+  asistencia_temporada?: number;
+  partidos_local_temporada?: number;
+  ultimo_partido_asistencia_id?: string | null;
+  capacidad?: number;
+  ultima_conexion_utc?: string | null;
+}
+
+export function actualizarAsistenciaLocalClubTs(params: {
+  estadioConfig?: EstadioAsistenciaConfig | null;
+  temporadaActual: number;
+  partidoId: string;
+  capacidadReal: number;
+  ocupacionEstimada: number;
+}): EstadioAsistenciaConfig {
+  const temp = Math.max(1, Math.round(Number(params.temporadaActual || 1)));
+  const cap = Math.max(100, Math.round(Number(params.capacidadReal || params.estadioConfig?.capacidad || 10000)));
+  const prev = params.estadioConfig || {};
+  const mismaTemp = Number(prev.temporada_asistencia || 0) === temp;
+  const baseAsist = mismaTemp ? Math.max(0, Math.round(Number(prev.asistencia_temporada || 0))) : 0;
+  const basePj = mismaTemp ? Math.max(0, Math.round(Number(prev.partidos_local_temporada || 0))) : 0;
+  const ultimoId = mismaTemp ? prev.ultimo_partido_asistencia_id || null : null;
+
+  if (params.partidoId && ultimoId === params.partidoId) {
+    return {
+      ...prev,
+      temporada_asistencia: temp,
+      asistencia_temporada: baseAsist,
+      partidos_local_temporada: basePj,
+      ultimo_partido_asistencia_id: ultimoId,
+    };
+  }
+  const asistenciaPartido = Math.max(
+    Math.round(cap * 0.15),
+    Math.min(cap, Math.round(Number(params.ocupacionEstimada || cap * 0.5)))
+  );
+  return {
+    ...prev,
+    temporada_asistencia: temp,
+    asistencia_temporada: baseAsist + asistenciaPartido,
+    partidos_local_temporada: basePj + 1,
+    ultimo_partido_asistencia_id: params.partidoId || ultimoId,
+  };
+}
+
+export function calcularRankingAsistenciaTs(
+  clubes: Array<{ id: string; nombre: string; estadio_config?: EstadioAsistenciaConfig | null }>,
+  temporadaActual: number
+): Array<{ id: string; nombre: string; promedio: number; partidosLocal: number; total: number }> {
+  const temp = Math.max(1, Math.round(Number(temporadaActual || 1)));
+  return (clubes || [])
+    .map((c) => {
+      const est = c.estadio_config || {};
+      if (Number(est.temporada_asistencia || 0) !== temp) return null;
+      const pjLoc = Math.round(Number(est.partidos_local_temporada || 0));
+      if (pjLoc < 1) return null;
+      const total = Math.max(0, Math.round(Number(est.asistencia_temporada || 0)));
+      return {
+        id: c.id,
+        nombre: c.nombre,
+        promedio: Math.round(total / pjLoc),
+        partidosLocal: pjLoc,
+        total,
+      };
+    })
+    .filter((x): x is { id: string; nombre: string; promedio: number; partidosLocal: number; total: number } => Boolean(x))
+    .sort((a, b) => b.promedio - a.promedio);
+}
+
 export function estaEnVentanaEleccionPretemporada(params: {
   fasePretemporada?: string;
   jornadasRestantesLiga?: number;
   jornadasRestantesApertura?: number;
   miniPretemporadaHecha?: boolean;
+  ligaOficialIniciada?: boolean;
+  postemporadaPendiente?: boolean;
+  quedanCuposPorElegir?: boolean;
+  pretemporadaCompletada?: boolean;
 }): { activa: boolean; tipo: 'INICIAL' | 'MINI' | null; motivo: string } {
-  if (params.fasePretemporada === 'ELECCION') {
-    return { activa: true, tipo: 'INICIAL', motivo: 'Pretemporada inicial' };
+  if (
+    params.fasePretemporada === 'ELECCION' &&
+    !params.ligaOficialIniciada &&
+    !params.pretemporadaCompletada
+  ) {
+    return {
+      activa: true,
+      tipo: 'INICIAL',
+      motivo:
+        params.quedanCuposPorElegir === false
+          ? 'Pretemporada inicial'
+          : 'Pretemporada inicial (abierta hasta el debut de liga)',
+    };
   }
   const jAp = Number(params.jornadasRestantesApertura ?? 99);
   if (!params.miniPretemporadaHecha && jAp > 0 && jAp <= 2) {
     return { activa: true, tipo: 'MINI', motivo: 'Mini Pretemporada de mitad de temporada' };
   }
   const jLiga = Number(params.jornadasRestantesLiga ?? 99);
-  if (jLiga > 0 && jLiga <= 2) {
+  if (jLiga === 0 && !params.postemporadaPendiente && !params.pretemporadaCompletada) {
     return { activa: true, tipo: 'INICIAL', motivo: 'Próxima Pretemporada' };
   }
   return { activa: false, tipo: null, motivo: '' };
