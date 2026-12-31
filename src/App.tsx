@@ -7641,9 +7641,10 @@ export default function App({
 
               {(() => {
                 const compNombre = competicionSeleccionadaMemo?.nombre || 'Primera División';
-                const compIdSel = competicionSeleccionadaMemo?.id || '';
-                const esPN = compNombre.toLowerCase().includes('nacional');
-                const tempSel = Number(inicioDatos?.temporada_actual || 1);
+                const compIdSelNorm = String(competicionSeleccionadaMemo?.id ?? '').trim().toLowerCase();
+                const compNombreNorm = compNombre.trim().toLowerCase();
+                const esPN = compNombreNorm.includes('nacional');
+                const tempSelStr = String(inicioDatos?.temporada_actual ?? 1);
                 const clubesArr = Array.isArray(inicioDatos?.clubes)
                   ? (inicioDatos.clubes as Array<Record<string, unknown>>)
                   : [];
@@ -7655,17 +7656,35 @@ export default function App({
                   ? (inicioDatos.partidos as Array<Record<string, unknown>>)
                   : [];
                 const postPartidos = allPartidos.filter((p) => {
-                  if (!p || Number(p.temporada || 1) !== tempSel) return false;
-                  const faseUp = String(p.fase || '').toUpperCase();
-                  if (!FASES_POSTEMPORADA_TS.has(faseUp)) return false;
-                  const cid = String(p.competicion_id || '').toLowerCase();
-                  return !compIdSel || cid === compIdSel || String(p.comp_nombre || '').toLowerCase() === compIdSel;
+                  if (!p || String(p.temporada ?? 1) !== tempSelStr) return false;
+                  if (!esFasePostemporadaTs(p.fase)) return false;
+                  const cid = String(p.competicion_id ?? '').trim().toLowerCase();
+                  const pNom = String(p.comp_nombre ?? '').trim().toLowerCase();
+                  return !compIdSelNorm || cid === compIdSelNorm || pNom === compIdSelNorm || (compNombreNorm !== '' && pNom === compNombreNorm);
                 });
-                const ordenRondas = esPN
-                  ? ['FINAL_PRIMER_ASCENSO', 'OCTAVOS', 'REPECHAJE', 'CUARTOS', 'SEMIFINAL', 'FINAL']
-                  : ['DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL', 'PLAYOFF', 'REDUCIDO', 'ASCENSO'];
+                const ordenCanonico = ['FINAL_PRIMER_ASCENSO', 'DIECISEISAVOS', 'OCTAVOS', 'CUARTOS', 'SEMIFINAL', 'FINAL'];
+                const fasesMap = new Map<string, Array<Record<string, unknown>>>();
+                for (const m of postPartidos) {
+                  const fKey = String(m.fase || '').trim().toUpperCase();
+                  if (!fKey) continue;
+                  if (!fasesMap.has(fKey)) fasesMap.set(fKey, []);
+                  fasesMap.get(fKey)!.push(m);
+                }
+                for (const lista of fasesMap.values()) {
+                  lista.sort((a, b) => Number(a.jornada || 0) - Number(b.jornada || 0));
+                }
+                const ordenRestantes = Array.from(fasesMap.keys())
+                  .filter((k) => !ordenCanonico.includes(k))
+                  .sort((kA, kB) => {
+                    const minJA = Math.min(...(fasesMap.get(kA) || []).map((m) => Number(m.jornada || 0)));
+                    const minJB = Math.min(...(fasesMap.get(kB) || []).map((m) => Number(m.jornada || 0)));
+                    if (minJA !== minJB) return minJA - minJB;
+                    return kA.localeCompare(kB);
+                  });
+                const ordenRondas = [...ordenCanonico.filter((k) => fasesMap.has(k)), ...ordenRestantes];
                 const labelRonda = (f: string) => {
-                  if (esPN && f === 'FINAL_PRIMER_ASCENSO') return 'Final Única · 1.º Ascenso (1.º A vs 1.º B)';
+                  if (f === 'FINAL_PRIMER_ASCENSO') return esPN ? 'Final 1.º Ascenso (1.º A vs 1.º B)' : 'Final 1.º Ascenso';
+                  if (f === 'DIECISEISAVOS') return '16avos';
                   if (esPN && f === 'OCTAVOS') return 'Reducido · 1.ª Ronda (2.º–9.º A vs B)';
                   if (esPN && f === 'REPECHAJE') return 'Reducido · Repechaje';
                   if (esPN && f === 'CUARTOS') return 'Reducido · Cuartos (+ perdedor Final)';
@@ -7720,7 +7739,7 @@ export default function App({
                       ) : (
                         <div className="space-y-2.5">
                           {ordenRondas.map((rk) => {
-                            const lista = postPartidos.filter((m) => String(m.fase || '').toUpperCase() === rk);
+                            const lista = fasesMap.get(rk) || [];
                             if (lista.length === 0) return null;
                             return (
                               <div key={rk} className="space-y-1">
@@ -7831,13 +7850,26 @@ export default function App({
                         torneosFixtureMemo.map((item, idx) => {
                           const itRec = item as unknown as Record<string, unknown>;
                           const esNeutFix = esPartidoEstadioNeutralTs(itRec, compNombre);
+                          const resObjF = itRec.resumen_estadisticas;
+                          const rawNF = resObjF && typeof resObjF === 'object' && !Array.isArray(resObjF)
+                            ? (resObjF as Record<string, unknown>)._neutral
+                            : null;
+                          const tieneSplitF = esNeutFix && Array.isArray(rawNF) && rawNF.length >= 4;
                           return (
-                            <div key={item?.id || `${item?.comp_nombre || 'c'}-${item?.jornada || idx}-${idx}`} className="flex items-center justify-between gap-2 border-b border-white/5 py-1.5">
-                              <div className="min-w-0">
-                                <span className="text-white truncate block">J{item?.jornada ?? '-'} · {item?.rival_nombre || 'Rival'}</span>
-                                {esNeutFix ? <span className="text-[10px] text-sky-300 font-semibold">Estadio neutral</span> : null}
+                            <div key={item?.id || `${item?.comp_nombre || 'c'}-${item?.jornada || idx}-${idx}`} className="border-b border-white/5 py-1.5 space-y-1">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0">
+                                  <span className="text-white truncate block">J{item?.jornada ?? '-'} · {item?.rival_nombre || 'Rival'}</span>
+                                  {esNeutFix ? <span className="text-[10px] text-sky-300 font-semibold">Estadio neutral</span> : null}
+                                </div>
+                                <span className="font-mono text-slate-400 shrink-0">{item?.marcador || item?.estado || 'Pend.'}</span>
                               </div>
-                              <span className="font-mono text-slate-400 shrink-0">{item?.marcador || item?.estado || 'Pend.'}</span>
+                              {tieneSplitF ? (
+                                <div className="h-1 w-full rounded-full overflow-hidden bg-slate-800 flex">
+                                  <div className="h-full bg-emerald-500" style={{ width: `${Math.round(Number(rawNF[2] || 50))}%` }} />
+                                  <div className="h-full bg-sky-500" style={{ width: `${Math.round(Number(rawNF[3] || 50))}%` }} />
+                                </div>
+                              ) : null}
                             </div>
                           );
                         })
@@ -8689,9 +8721,15 @@ const FASES_POSTEMPORADA_TS = new Set<string>([
   'SEMIFINAL',
 ]);
 
+export function esFasePostemporadaTs(fase: unknown): boolean {
+  const f = String(fase || '').trim().toUpperCase();
+  if (!f || f === 'LIGA' || f === 'REGULAR' || f.startsWith('GRUPO_')) return false;
+  return true;
+}
+
 export function esEmpateSinPenalesTs(p: Record<string, unknown> | null | undefined): boolean {
   if (!p || !p.jugado) return false;
-  if (!FASES_POSTEMPORADA_TS.has(String(p.fase || '').toUpperCase())) return false;
+  if (!esFasePostemporadaTs(p.fase)) return false;
   const gl = Number(p.goles_local);
   const gv = Number(p.goles_visitante);
   if (!Number.isFinite(gl) || !Number.isFinite(gv) || gl !== gv) return false;
@@ -8818,14 +8856,15 @@ export function evaluarPostemporadaPendienteTs(params: {
     penales_visitante?: number | null;
   }>;
 }): { listoParaCerrar: boolean; motivoBloqueo: string; fasesPendientes: string[] } {
-  const temp = Number(params.temporadaActual || 1);
+  const tempStr = String(params.temporadaActual ?? 1);
   const fasesPendientes: string[] = [];
   for (const comp of params.competiciones || []) {
+    const compIdStr = String(comp.id ?? '');
     const delTorneo = (params.partidos || []).filter(
-      (p) => p.competicion_id === comp.id && Number(p.temporada || 1) === temp
+      (p) => String(p.competicion_id ?? '') === compIdStr && String(p.temporada ?? 1) === tempStr
     );
-    const regulares = delTorneo.filter((p) => !FASES_POSTEMPORADA_TS.has(String(p.fase || '').toUpperCase()));
-    const post = delTorneo.filter((p) => FASES_POSTEMPORADA_TS.has(String(p.fase || '').toUpperCase()));
+    const regulares = delTorneo.filter((p) => !esFasePostemporadaTs(p.fase));
+    const post = delTorneo.filter((p) => esFasePostemporadaTs(p.fase));
     if (regulares.some((p) => !p.jugado)) {
       fasesPendientes.push(`${comp.nombre || comp.id} (fase regular)`);
       continue;
