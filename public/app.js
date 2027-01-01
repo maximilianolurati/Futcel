@@ -18379,8 +18379,92 @@ function construirCronogramaFiccionComp(comp, sala = state.sala, partidosComp = 
 function calcularFechaFicticiaPartido(partido, { sala = state.sala, comp = null, partidosComp = null, legIdx = 0 } = {}) {
   if (!partido) return null;
   const compObj = comp || (Array.isArray(state?.competiciones) ? state.competiciones.find((c) => c && c.id === partido.competicion_id) : null);
+  const fUp = String(partido.fase || '').toUpperCase().trim();
   const cron = construirCronogramaFiccionComp(compObj, sala, partidosComp);
-  const fUp = String(partido.fase || '').trim().toUpperCase();
+
+  // Regla prioritaria: Final del Reducido de Primera Nacional (antes de cualquier fallback semanal/por jornada)
+  const compIdStr = String(partido.competicion_id ?? compObj?.id ?? '');
+  const codCompFic = typeof obtenerCodigoCompeticion === 'function'
+    ? obtenerCodigoCompeticion(compObj)
+    : String(compObj?.codigo_externo || '').toUpperCase();
+  const nomCompFic = String(compObj?.nombre || '').toLowerCase();
+  const esPNFic =
+    compIdStr === '7d0d3173-a31e-4367-bc4c-a885ce91c0ef' ||
+    codCompFic === 'PRIMERA_NACIONAL' ||
+    nomCompFic.includes('nacional');
+  const esFinalReducidoPN =
+    esPNFic &&
+    fUp !== 'FINAL_PRIMER_ASCENSO' &&
+    !fUp.includes('PRIMER_ASCENSO') &&
+    (fUp === 'FINAL_REDUCIDO' ||
+      fUp === 'FINAL_SEGUNDO_ASCENSO' ||
+      fUp === 'REDUCIDO_FINAL' ||
+      fUp.includes('FINAL'));
+
+  if (esFinalReducidoPN) {
+    let esVueltaFR =
+      partido.vuelta === true ||
+      Number(partido.leg) === 2 ||
+      fUp.includes('VUELTA') ||
+      Number(legIdx) >= 1;
+
+    if (!esVueltaFR && partido.id != null) {
+      const poolSerie = Array.isArray(partidosComp) && partidosComp.length > 0
+        ? partidosComp
+        : (Array.isArray(state?.partidos) ? state.partidos : []);
+      const parBase = [String(partido.local_id ?? ''), String(partido.visitante_id ?? '')].sort().join('|');
+      const tempPart = Number(partido.temporada ?? sala?.temporada_actual ?? 1);
+      const mismosSerie = poolSerie
+        .filter((m) => {
+          if (!m || String(m.competicion_id ?? '') !== compIdStr) return false;
+          if (Number(m.temporada ?? sala?.temporada_actual ?? 1) !== tempPart) return false;
+          const fm = String(m.fase || '').toUpperCase().trim();
+          const esFinRedM =
+            fm !== 'FINAL_PRIMER_ASCENSO' &&
+            !fm.includes('PRIMER_ASCENSO') &&
+            (fm === 'FINAL_REDUCIDO' || fm === 'FINAL_SEGUNDO_ASCENSO' || fm === 'REDUCIDO_FINAL' || fm.includes('FINAL'));
+          if (!esFinRedM) return false;
+          const parM = [String(m.local_id ?? ''), String(m.visitante_id ?? '')].sort().join('|');
+          return parM === parBase;
+        })
+        .sort((a, b) => {
+          const dj = Number(a.jornada || 0) - Number(b.jornada || 0);
+          if (dj !== 0) return dj;
+          return String(a.id ?? '').localeCompare(String(b.id ?? ''));
+        });
+      if (mismosSerie.length >= 2 && String(mismosSerie[1].id) === String(partido.id)) {
+        esVueltaFR = true;
+      }
+    }
+
+    const anioFR = 2025 + Math.max(1, Number(sala?.temporada_actual || 1));
+    const sab12FR = _listarSabadosEnRango(`${anioFR}-12-08`, `${anioFR}-12-14`)[0] || `${anioFR}-12-12`;
+    const dom13FR = _utcMsAYmd(_ymdAUtxMs(sab12FR) + 86400000);
+    const cronIdaFR = cron?.mapaFases?.get('FINAL_REDUCIDO')?.ida || '';
+    const ymdIdaFR = cronIdaFR === dom13FR ? dom13FR : `${anioFR}-12-12`;
+    const ymdVueltaFR = `${anioFR}-12-19`;
+    const ymdFR = esVueltaFR ? ymdVueltaFR : ymdIdaFR;
+
+    const msFR = _ymdAUtxMs(ymdFR);
+    const diaIdxFR = _diaIdxLun0DesdeUtcMs(msFR);
+    const [yyFR, mmFR, ddFR] = String(ymdFR).split('-').map(Number);
+    const diaCortoFR = CALENDARIO_DIAS_CORTOS[diaIdxFR] || (esVueltaFR ? 'Sáb' : 'Dom');
+    const mesCortoFR = CALENDARIO_MESES_CORTOS[Math.max(0, (mmFR || 12) - 1)] || 'Dic';
+    const horaFicFR = obtenerHoraFicticiaPartido('LIGA', 'FINAL_REDUCIDO', diaIdxFR);
+    return {
+      ymd: ymdFR,
+      diaIdx: diaIdxFR,
+      diaCorto: diaCortoFR,
+      dd: ddFR || (esVueltaFR ? 19 : 13),
+      mesCorto: mesCortoFR,
+      anio: yyFR || anioFR,
+      tipoDia: 'LIGA',
+      horaFic: horaFicFR,
+      etiquetaCorta: `${diaCortoFR} ${ddFR || (esVueltaFR ? 19 : 13)} ${mesCortoFR} ${yyFR || anioFR}`,
+      etiquetaCompleta: `${diaCortoFR} ${ddFR || (esVueltaFR ? 19 : 13)} ${mesCortoFR} ${yyFR || anioFR} · ${horaFicFR} (hora del torneo)`,
+    };
+  }
+
   const esPost = Boolean(fUp && fUp !== 'LIGA' && fUp !== 'REGULAR' && !fUp.startsWith('GRUPO_'));
   let ymd = null;
 
